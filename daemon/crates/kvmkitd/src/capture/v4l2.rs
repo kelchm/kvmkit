@@ -1064,21 +1064,26 @@ mod linux_capture {
     }
 
     impl V4l2Capability {
-        fn capture_type(&self) -> Result<u32, HardwareError> {
+        fn capture_candidates(&self) -> Result<Vec<(u32, u32)>, HardwareError> {
             let caps = if self.capabilities & V4L2_CAP_DEVICE_CAPS != 0 {
                 self.device_caps
             } else {
                 self.capabilities
             };
+            let mut candidates = Vec::with_capacity(3);
             if caps & V4L2_CAP_VIDEO_CAPTURE_MPLANE != 0 {
-                Ok(V4L2_BUF_TYPE_VIDEO_CAPTURE_MPLANE)
-            } else if caps & V4L2_CAP_VIDEO_CAPTURE != 0 {
-                Ok(V4L2_BUF_TYPE_VIDEO_CAPTURE)
-            } else {
-                Err(HardwareError::Unsupported(
-                    "V4L2 device has no video capture capability".into(),
-                ))
+                candidates.push((V4L2_BUF_TYPE_VIDEO_CAPTURE_MPLANE, V4L2_PIX_FMT_NV12));
+                candidates.push((V4L2_BUF_TYPE_VIDEO_CAPTURE_MPLANE, V4L2_PIX_FMT_NV12M));
             }
+            if caps & V4L2_CAP_VIDEO_CAPTURE != 0 {
+                candidates.push((V4L2_BUF_TYPE_VIDEO_CAPTURE, V4L2_PIX_FMT_NV12));
+            }
+            if candidates.is_empty() {
+                return Err(HardwareError::Unsupported(
+                    "V4L2 device has no video capture capability".into(),
+                ));
+            }
+            Ok(candidates)
         }
     }
 
@@ -1488,12 +1493,25 @@ mod linux_capture {
                     std::io::Error::last_os_error()
                 )));
             }
-            let kind = caps.capture_type()?;
-            let format = match negotiate(raw_fd, kind, width, height, V4L2_PIX_FMT_NV12) {
-                Err(_) if kind == V4L2_BUF_TYPE_VIDEO_CAPTURE_MPLANE => {
-                    negotiate(raw_fd, kind, width, height, V4L2_PIX_FMT_NV12M)?
+            let candidates = caps.capture_candidates()?;
+            let mut negotiated = None;
+            let mut last_err = None;
+            for (candidate_kind, fourcc) in candidates {
+                match negotiate(raw_fd, candidate_kind, width, height, fourcc) {
+                    Ok(format) => {
+                        negotiated = Some((candidate_kind, format));
+                        break;
+                    }
+                    Err(err) => last_err = Some(err),
                 }
-                result => result?,
+            }
+            let (kind, format) = match negotiated {
+                Some(pair) => pair,
+                None => {
+                    return Err(last_err.unwrap_or_else(|| {
+                        HardwareError::Unsupported("no compatible NV12 capture mode".into())
+                    }));
+                }
             };
             let mut stream = Self {
                 fd,
@@ -1672,19 +1690,35 @@ mod linux_capture {
     }
 
     #[test]
-    fn capture_type_prefers_mplane_and_honors_device_caps() {
+    fn capture_candidates_prefer_mplane_with_single_planar_fallback() {
         let mut caps = V4l2Capability {
             capabilities: V4L2_CAP_VIDEO_CAPTURE_MPLANE | V4L2_CAP_VIDEO_CAPTURE,
             device_caps: V4L2_CAP_VIDEO_CAPTURE,
             ..Default::default()
         };
-        assert_eq!(caps.capture_type().unwrap(), 9);
+        assert_eq!(
+            caps.capture_candidates().unwrap(),
+            vec![
+                (V4L2_BUF_TYPE_VIDEO_CAPTURE_MPLANE, V4L2_PIX_FMT_NV12),
+                (V4L2_BUF_TYPE_VIDEO_CAPTURE_MPLANE, V4L2_PIX_FMT_NV12M),
+                (V4L2_BUF_TYPE_VIDEO_CAPTURE, V4L2_PIX_FMT_NV12),
+            ]
+        );
         caps.capabilities |= V4L2_CAP_DEVICE_CAPS;
-        assert_eq!(caps.capture_type().unwrap(), 1);
+        assert_eq!(
+            caps.capture_candidates().unwrap(),
+            vec![(V4L2_BUF_TYPE_VIDEO_CAPTURE, V4L2_PIX_FMT_NV12)]
+        );
         caps.device_caps = V4L2_CAP_VIDEO_CAPTURE_MPLANE;
-        assert_eq!(caps.capture_type().unwrap(), 9);
+        assert_eq!(
+            caps.capture_candidates().unwrap(),
+            vec![
+                (V4L2_BUF_TYPE_VIDEO_CAPTURE_MPLANE, V4L2_PIX_FMT_NV12),
+                (V4L2_BUF_TYPE_VIDEO_CAPTURE_MPLANE, V4L2_PIX_FMT_NV12M),
+            ]
+        );
         caps.device_caps = 0;
-        assert!(caps.capture_type().is_err());
+        assert!(caps.capture_candidates().is_err());
     }
 
     struct V4l2Inner {

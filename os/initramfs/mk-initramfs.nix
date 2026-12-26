@@ -61,6 +61,9 @@ let
     else if compression == "gzip" then "gzip -n -9"
     else "cat";
 in
+if (fitKernel == null) != (fitDtb == null) then
+  throw "mk-initramfs: fitKernel and fitDtb must both be null or both be set"
+else
 runCommand "${name}" {
   nativeBuildInputs = [
     cpio

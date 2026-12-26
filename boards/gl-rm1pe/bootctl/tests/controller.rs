@@ -756,6 +756,26 @@ fn staging_preserves_armed_active_committed_and_sole_fallback_slots() {
 }
 
 #[test]
+fn staging_fails_closed_when_managed_boot_is_corrupted() {
+    let b = Board::new();
+    let (image, hash) = trial_pair();
+    b.write("state", r#"{"default_group":"a","try_next":null}"#);
+    b.write("candidate", fit(&hash));
+    b.write("rootfs.img", &image);
+    b.write("rootfs", "active");
+    b.write("boot", "corrupt");
+    b.fails(&stage("b"), "managed boot partition");
+    assert_eq!(b.read("rootfs"), b"active");
+    assert_eq!(b.read("recovery"), fit(B));
+    assert_eq!(b.read("misc"), misc(b""));
+
+    // Without state.json (first install from stock firmware), unrecognized boot is allowed.
+    fs::remove_file(b.path("state")).unwrap();
+    b.ok(&stage("b"));
+    assert_eq!(b.read("recovery"), fit(&hash));
+}
+
+#[test]
 fn staging_writes_only_the_selected_half_and_verified_fit_extent() {
     let b = Board::new();
     let (image, hash) = trial_pair();

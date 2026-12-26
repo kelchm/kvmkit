@@ -45,6 +45,10 @@ pub fn read(path: &Path) -> Result<VerifiedFit> {
         .with_context(|| format!("invalid FIT in {}", path.display()))
 }
 
+pub fn read_file(file: &File) -> Result<VerifiedFit> {
+    verify(read_bytes(file)?)
+}
+
 // An unrecognized primary may be stock. An I/O failure must not be mistaken
 // for stock and cause staging to skip protection of the committed rootfs.
 pub fn primary(file: &File) -> Result<Option<VerifiedFit>> {

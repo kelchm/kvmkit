@@ -100,6 +100,10 @@ fn newc(mut archive: &[u8]) -> Result<Slot> {
             number(&h[14..22])? & 0o170000 == 0o100000,
             "expected regular file /{path}"
         );
+        ensure!(
+            number(&h[38..46])? == 1,
+            "hardlinked /{path} is not supported"
+        );
         ensure!(entry.replace(data).is_none(), "duplicate {path}");
     }
     let env = std::str::from_utf8(env.context("missing slot.env")?)?;
@@ -185,5 +189,51 @@ mod tests {
         assert!(parse(&input).is_err());
         input[94..102].copy_from_slice(b"00000000");
         assert!(parse(&input).is_err());
+    }
+
+    #[test]
+    fn rejects_hardlinked_required_entries() {
+        fn entry(name: &str, nlink: u32, data: &[u8]) -> Vec<u8> {
+            let namesize = name.len() + 1;
+            let mut out = format!(
+                "070701{:08x}{:08x}{:08x}{:08x}{:08x}{:08x}{:08x}{:08x}{:08x}{:08x}{:08x}{:08x}{:08x}",
+                1u32,
+                0o100644u32,
+                0u32,
+                0u32,
+                nlink,
+                0u32,
+                data.len(),
+                0u32,
+                0u32,
+                0u32,
+                0u32,
+                namesize,
+                0u32,
+            )
+            .into_bytes();
+            out.extend_from_slice(name.as_bytes());
+            out.push(0);
+            while !out.len().is_multiple_of(4) {
+                out.push(0);
+            }
+            out.extend_from_slice(data);
+            while !out.len().is_multiple_of(4) {
+                out.push(0);
+            }
+            out
+        }
+
+        let hash = "a".repeat(64);
+        let env = format!(
+            "ROOT_HASH={hash}\nBOOT_FINGERPRINT={hash}\nDATA_BLOCKS=2\nHASH_OFFSET=8192\nTOTAL_BYTES=16384\n"
+        );
+        let mut archive = Vec::new();
+        archive.extend(entry("init", 2, b""));
+        archive.extend(entry("slot.env", 1, env.as_bytes()));
+        archive.extend(entry("salt.bin", 1, &[0x11; 32]));
+        archive.extend(entry("TRAILER!!!", 1, b""));
+        let err = parse(&archive).unwrap_err();
+        assert!(err.to_string().contains("hardlinked"), "unexpected: {err}");
     }
 }

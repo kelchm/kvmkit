@@ -282,11 +282,18 @@ impl Controller {
             (&bcb.0, TargetRole::Misc),
             (&target, TargetRole::Rootfs),
         ])?;
-        if let Some(boot) = fit::primary(&primary)? {
+        let state = self.state()?;
+        let boot = if state.is_some() {
+            Some(
+                fit::read_file(&primary)
+                    .context("managed boot partition does not hold a valid kvmkit FIT")?,
+            )
+        } else {
+            fit::primary(&primary)?
+        };
+        if let Some(boot) = boot {
             ensure!(
-                !self
-                    .state()?
-                    .is_some_and(|state| state.default_group == slot),
+                !state.is_some_and(|state| state.default_group == slot),
                 "refusing to overwrite committed slot"
             );
             if boot.matches_slot(&target, slot.offset())? {

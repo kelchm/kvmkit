@@ -123,8 +123,8 @@ def parse_resource(image: bytes) -> dict[str, bytes]:
         name = name_bytes.decode("ascii")
         if name in files:
             raise ValueError(f"duplicate RSCE entry {name!r}")
-        if hash_size not in (0, 20, 32):
-            raise ValueError(f"unsupported RSCE hash_size {hash_size} for {name!r}")
+        if hash_size != 32:
+            raise ValueError(f"unsupported RSCE hash_size {hash_size} for {name!r}; expected 32 (SHA-256)")
         if content_off < tbl_off + entry_num * entry_blks:
             raise ValueError(f"overlapping RSCE content offset {content_off} for {name!r}")
         start = content_off * BLOCK_SIZE
@@ -132,14 +132,9 @@ def parse_resource(image: bytes) -> dict[str, bytes]:
         if end > len(image):
             raise ValueError(f"truncated RSCE content for {name!r}")
         data = image[start:end]
-        if hash_size == 32:
-            actual = hashlib.sha256(data).digest()
-            if actual != digest[:32]:
-                raise ValueError(f"SHA-256 mismatch for RSCE entry {name!r}")
-        elif hash_size == 20:
-            actual = hashlib.sha1(data).digest()
-            if actual != digest[:20]:
-                raise ValueError(f"SHA-1 mismatch for RSCE entry {name!r}")
+        actual = hashlib.sha256(data).digest()
+        if actual != digest[:32]:
+            raise ValueError(f"SHA-256 mismatch for RSCE entry {name!r}")
         files[name] = data
 
     return files
@@ -167,9 +162,12 @@ def cmd_verify(args: argparse.Namespace) -> int:
     parsed = parse_resource(img_bytes)
     if DEFAULT_DTB_NAME not in parsed:
         raise ValueError(f"{DEFAULT_DTB_NAME} missing from {args.image}")
+    dtb_bytes = parsed[DEFAULT_DTB_NAME]
+    if len(dtb_bytes) < 40 or dtb_bytes[:4] != b"\xd0\x0d\xfe\xed":
+        raise ValueError(f"{DEFAULT_DTB_NAME} in {args.image} is not a valid flattened device tree (bad magic)")
     if args.expect_dtb is not None:
         expected = pathlib.Path(args.expect_dtb).read_bytes()
-        if parsed[DEFAULT_DTB_NAME] != expected:
+        if dtb_bytes != expected:
             raise ValueError("rk-kernel.dtb in resource.img does not match expected DTB")
     return 0
 

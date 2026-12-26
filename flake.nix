@@ -130,7 +130,7 @@
               bash -n ${./os/updater/sign-bundle.sh}
               bash -n ${./platforms/rockchip-rv1126b/scripts/mk-rockchip-fit.sh}
               bash -n ${./scripts/install-gl-rm1pe.sh}
-              python3 -m py_compile ${./platforms/rockchip-rv1126b/scripts/mk-resource-img.py}
+              PYTHONPYCACHEPREFIX="$TMPDIR/pycache" python3 -m py_compile ${./platforms/rockchip-rv1126b/scripts/mk-resource-img.py}
               touch $out
             '';
           };
