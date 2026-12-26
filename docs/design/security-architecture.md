@@ -31,7 +31,7 @@
 +-----------------------------------+-----------------------------------+
                                     | HTTPS (TLS 1.2+) / WSS / WebRTC ICE-lite (1 UDP port)
 +-----------------------------------v-----------------------------------+
-|  kvmkitd (Rust, unprivileged systemd user `kvmkit`, zero capabilities)|
+|  kvmkitd (Rust, unprivileged `kvmkit`, CAP_NET_BIND_SERVICE if <1024) |
 |  - Owns: V4L2/MPP video, ALSA audio, /dev/hidgN, pre-delegated        |
 |          configfs USB gadget nodes (lun.0/ro stays root-owned = 1),   |
 |          read-only media images, session/token validation, web UI     |
