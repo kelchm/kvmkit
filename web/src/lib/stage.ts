@@ -17,6 +17,7 @@ export function stageInput(stage: HTMLElement, state: () => StageState) {
   const controller = new AbortController()
   const options = { signal: controller.signal }
   const touches = new Map<number, PointerEvent>()
+  const activeDrags = new Set<number>()
   let dragged = false,
     distance = 0,
     startedCaptured = false
@@ -26,17 +27,13 @@ export function stageInput(stage: HTMLElement, state: () => StageState) {
     const s = state(),
       r = rect()
     if (!s.captured || s.blocked || !r.width || !r.height) return
-    const activeDrag =
-      e.type === 'pointermove' &&
-      e.buttons !== 0 &&
-      'pointerId' in e &&
-      touches.has((e as PointerEvent).pointerId)
-    if (
-      e.type !== 'pointerup' &&
-      !activeDrag &&
-      (e.clientX < r.left || e.clientX > r.right || e.clientY < r.top || e.clientY > r.bottom)
-    )
+    const pointerId = 'pointerId' in e ? (e as PointerEvent).pointerId : undefined
+    const activeDrag = pointerId !== undefined && activeDrags.has(pointerId)
+    const outside =
+      e.clientX < r.left || e.clientX > r.right || e.clientY < r.top || e.clientY > r.bottom
+    if (outside && !(activeDrag && (e.type === 'pointerup' || (e.type === 'pointermove' && e.buttons !== 0))))
       return
+    if (e.type === 'pointerdown' && pointerId !== undefined) activeDrags.add(pointerId)
     s.control.pointer(mouseMessage(e, r, s.relative, wheel))
   }
   stage.addEventListener(
@@ -46,6 +43,7 @@ export function stageInput(stage: HTMLElement, state: () => StageState) {
       stage.focus()
       touches.set(e.pointerId, e)
       if (touches.size > 1) {
+        activeDrags.clear()
         state().control.release()
         dragged = true
         distance = 0
@@ -91,11 +89,15 @@ export function stageInput(stage: HTMLElement, state: () => StageState) {
     'pointerup',
     (e) => {
       touches.delete(e.pointerId)
-      if (!start || dragged) return
+      if (!start || dragged) {
+        activeDrags.delete(e.pointerId)
+        return
+      }
       start = undefined
       const s = state()
       if (s.captured) pointer(e)
       else if (!startedCaptured && !s.blocked && e.button === 0) s.control.acquire()
+      activeDrags.delete(e.pointerId)
     },
     options,
   )
@@ -103,6 +105,7 @@ export function stageInput(stage: HTMLElement, state: () => StageState) {
     'pointercancel',
     () => {
       touches.clear()
+      activeDrags.clear()
       start = undefined
       state().control.release()
     },
