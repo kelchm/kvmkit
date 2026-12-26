@@ -78,16 +78,9 @@ impl TlsManager {
             return Ok(());
         }
         let _guard = self.reload_lock.lock().unwrap();
-        match load_files(&self.cfg, false) {
-            Ok(key) => {
-                self.current.store(Arc::new(key));
-                Ok(())
-            }
-            Err(error) => {
-                tracing::error!(%error, "TLS reload failed, retaining previous certificate");
-                Err(error)
-            }
-        }
+        let key = load_files(&self.cfg, false)?;
+        self.current.store(Arc::new(key));
+        Ok(())
     }
 
     pub fn server_config(&self) -> Arc<ServerConfig> {
@@ -110,59 +103,79 @@ impl TlsManager {
 
 fn generate() -> Result<(String, Zeroizing<String>)> {
     let key = rcgen::KeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256)?;
-    let params = rcgen::CertificateParams::new(vec![
+    let mut params = rcgen::CertificateParams::new(vec![
         "kvmkit".to_owned(),
         "localhost".to_owned(),
         "127.0.0.1".to_owned(),
         "::1".to_owned(),
     ])?;
+    let now = OffsetDateTime::now_utc();
+    params.not_before = now - time::Duration::days(1);
+    params.not_after = now + time::Duration::days(365);
     Ok((
         params.self_signed(&key)?.pem(),
         Zeroizing::new(key.serialize_pem()),
     ))
 }
 
-fn persist_new(path: &Path, contents: &[u8]) -> Result<()> {
-    let mut options = OpenOptions::new();
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        options.mode(0o600);
+fn initialize_fallback(dir: &Path, path: &Path) -> Result<()> {
+    use std::os::{
+        fd::AsRawFd,
+        unix::fs::{DirBuilderExt, OpenOptionsExt},
+    };
+    fs::DirBuilder::new()
+        .mode(0o700)
+        .recursive(true)
+        .create(dir)?;
+    // Serialize concurrent first starts so a later rename cannot replace an
+    // identity that another process has already begun serving.
+    let parent = File::open(dir)?;
+    // SAFETY: parent holds a live descriptor until return, releasing the lock on close.
+    if unsafe { libc::flock(parent.as_raw_fd(), libc::LOCK_EX) } != 0 {
+        return Err(std::io::Error::last_os_error().into());
     }
-    let mut file = options.create_new(true).write(true).open(path)?;
-    file.write_all(contents)?;
-    file.sync_all()?;
-    Ok(())
+    match fs::symlink_metadata(path) {
+        Ok(_) => return Ok(()),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => (),
+        Err(e) => return Err(e.into()),
+    }
+    let (cert, key) = generate()?;
+    let tmp = dir.join(format!(".fallback-{:032x}.tmp", rand::random::<u128>()));
+    let mut file = OpenOptions::new()
+        .mode(0o600)
+        .create_new(true)
+        .write(true)
+        .open(&tmp)?;
+    let result = (|| {
+        file.write_all(cert.as_bytes())?;
+        file.write_all(key.as_bytes())?;
+        file.sync_all()?;
+        fs::rename(&tmp, path)?;
+        parent.sync_all()
+    })();
+    if result.is_err() {
+        let _ = fs::remove_file(tmp);
+    }
+    Ok(result?)
 }
 
 fn load_files(cfg: &TlsConfig, initialize: bool) -> Result<CertifiedKey> {
-    let (cert, key) = match (&cfg.cert_path, &cfg.key_path) {
-        (Some(cert), Some(key)) => (cert.clone(), key.clone()),
+    match (&cfg.cert_path, &cfg.key_path) {
+        (Some(cert), Some(key)) => {
+            let key_pem = read_key(key, cfg.enforce_key_permissions)?;
+            let chain = fs::read_to_string(cert).context("cannot read certificate chain")?;
+            parse(&chain, &key_pem)
+        }
         (None, None) => {
-            let dir = &cfg.fallback_dir;
-            let cert = dir.join("cert.pem");
-            let key = dir.join("key.pem");
-            // Never replace a partial, inaccessible or invalid pair on startup.
-            if initialize && !key.try_exists()? && !cert.try_exists()? {
-                let mut mkdir = fs::DirBuilder::new();
-                #[cfg(unix)]
-                {
-                    use std::os::unix::fs::DirBuilderExt;
-                    mkdir.mode(0o700);
-                }
-                mkdir.recursive(true).create(dir)?;
-                let (cert_pem, key_pem) = generate()?;
-                persist_new(&key, key_pem.as_bytes())?;
-                persist_new(&cert, cert_pem.as_bytes())?;
-                File::open(dir)?.sync_all()?;
+            let path = cfg.fallback_dir.join("fallback.pem");
+            if initialize && !path.try_exists()? {
+                initialize_fallback(&cfg.fallback_dir, &path)?;
             }
-            (cert, key)
+            let pem = read_key(&path, true)?;
+            parse(&pem, &pem)
         }
         _ => bail!("TLS certificate and key must be configured together"),
-    };
-    let key_pem = read_key(&key, cfg.enforce_key_permissions)?;
-    let chain = fs::read_to_string(cert).context("cannot read certificate chain")?;
-    parse(&chain, &key_pem)
+    }
 }
 
 fn read_key(path: &Path, enforce: bool) -> Result<Zeroizing<String>> {

@@ -4,8 +4,85 @@
 //! Default builds on macOS and x86_64/ARM64 Linux compile the stub implementation so
 //! `cargo test` succeeds with zero vendor SDK dependencies.
 
-use kvmkit_core::protocol::BinaryVideoFrame;
-use kvmkit_core::traits::{HardwareError, VideoEncoder};
+use kvmkit_core::traits::HardwareError;
+
+/// Minimum allowed encoder bitrate in kbps.
+pub const MIN_BITRATE_KBPS: u32 = 100;
+/// Maximum allowed encoder bitrate in kbps (100 Mbps; `bitrate_kbps * 1000` fits safely in `i32`).
+pub const MAX_BITRATE_KBPS: u32 = 100_000;
+
+/// Clamp an encoder bitrate to `100..=100_000` kbps so `bps = bitrate_kbps * 1000` never overflows `i32`.
+#[cfg_attr(not(all(target_os = "linux", feature = "rkmpp")), allow(dead_code))]
+pub(crate) fn clamp_bitrate_kbps(bitrate_kbps: u32) -> u32 {
+    if bitrate_kbps == 0 {
+        4000
+    } else {
+        bitrate_kbps.clamp(MIN_BITRATE_KBPS, MAX_BITRATE_KBPS)
+    }
+}
+
+/// Compute 16-pixel-aligned Rockchip MPP `(hor_stride, ver_stride, total_bytes)` for NV12 input.
+#[cfg_attr(not(all(target_os = "linux", feature = "rkmpp")), allow(dead_code))]
+pub(crate) fn nv12_aligned_layout(width: u16, height: u16) -> (usize, usize, usize) {
+    let hor_stride = (usize::from(width) + 15) & !15;
+    let ver_stride = (usize::from(height) + 15) & !15;
+    let total_bytes = hor_stride * ver_stride * 3 / 2;
+    (hor_stride, ver_stride, total_bytes)
+}
+
+/// Pack tightly packed NV12 (`width * height * 3 / 2`) row-by-row into a 16-aligned MPP buffer
+/// (`hor_stride * ver_stride * 3 / 2`) so hardware DMA never reads past buffer end on non-16-aligned
+/// resolutions such as `1920x1080` (`ver_stride = 1088`).
+#[cfg_attr(not(all(target_os = "linux", feature = "rkmpp")), allow(dead_code))]
+pub(crate) fn pack_nv12_for_mpp(
+    src: &[u8],
+    width: u16,
+    height: u16,
+    dst: &mut [u8],
+) -> Result<(usize, usize), HardwareError> {
+    let w = usize::from(width);
+    let h = usize::from(height);
+    if w == 0 || h == 0 || !w.is_multiple_of(2) || !h.is_multiple_of(2) {
+        return Err(HardwareError::InvalidArgument(format!(
+            "NV12 dimensions must be positive even integers, got {w}x{h}"
+        )));
+    }
+    let expected_src = w * h * 3 / 2;
+    if src.len() < expected_src {
+        return Err(HardwareError::InvalidArgument(format!(
+            "NV12 buffer too small: got {}, need {expected_src}",
+            src.len()
+        )));
+    }
+    let (hor_stride, ver_stride, total_dst) = nv12_aligned_layout(width, height);
+    if dst.len() < total_dst {
+        return Err(HardwareError::InvalidArgument(format!(
+            "aligned MPP destination buffer too small: got {}, need {total_dst}",
+            dst.len()
+        )));
+    }
+
+    dst[..total_dst].fill(0);
+
+    // Y plane: `height` rows of `width` bytes written at stride `hor_stride`.
+    for row in 0..h {
+        let src_off = row * w;
+        let dst_off = row * hor_stride;
+        dst[dst_off..dst_off + w].copy_from_slice(&src[src_off..src_off + w]);
+    }
+
+    // Interleaved UV plane: `height / 2` rows of `width` bytes starting at `hor_stride * ver_stride`.
+    let src_uv_base = w * h;
+    let dst_uv_base = hor_stride * ver_stride;
+    let uv_rows = h / 2;
+    for row in 0..uv_rows {
+        let src_off = src_uv_base + row * w;
+        let dst_off = dst_uv_base + row * hor_stride;
+        dst[dst_off..dst_off + w].copy_from_slice(&src[src_off..src_off + w]);
+    }
+
+    Ok((hor_stride, ver_stride))
+}
 
 #[cfg(all(target_os = "linux", feature = "rkmpp"))]
 mod imp {
@@ -17,6 +94,8 @@ mod imp {
     use kvmkit_core::protocol::{BinaryVideoFrame, VIDEO_FLAG_CONFIG, VIDEO_FLAG_KEYFRAME};
     use kvmkit_core::traits::{HardwareError, VideoEncoder};
 
+    use super::{clamp_bitrate_kbps, nv12_aligned_layout, pack_nv12_for_mpp};
+
     pub type MppCtx = *mut c_void;
     pub type MppFrame = *mut c_void;
     pub type MppPacket = *mut c_void;
@@ -27,9 +106,13 @@ mod imp {
     const MPP_VIDEO_CODING_AVC: c_int = 7;
     const MPP_FMT_YUV420SP: c_int = 0; // NV12
     const MPP_ENC_SET_CFG: c_int = 0x0032_0001;
+    const MPP_ENC_GET_CFG: c_int = 0x0032_0002;
     const MPP_ENC_SET_IDR_FRAME: c_int = 0x0032_000b;
     const MPP_ENC_GET_HDR_SYNC: c_int = 0x0032_000c;
-    const MPP_BUFFER_TYPE_EXT_DMA: c_int = 1;
+    // MppBufferType::MPP_BUFFER_TYPE_EXT_DMA = 2 (0 = NORMAL, 1 = ION, 2 = EXT_DMA, 3 = DRM).
+    const MPP_BUFFER_TYPE_EXT_DMA: c_int = 2;
+    /// Backing buffer size for synchronous SPS/PPS retrieval via `MPP_ENC_GET_HDR_SYNC`.
+    const HDR_SYNC_BUF_BYTES: usize = 4096;
 
     #[repr(C)]
     pub struct MppBufferInfo {
@@ -77,9 +160,12 @@ mod imp {
         fn mpp_frame_set_buffer(frame: MppFrame, buf: MppBuffer);
         fn mpp_frame_set_pts(frame: MppFrame, pts: i64);
 
+        fn mpp_packet_init(pkt: *mut MppPacket, data: *mut c_void, size: usize) -> c_int;
         fn mpp_packet_deinit(pkt: *mut MppPacket) -> c_int;
         fn mpp_packet_get_data(pkt: MppPacket) -> *mut c_void;
+        fn mpp_packet_get_pos(pkt: MppPacket) -> *mut c_void;
         fn mpp_packet_get_length(pkt: MppPacket) -> usize;
+        fn mpp_packet_set_length(pkt: MppPacket, size: usize);
         fn mpp_packet_is_intra(pkt: MppPacket) -> c_int;
 
         fn mpp_buffer_get_with_tag(
@@ -154,7 +240,7 @@ mod imp {
                 cfg,
                 width,
                 height,
-                bitrate_kbps: bitrate_kbps.max(500),
+                bitrate_kbps: clamp_bitrate_kbps(bitrate_kbps),
                 fps: fps.clamp(1, 60),
             };
             enc.apply_config()?;
@@ -175,11 +261,27 @@ mod imp {
         }
 
         fn apply_config(&mut self) -> Result<(), HardwareError> {
+            // Populate defaults from the encoder before applying overrides.
+            // SAFETY: `self.mpi`, `self.ctx`, and `self.cfg` are validated in `new`.
+            let get_rc = unsafe {
+                let control = (*self.mpi)
+                    .control
+                    .ok_or_else(|| HardwareError::Io("missing mpp control fn".to_string()))?;
+                control(self.ctx, MPP_ENC_GET_CFG, self.cfg)
+            };
+            if get_rc != 0 {
+                return Err(HardwareError::Io(format!(
+                    "MPP_ENC_GET_CFG failed: {get_rc}"
+                )));
+            }
+
             let w = i32::from(self.width);
             let h = i32::from(self.height);
             let hor_stride = (w + 15) & !15;
             let ver_stride = (h + 15) & !15;
-            let bps = self.bitrate_kbps.saturating_mul(1000) as i32;
+            let clamped_kbps = clamp_bitrate_kbps(self.bitrate_kbps);
+            self.bitrate_kbps = clamped_kbps;
+            let bps = (clamped_kbps as i32) * 1000;
             let fps = i32::from(self.fps);
 
             self.set_cfg_s32("prep:width", w)?;
@@ -187,7 +289,7 @@ mod imp {
             self.set_cfg_s32("prep:hor_stride", hor_stride)?;
             self.set_cfg_s32("prep:ver_stride", ver_stride)?;
             self.set_cfg_s32("prep:format", MPP_FMT_YUV420SP)?;
-            // H.264 High profile (100) / Baseline (66) — use Constrained Baseline (66) for widest WebCodecs/WebRTC compat.
+            // Use Constrained Baseline (66) for widest WebCodecs/WebRTC browser compatibility.
             self.set_cfg_s32("h264:profile", 66)?;
             self.set_cfg_s32("h264:level", 41)?;
             self.set_cfg_s32("rc:mode", 1)?; // CBR
@@ -292,8 +394,7 @@ mod imp {
         ) -> Result<BinaryVideoFrame, HardwareError> {
             let mut frame: MppFrame = ptr::null_mut();
             let mut packet: MppPacket = ptr::null_mut();
-            let hor_stride = (u32::from(width) + 15) & !15;
-            let ver_stride = (u32::from(height) + 15) & !15;
+            let (hor_stride, ver_stride, _) = nv12_aligned_layout(width, height);
 
             // SAFETY: All handles are checked and deterministically deinitialized before return.
             unsafe {
@@ -302,8 +403,8 @@ mod imp {
                 }
                 mpp_frame_set_width(frame, u32::from(width));
                 mpp_frame_set_height(frame, u32::from(height));
-                mpp_frame_set_hor_stride(frame, hor_stride);
-                mpp_frame_set_ver_stride(frame, ver_stride);
+                mpp_frame_set_hor_stride(frame, hor_stride as u32);
+                mpp_frame_set_ver_stride(frame, ver_stride as u32);
                 mpp_frame_set_fmt(frame, MPP_FMT_YUV420SP);
                 mpp_frame_set_buffer(frame, buf);
                 mpp_frame_set_pts(frame, pts_us as i64);
@@ -330,19 +431,26 @@ mod imp {
                 let is_intra = mpp_packet_is_intra(packet) != 0 || force_idr;
                 let mut out = Vec::new();
                 if is_intra {
+                    // Allocate a backing buffer and wrap it in a proper `MppPacket` handle,
+                    // then pass `hdr_pkt` directly to `MPP_ENC_GET_HDR_SYNC` (never `&mut null`).
+                    let mut hdr_buf = vec![0u8; HDR_SYNC_BUF_BYTES];
                     let mut hdr_pkt: MppPacket = ptr::null_mut();
-                    if let Some(control) = (*self.mpi).control
-                        && control(
-                            self.ctx,
-                            MPP_ENC_GET_HDR_SYNC,
-                            (&mut hdr_pkt as *mut MppPacket).cast::<c_void>(),
-                        ) == 0
+                    if mpp_packet_init(
+                        &mut hdr_pkt,
+                        hdr_buf.as_mut_ptr().cast::<c_void>(),
+                        hdr_buf.len(),
+                    ) == 0
                         && !hdr_pkt.is_null()
                     {
-                        let hptr = mpp_packet_get_data(hdr_pkt).cast::<u8>();
-                        let hlen = mpp_packet_get_length(hdr_pkt);
-                        if !hptr.is_null() && hlen > 0 {
-                            out.extend_from_slice(std::slice::from_raw_parts(hptr, hlen));
+                        mpp_packet_set_length(hdr_pkt, 0);
+                        if let Some(control) = (*self.mpi).control
+                            && control(self.ctx, MPP_ENC_GET_HDR_SYNC, hdr_pkt) == 0
+                        {
+                            let hptr = mpp_packet_get_pos(hdr_pkt).cast::<u8>();
+                            let hlen = mpp_packet_get_length(hdr_pkt);
+                            if !hptr.is_null() && hlen > 0 && hlen <= hdr_buf.len() {
+                                out.extend_from_slice(std::slice::from_raw_parts(hptr, hlen));
+                            }
                         }
                         mpp_packet_deinit(&mut hdr_pkt);
                     }
@@ -400,14 +508,16 @@ mod imp {
                 self.force_idr_hw()?;
             }
 
+            let (_hor_stride, _ver_stride, aligned_size) = nv12_aligned_layout(width, height);
             let mut buf: MppBuffer = ptr::null_mut();
             let tag = c"kvmkitd";
-            // SAFETY: Allocates MPP buffer of exact length, copies NV12 slice, and releases before return.
+            // SAFETY: Allocates MPP buffer of 16-aligned `hor_stride * ver_stride * 3 / 2` bytes,
+            // packs Y and UV planes row-by-row, and releases before return.
             let rc = unsafe {
                 mpp_buffer_get_with_tag(
                     ptr::null_mut(),
                     &mut buf,
-                    nv12.len(),
+                    aligned_size,
                     tag.as_ptr(),
                     tag.as_ptr(),
                 )
@@ -418,15 +528,22 @@ mod imp {
                 )));
             }
 
-            unsafe {
+            let pack_res = unsafe {
                 let dst = mpp_buffer_get_ptr(buf).cast::<u8>();
                 if dst.is_null() {
-                    mpp_buffer_put_with_caller(buf, tag.as_ptr());
-                    return Err(HardwareError::Io(
+                    Err(HardwareError::Io(
                         "mpp_buffer_get_ptr returned null".to_string(),
-                    ));
+                    ))
+                } else {
+                    let dst_slice = std::slice::from_raw_parts_mut(dst, aligned_size);
+                    pack_nv12_for_mpp(nv12, width, height, dst_slice).map(|_| ())
                 }
-                ptr::copy_nonoverlapping(nv12.as_ptr(), dst, nv12.len());
+            };
+            if let Err(err) = pack_res {
+                unsafe {
+                    mpp_buffer_put_with_caller(buf, tag.as_ptr());
+                }
+                return Err(err);
             }
 
             let res = self.encode_buffer(buf, width, height, pts_us, force_idr);
@@ -437,11 +554,7 @@ mod imp {
         }
 
         fn set_bitrate_kbps(&mut self, bitrate_kbps: u32) -> Result<(), HardwareError> {
-            self.bitrate_kbps = if bitrate_kbps == 0 {
-                4000
-            } else {
-                bitrate_kbps.clamp(500, 20_000)
-            };
+            self.bitrate_kbps = clamp_bitrate_kbps(bitrate_kbps);
             self.apply_config()
         }
     }
@@ -465,7 +578,8 @@ mod imp {
 
 #[cfg(not(all(target_os = "linux", feature = "rkmpp")))]
 mod imp {
-    use super::*;
+    use kvmkit_core::protocol::BinaryVideoFrame;
+    use kvmkit_core::traits::{HardwareError, VideoEncoder};
 
     /// Compile-clean stub when `--features rkmpp` or Linux is not active.
     pub struct RkmppEncoder;
@@ -522,5 +636,102 @@ mod tests {
             RkmppEncoder::new(1920, 1080, 60, 4000),
             Err(HardwareError::Unsupported(_))
         ));
+    }
+
+    #[test]
+    fn pack_nv12_1080p_aligns_ver_stride_to_1088_and_places_uv_plane_cleanly() {
+        let width: u16 = 1920;
+        let height: u16 = 1080;
+        let (hor_stride, ver_stride, total_bytes) = nv12_aligned_layout(width, height);
+        assert_eq!(hor_stride, 1920);
+        assert_eq!(ver_stride, 1088);
+        assert_eq!(total_bytes, 1920 * 1088 * 3 / 2);
+
+        let w = usize::from(width);
+        let h = usize::from(height);
+        let mut src = vec![0u8; w * h * 3 / 2];
+        // Tag first and last Y rows and first and last UV rows with distinct markers.
+        src[0..w].fill(0x11);
+        src[(h - 1) * w..h * w].fill(0x22);
+        let src_uv = w * h;
+        src[src_uv..src_uv + w].fill(0x33);
+        src[src_uv + (h / 2 - 1) * w..src_uv + (h / 2) * w].fill(0x44);
+
+        let mut dst = vec![0xFFu8; total_bytes];
+        let (hs, vs) = pack_nv12_for_mpp(&src, width, height, &mut dst).expect("pack 1080p nv12");
+        assert_eq!((hs, vs), (1920, 1088));
+
+        // First and last active Y rows copied cleanly.
+        assert!(dst[0..w].iter().all(|&b| b == 0x11));
+        assert!(
+            dst[(h - 1) * hor_stride..(h - 1) * hor_stride + w]
+                .iter()
+                .all(|&b| b == 0x22)
+        );
+        // Padding Y rows 1080..1088 are zeroed (not UV data and not OOB).
+        assert!(
+            dst[h * hor_stride..ver_stride * hor_stride]
+                .iter()
+                .all(|&b| b == 0x00)
+        );
+
+        // UV plane starts at exact offset `hor_stride * ver_stride` = 1920 * 1088.
+        let dst_uv = hor_stride * ver_stride;
+        assert_eq!(dst_uv, 1920 * 1088);
+        assert!(dst[dst_uv..dst_uv + w].iter().all(|&b| b == 0x33));
+        assert!(
+            dst[dst_uv + (h / 2 - 1) * hor_stride..dst_uv + (h / 2 - 1) * hor_stride + w]
+                .iter()
+                .all(|&b| b == 0x44)
+        );
+        // Trailing UV padding rows zeroed.
+        assert!(
+            dst[dst_uv + (h / 2) * hor_stride..total_bytes]
+                .iter()
+                .all(|&b| b == 0x00)
+        );
+    }
+
+    #[test]
+    fn pack_nv12_handles_non_16_aligned_width_and_height() {
+        // 18x18 -> hor_stride = 32, ver_stride = 32
+        let width: u16 = 18;
+        let height: u16 = 18;
+        let (hor_stride, ver_stride, total_bytes) = nv12_aligned_layout(width, height);
+        assert_eq!((hor_stride, ver_stride), (32, 32));
+        assert_eq!(total_bytes, 32 * 32 * 3 / 2);
+
+        let mut src = vec![0x55u8; 18 * 18 * 3 / 2];
+        for b in &mut src[18 * 18..] {
+            *b = 0xAA;
+        }
+        let mut dst = vec![0xFFu8; total_bytes];
+        pack_nv12_for_mpp(&src, width, height, &mut dst).expect("pack 18x18");
+
+        for row in 0..18 {
+            assert!(dst[row * 32..row * 32 + 18].iter().all(|&b| b == 0x55));
+            assert!(dst[row * 32 + 18..(row + 1) * 32].iter().all(|&b| b == 0));
+        }
+        let uv_base = 32 * 32;
+        for row in 0..9 {
+            assert!(
+                dst[uv_base + row * 32..uv_base + row * 32 + 18]
+                    .iter()
+                    .all(|&b| b == 0xAA)
+            );
+            assert!(
+                dst[uv_base + row * 32 + 18..uv_base + (row + 1) * 32]
+                    .iter()
+                    .all(|&b| b == 0)
+            );
+        }
+    }
+
+    #[test]
+    fn clamp_bitrate_prevents_i32_overflow() {
+        assert_eq!(clamp_bitrate_kbps(0), 4000);
+        assert_eq!(clamp_bitrate_kbps(10), MIN_BITRATE_KBPS);
+        assert_eq!(clamp_bitrate_kbps(u32::MAX), MAX_BITRATE_KBPS);
+        assert!(i32::try_from(clamp_bitrate_kbps(u32::MAX) * 1000).is_ok());
     }
 }

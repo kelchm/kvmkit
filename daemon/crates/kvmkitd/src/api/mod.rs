@@ -1,7 +1,8 @@
 //! Authenticated HTTP REST, WebSocket, and WebRTC API surface for `kvmkitd`.
 //!
-//! Enforces strict CSP, canonical origin and uniform CSRF checks, Bearer-over-cookie
-//! precedence, scoped authorization, and secret-free audit logging per
+//! Enforces strict CSP, canonical origin (HTTP/1.1 `Host` and HTTP/2 `:authority`)
+//! and uniform CSRF checks, Bearer-over-cookie precedence, scoped authorization,
+//! revocation-linked cancellation, and secret-free audit logging per
 //! `docs/design/security-architecture.md`.
 
 pub mod webui;
@@ -9,6 +10,7 @@ pub mod webui;
 use std::collections::VecDeque;
 use std::net::SocketAddr;
 use std::sync::{Arc, Mutex};
+use std::time::UNIX_EPOCH;
 
 use async_trait::async_trait;
 use axum::body::Body;
@@ -16,7 +18,7 @@ use axum::extract::{ConnectInfo, DefaultBodyLimit, Path, Query, State, WebSocket
 use axum::http::header::{
     AUTHORIZATION, CACHE_CONTROL, CONTENT_TYPE, COOKIE, HOST, ORIGIN, SET_COOKIE,
 };
-use axum::http::{HeaderMap, HeaderName, HeaderValue, Method, Request, StatusCode};
+use axum::http::{HeaderMap, HeaderName, HeaderValue, Method, Request, StatusCode, Uri};
 use axum::middleware::{self, Next};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{delete, get, patch, post};
@@ -27,11 +29,12 @@ use kvmkit_core::ipc_protocol::{IpcPayload, IpcRequest, IpcResponse};
 use kvmkit_core::protocol::{
     AuditEntry, AuthScope, Capabilities, CaptureEvent, OsStatus, SystemStatus,
 };
-use kvmkit_core::traits::{AudioSource, CaptureSource, HardwareError};
+use kvmkit_core::traits::{AudioSource, CaptureSource, Clock, HardwareError};
 use serde::{Deserialize, Serialize};
 use time::OffsetDateTime;
 use time::format_description::well_known::Rfc3339;
 use tokio::sync::broadcast;
+use tokio_util::sync::CancellationToken;
 
 use crate::auth::{AuthError, AuthIdentity, AuthManager};
 use crate::hid::HidEngine;
@@ -55,6 +58,8 @@ pub const STRICT_CSP: &str = "default-src 'self'; script-src 'self'; style-src '
 /// Shared runtime state backing the HTTP API, WebSockets, WebRTC, IPC, and `/metrics`.
 pub struct AppState {
     pub config: DaemonConfig,
+    pub clock: Arc<dyn Clock>,
+    pub shutdown: CancellationToken,
     pub auth: Arc<AuthManager>,
     pub tls: Option<Arc<TlsManager>>,
     pub capture: Arc<dyn CaptureSource>,
@@ -68,10 +73,53 @@ pub struct AppState {
     audit_log: Mutex<VecDeque<AuditEntry>>,
 }
 
+fn spawn_status_forwarder<T: Clone + Send + 'static>(
+    mut rx: broadcast::Receiver<T>,
+    status_tx: broadcast::Sender<()>,
+    shutdown: CancellationToken,
+) {
+    tokio::spawn(async move {
+        loop {
+            tokio::select! {
+                biased;
+                _ = shutdown.cancelled() => break,
+                res = rx.recv() => match res {
+                    Ok(_) | Err(broadcast::error::RecvError::Lagged(_)) => {
+                        let _ = status_tx.send(());
+                    }
+                    Err(broadcast::error::RecvError::Closed) => break,
+                },
+            }
+        }
+    });
+}
+
+/// Produce a token cancelled when either the principal or server shutdown cancels.
+fn link_cancel(principal: &CancellationToken, shutdown: &CancellationToken) -> CancellationToken {
+    let combined = CancellationToken::new();
+    if principal.is_cancelled() || shutdown.is_cancelled() {
+        combined.cancel();
+        return combined;
+    }
+    let p = principal.clone();
+    let s = shutdown.clone();
+    let c = combined.clone();
+    tokio::spawn(async move {
+        tokio::select! {
+            _ = p.cancelled() => c.cancel(),
+            _ = s.cancelled() => c.cancel(),
+            _ = c.cancelled() => {}
+        }
+    });
+    combined
+}
+
 impl AppState {
     #[allow(clippy::too_many_arguments)]
     pub fn new(
         config: DaemonConfig,
+        clock: Arc<dyn Clock>,
+        shutdown: CancellationToken,
         auth: Arc<AuthManager>,
         tls: Option<Arc<TlsManager>>,
         capture: Arc<dyn CaptureSource>,
@@ -85,6 +133,8 @@ impl AppState {
         let (status_tx, _) = broadcast::channel(64);
         let state = Arc::new(Self {
             config,
+            clock,
+            shutdown: shutdown.clone(),
             auth,
             tls,
             capture,
@@ -98,42 +148,50 @@ impl AppState {
             audit_log: Mutex::new(VecDeque::with_capacity(MAX_AUDIT_ENTRIES)),
         });
 
-        // Forward HID, switch, and capture changes onto the unified status notifier.
+        spawn_status_forwarder(
+            state.hid.subscribe_changes(),
+            state.status_tx.clone(),
+            shutdown.clone(),
+        );
+        spawn_status_forwarder(
+            state.switch.subscribe_changes(),
+            state.status_tx.clone(),
+            shutdown.clone(),
+        );
+        spawn_status_forwarder(
+            state.capture.subscribe_events(),
+            state.status_tx.clone(),
+            shutdown.clone(),
+        );
+
+        // Push fresh status immediately whenever WebRTC viewers connect, disconnect, or time out.
         {
             let tx = state.status_tx.clone();
-            let mut rx = state.hid.subscribe_changes();
-            tokio::spawn(async move {
-                while rx.recv().await.is_ok() {
-                    let _ = tx.send(());
-                }
-            });
-        }
-        {
-            let tx = state.status_tx.clone();
-            let mut rx = state.switch.subscribe_changes();
-            tokio::spawn(async move {
-                while rx.recv().await.is_ok() {
-                    let _ = tx.send(());
-                }
-            });
-        }
-        {
-            let tx = state.status_tx.clone();
-            let mut rx = state.capture.subscribe_events();
-            tokio::spawn(async move {
-                while rx.recv().await.is_ok() {
-                    let _ = tx.send(());
-                }
-            });
+            state.webrtc.set_on_peer_change(Arc::new(move || {
+                let _ = tx.send(());
+            }));
         }
 
-        // Enforce unified principal revocation -> HID neutral release.
+        // Enforce unified principal revocation -> HID neutral release; fail closed on broadcast lag.
         {
             let hid = Arc::clone(&state.hid);
             let mut rx = state.auth.subscribe_revocations();
+            let rev_shutdown = shutdown;
             tokio::spawn(async move {
-                while let Ok(principal) = rx.recv().await {
-                    let _ = hid.release_for_principal(&principal.to_string()).await;
+                loop {
+                    tokio::select! {
+                        biased;
+                        _ = rev_shutdown.cancelled() => break,
+                        res = rx.recv() => match res {
+                            Ok(principal) => {
+                                let _ = hid.release_for_principal(&principal.to_string()).await;
+                            }
+                            Err(broadcast::error::RecvError::Lagged(_)) => {
+                                let _ = hid.release_all().await;
+                            }
+                            Err(broadcast::error::RecvError::Closed) => break,
+                        },
+                    }
                 }
             });
         }
@@ -144,9 +202,16 @@ impl AppState {
 
     /// Append a strictly non-secret event to the bounded audit ring buffer.
     pub fn record_audit(&self, event: impl Into<String>) {
-        let timestamp_rfc3339 = OffsetDateTime::now_utc()
-            .format(&Rfc3339)
-            .unwrap_or_else(|_| "1970-01-01T00:00:00Z".to_string());
+        let now_secs = self
+            .clock
+            .now_system()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_secs() as i64)
+            .unwrap_or(0);
+        let timestamp_rfc3339 = OffsetDateTime::from_unix_timestamp(now_secs)
+            .ok()
+            .and_then(|t| t.format(&Rfc3339).ok())
+            .unwrap_or_else(|| "1970-01-01T00:00:00Z".to_string());
         let mut guard = self.audit_log.lock().expect("audit log lock poisoned");
         if guard.len() >= MAX_AUDIT_ENTRIES {
             guard.pop_back();
@@ -211,6 +276,18 @@ impl AppState {
         } else {
             OsSlot::A
         };
+        let now_unix = self
+            .clock
+            .now_system()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_secs() as i64)
+            .unwrap_or(0);
+        let tls_remaining_secs = self
+            .tls
+            .as_ref()
+            .and_then(|t| t.cert_expiry_unix())
+            .map(|exp| (exp - now_unix).max(0))
+            .unwrap_or(0);
         MetricsSnapshot {
             hdmi_signal: video.signal,
             hdmi_width: video.width,
@@ -223,11 +300,7 @@ impl AppState {
             os_slot,
             os_committed: os.committed,
             verity_errors_total: 0,
-            tls_cert_expiry_seconds: self
-                .tls
-                .as_ref()
-                .and_then(|t| t.cert_expiry_unix())
-                .unwrap_or(0),
+            tls_cert_expiry_seconds: tls_remaining_secs,
             host_mem_used_bytes: os.mem_used_mib * 1024 * 1024,
             host_mem_total_bytes: os.mem_total_mib * 1024 * 1024,
             host_soc_temp_celsius: os
@@ -242,11 +315,27 @@ impl AppState {
             .ok()
             .map(|s| s.trim().to_ascii_uppercase())
             .filter(|s| s == "A" || s == "B")
-            .unwrap_or_else(|| "A".to_string());
+            .unwrap_or_else(|| {
+                if self.config.mock_mode {
+                    "A".to_string()
+                } else {
+                    "unknown".to_string()
+                }
+            });
+
+        let committed = std::fs::read_to_string(self.config.boot_state_dir.join("committed"))
+            .ok()
+            .map(|s| matches!(s.trim(), "1" | "true" | "yes"))
+            .unwrap_or(self.config.mock_mode);
 
         let verity_active = self.config.boot_state_dir.join("verity-roothash").is_file();
 
-        let (mem_used_mib, mem_total_mib) = read_meminfo_mib().unwrap_or((184, 987));
+        let (mem_used_mib, mem_total_mib) =
+            read_meminfo_mib().unwrap_or(if self.config.mock_mode {
+                (184, 987)
+            } else {
+                (0, 0)
+            });
         let soc_temp_mc = read_soc_temp_mc().or(if self.config.mock_mode {
             Some(48_200)
         } else {
@@ -258,7 +347,7 @@ impl AppState {
                 if self.config.mock_mode {
                     "mock".to_string()
                 } else {
-                    "linux".to_string()
+                    "unknown".to_string()
                 },
             )
         });
@@ -267,7 +356,7 @@ impl AppState {
             build_id,
             kernel_release,
             active_slot,
-            committed: true,
+            committed,
             dm_verity: if verity_active {
                 "verified".to_string()
             } else if self.config.mock_mode {
@@ -330,7 +419,7 @@ fn read_os_release() -> Option<(String, String)> {
     let kernel = std::fs::read_to_string("/proc/sys/kernel/osrelease")
         .ok()
         .map(|s| s.trim().to_string())
-        .unwrap_or_else(|| "linux".to_string());
+        .unwrap_or_else(|| "unknown".to_string());
     Some((build_id?, kernel))
 }
 
@@ -370,7 +459,9 @@ impl ControlBridge for AppState {
         principal_id: &str,
         keys: &[String],
     ) -> Result<(), HardwareError> {
-        self.hid.send_key_combo(principal_id, keys).await
+        self.hid
+            .send_key_combo_with_cancel(principal_id, keys, self.shutdown.clone())
+            .await
     }
 
     async fn send_mouse_abs(
@@ -420,7 +511,11 @@ impl IpcHandler for AppState {
                     self.system_status().await,
                 ))),
             },
-            IpcRequest::Switch { port } => match self.switch.request_port(port, "ipc:root").await {
+            IpcRequest::Switch { port } => match self
+                .switch
+                .request_port_with_cancel(port, "ipc:root", self.shutdown.clone())
+                .await
+            {
                 Ok(st) => {
                     self.record_audit(format!("CLI switch requested · port {port}"));
                     IpcResponse::Ok {
@@ -432,7 +527,11 @@ impl IpcHandler for AppState {
             },
             IpcRequest::TypeText { text, delay_ms } => {
                 let char_count = text.chars().count();
-                match self.hid.start_paste("ipc:root", text, delay_ms).await {
+                match self
+                    .hid
+                    .start_paste_with_cancel("ipc:root", text, delay_ms, self.shutdown.clone())
+                    .await
+                {
                     Ok(()) => {
                         self.record_audit(format!(
                             "CLI paste started · {char_count} chars · {delay_ms} ms"
@@ -445,24 +544,25 @@ impl IpcHandler for AppState {
                     Err(e) => ipc_hw_err(e),
                 }
             }
-            IpcRequest::HoldKey { key, duration_secs } => {
-                match self
-                    .hid
-                    .start_bios_hold("ipc:root", key.clone(), duration_secs)
-                    .await
-                {
-                    Ok(()) => {
-                        self.record_audit(format!(
-                            "CLI BIOS hold started · {key} · {duration_secs}s"
-                        ));
-                        IpcResponse::Ok {
-                            message: Some(format!("Holding {key} for {duration_secs}s")),
-                            data: None,
-                        }
+            IpcRequest::HoldKey { key, duration_secs } => match self
+                .hid
+                .start_bios_hold_with_cancel(
+                    "ipc:root",
+                    key.clone(),
+                    duration_secs,
+                    self.shutdown.clone(),
+                )
+                .await
+            {
+                Ok(()) => {
+                    self.record_audit(format!("CLI BIOS hold started · {key} · {duration_secs}s"));
+                    IpcResponse::Ok {
+                        message: Some(format!("Holding {key} for {duration_secs}s")),
+                        data: None,
                     }
-                    Err(e) => ipc_hw_err(e),
                 }
-            }
+                Err(e) => ipc_hw_err(e),
+            },
             IpcRequest::CancelJob => match self.hid.cancel_job().await {
                 Ok(()) => {
                     self.record_audit("CLI cancelled active HID job");
@@ -773,6 +873,14 @@ fn normalize_host(scheme: &str, raw_host: &str) -> Option<String> {
     }
 }
 
+/// Extract the effective request authority across HTTP/1.1 (`Host` header) and HTTP/2 (`:authority` in URI).
+fn request_authority<'a>(headers: &'a HeaderMap, uri: &'a Uri) -> Option<&'a str> {
+    if let Some(auth) = uri.authority() {
+        return Some(auth.as_str());
+    }
+    headers.get(HOST).and_then(|v| v.to_str().ok())
+}
+
 /// Parse an `Origin` header into `(scheme, normalized_host)` if valid.
 fn parse_origin(origin: &str) -> Option<(&str, String)> {
     let (scheme, rest) = origin.trim().split_once("://")?;
@@ -787,8 +895,8 @@ fn parse_origin(origin: &str) -> Option<(&str, String)> {
     Some((scheme, normalized))
 }
 
-fn origin_matches_request(headers: &HeaderMap, scheme: &str) -> Result<bool, ()> {
-    let host_hdr = headers.get(HOST).and_then(|v| v.to_str().ok()).ok_or(())?;
+fn origin_matches_request(headers: &HeaderMap, uri: &Uri, scheme: &str) -> Result<bool, ()> {
+    let host_hdr = request_authority(headers, uri).ok_or(())?;
     let expected_host = normalize_host(scheme, host_hdr).ok_or(())?;
     if let Some(origin_hdr) = headers.get(ORIGIN) {
         let origin_str = origin_hdr.to_str().map_err(|_| ())?;
@@ -801,7 +909,7 @@ fn origin_matches_request(headers: &HeaderMap, scheme: &str) -> Result<bool, ()>
 }
 
 /// Enforce uniform browser CSRF checks for cookie/unauthenticated state-changing HTTP requests.
-fn check_browser_csrf(headers: &HeaderMap, scheme: &str) -> Result<(), Response> {
+fn check_browser_csrf(headers: &HeaderMap, uri: &Uri, scheme: &str) -> Result<(), Response> {
     let marker = headers
         .get(CSRF_HEADER_NAME)
         .and_then(|v| v.to_str().ok())
@@ -815,7 +923,7 @@ fn check_browser_csrf(headers: &HeaderMap, scheme: &str) -> Result<(), Response>
     }
 
     if headers.contains_key(ORIGIN) {
-        if !matches!(origin_matches_request(headers, scheme), Ok(true)) {
+        if !matches!(origin_matches_request(headers, uri, scheme), Ok(true)) {
             return Err(json_error(
                 StatusCode::FORBIDDEN,
                 "origin_mismatch",
@@ -860,21 +968,17 @@ fn extract_session_cookie(headers: &HeaderMap) -> Option<String> {
     None
 }
 
-enum AuthKind {
-    Bearer,
-    Cookie,
-}
-
 /// Authenticate an HTTP or WebSocket request.
 ///
 /// Bearer takes explicit precedence over cookie auth when both headers are present.
 fn authenticate_request(
     state: &AppState,
     headers: &HeaderMap,
+    uri: &Uri,
     method: &Method,
     required_scope: AuthScope,
     is_websocket: bool,
-) -> Result<(AuthIdentity, AuthKind), Response> {
+) -> Result<AuthIdentity, Response> {
     if !state.auth.is_configured() {
         return Err(map_auth_error(AuthError::NotConfigured));
     }
@@ -888,7 +992,7 @@ fn authenticate_request(
         if is_websocket
             && headers.contains_key(ORIGIN)
             && !matches!(
-                origin_matches_request(headers, state.listener_scheme()),
+                origin_matches_request(headers, uri, state.listener_scheme()),
                 Ok(true)
             )
         {
@@ -905,12 +1009,12 @@ fn authenticate_request(
         if !ident.scope.allows(required_scope) {
             return Err(map_auth_error(AuthError::Forbidden));
         }
-        return Ok((ident, AuthKind::Bearer));
+        return Ok(ident);
     }
 
     if is_websocket {
         if !matches!(
-            origin_matches_request(headers, state.listener_scheme()),
+            origin_matches_request(headers, uri, state.listener_scheme()),
             Ok(true)
         ) {
             return Err(json_error(
@@ -920,7 +1024,7 @@ fn authenticate_request(
             ));
         }
     } else if is_mutation {
-        check_browser_csrf(headers, state.listener_scheme())?;
+        check_browser_csrf(headers, uri, state.listener_scheme())?;
     }
 
     let Some(cookie) = extract_session_cookie(headers) else {
@@ -933,7 +1037,7 @@ fn authenticate_request(
     if !ident.scope.allows(required_scope) {
         return Err(map_auth_error(AuthError::Forbidden));
     }
-    Ok((ident, AuthKind::Cookie))
+    Ok(ident)
 }
 
 fn build_session_cookie(token: &str, secure: bool, clear: bool) -> String {
@@ -1015,10 +1119,11 @@ struct LoginRequest {
 async fn handle_auth_login(
     State(state): State<Arc<AppState>>,
     ConnectInfo(peer): ConnectInfo<SocketAddr>,
+    uri: Uri,
     headers: HeaderMap,
     Json(body): Json<LoginRequest>,
 ) -> Response {
-    if let Err(resp) = check_browser_csrf(&headers, state.listener_scheme()) {
+    if let Err(resp) = check_browser_csrf(&headers, &uri, state.listener_scheme()) {
         return resp;
     }
 
@@ -1047,10 +1152,17 @@ async fn handle_auth_login(
     }
 }
 
-async fn handle_auth_logout(State(state): State<Arc<AppState>>, headers: HeaderMap) -> Response {
-    if extract_bearer(&headers).is_none()
-        && let Err(resp) = check_browser_csrf(&headers, state.listener_scheme())
-    {
+async fn handle_auth_logout(
+    State(state): State<Arc<AppState>>,
+    uri: Uri,
+    headers: HeaderMap,
+) -> Response {
+    // Consistent with Bearer-over-cookie precedence: if Bearer auth is present,
+    // ignore cookie logout entirely (do not skip CSRF while revoking a cookie).
+    if extract_bearer(&headers).is_some() {
+        return StatusCode::NO_CONTENT.into_response();
+    }
+    if let Err(resp) = check_browser_csrf(&headers, &uri, state.listener_scheme()) {
         return resp;
     }
     if let Some(cookie) = extract_session_cookie(&headers) {
@@ -1065,28 +1177,55 @@ async fn handle_auth_logout(State(state): State<Arc<AppState>>, headers: HeaderM
     resp
 }
 
-async fn handle_capabilities(State(state): State<Arc<AppState>>, headers: HeaderMap) -> Response {
-    if let Err(resp) =
-        authenticate_request(&state, &headers, &Method::GET, AuthScope::Readonly, false)
-    {
+async fn handle_capabilities(
+    State(state): State<Arc<AppState>>,
+    uri: Uri,
+    headers: HeaderMap,
+) -> Response {
+    if let Err(resp) = authenticate_request(
+        &state,
+        &headers,
+        &uri,
+        &Method::GET,
+        AuthScope::Readonly,
+        false,
+    ) {
         return resp;
     }
     Json(state.capabilities()).into_response()
 }
 
-async fn handle_status(State(state): State<Arc<AppState>>, headers: HeaderMap) -> Response {
-    if let Err(resp) =
-        authenticate_request(&state, &headers, &Method::GET, AuthScope::Readonly, false)
-    {
+async fn handle_status(
+    State(state): State<Arc<AppState>>,
+    uri: Uri,
+    headers: HeaderMap,
+) -> Response {
+    if let Err(resp) = authenticate_request(
+        &state,
+        &headers,
+        &uri,
+        &Method::GET,
+        AuthScope::Readonly,
+        false,
+    ) {
         return resp;
     }
     Json(state.system_status().await).into_response()
 }
 
-async fn handle_snapshot(State(state): State<Arc<AppState>>, headers: HeaderMap) -> Response {
-    if let Err(resp) =
-        authenticate_request(&state, &headers, &Method::GET, AuthScope::Readonly, false)
-    {
+async fn handle_snapshot(
+    State(state): State<Arc<AppState>>,
+    uri: Uri,
+    headers: HeaderMap,
+) -> Response {
+    if let Err(resp) = authenticate_request(
+        &state,
+        &headers,
+        &uri,
+        &Method::GET,
+        AuthScope::Readonly,
+        false,
+    ) {
         return resp;
     }
     match state.capture.snapshot_png().await {
@@ -1103,17 +1242,25 @@ async fn handle_snapshot(State(state): State<Arc<AppState>>, headers: HeaderMap)
 async fn handle_switch_port(
     State(state): State<Arc<AppState>>,
     Path(port): Path<u8>,
+    uri: Uri,
     headers: HeaderMap,
 ) -> Response {
-    let (ident, _) =
-        match authenticate_request(&state, &headers, &Method::POST, AuthScope::Console, false) {
-            Ok(v) => v,
-            Err(resp) => return resp,
-        };
+    let ident = match authenticate_request(
+        &state,
+        &headers,
+        &uri,
+        &Method::POST,
+        AuthScope::Console,
+        false,
+    ) {
+        Ok(v) => v,
+        Err(resp) => return resp,
+    };
 
+    let cancel = link_cancel(&ident.cancel, &state.shutdown);
     match state
         .switch
-        .request_port(port, &ident.principal.to_string())
+        .request_port_with_cancel(port, &ident.principal.to_string(), cancel)
         .await
     {
         Ok(switch_state) => {
@@ -1128,12 +1275,22 @@ async fn handle_switch_port(
     }
 }
 
-async fn handle_hid_release(State(state): State<Arc<AppState>>, headers: HeaderMap) -> Response {
-    let (ident, _) =
-        match authenticate_request(&state, &headers, &Method::POST, AuthScope::Console, false) {
-            Ok(v) => v,
-            Err(resp) => return resp,
-        };
+async fn handle_hid_release(
+    State(state): State<Arc<AppState>>,
+    uri: Uri,
+    headers: HeaderMap,
+) -> Response {
+    let ident = match authenticate_request(
+        &state,
+        &headers,
+        &uri,
+        &Method::POST,
+        AuthScope::Console,
+        false,
+    ) {
+        Ok(v) => v,
+        Err(resp) => return resp,
+    };
     match state.hid.release_all().await {
         Ok(()) => {
             state.record_audit(format!(
@@ -1153,17 +1310,25 @@ struct KeyComboRequest {
 
 async fn handle_hid_key(
     State(state): State<Arc<AppState>>,
+    uri: Uri,
     headers: HeaderMap,
     Json(body): Json<KeyComboRequest>,
 ) -> Response {
-    let (ident, _) =
-        match authenticate_request(&state, &headers, &Method::POST, AuthScope::Console, false) {
-            Ok(v) => v,
-            Err(resp) => return resp,
-        };
+    let ident = match authenticate_request(
+        &state,
+        &headers,
+        &uri,
+        &Method::POST,
+        AuthScope::Console,
+        false,
+    ) {
+        Ok(v) => v,
+        Err(resp) => return resp,
+    };
+    let cancel = link_cancel(&ident.cancel, &state.shutdown);
     match state
         .hid
-        .send_key_combo(&ident.principal.to_string(), &body.keys)
+        .send_key_combo_with_cancel(&ident.principal.to_string(), &body.keys, cancel)
         .await
     {
         Ok(()) => StatusCode::NO_CONTENT.into_response(),
@@ -1184,18 +1349,31 @@ fn default_paste_delay_ms() -> u64 {
 
 async fn handle_hid_paste(
     State(state): State<Arc<AppState>>,
+    uri: Uri,
     headers: HeaderMap,
     Json(body): Json<PasteRequest>,
 ) -> Response {
-    let (ident, _) =
-        match authenticate_request(&state, &headers, &Method::POST, AuthScope::Console, false) {
-            Ok(v) => v,
-            Err(resp) => return resp,
-        };
+    let ident = match authenticate_request(
+        &state,
+        &headers,
+        &uri,
+        &Method::POST,
+        AuthScope::Console,
+        false,
+    ) {
+        Ok(v) => v,
+        Err(resp) => return resp,
+    };
     let char_count = body.text.chars().count();
+    let cancel = link_cancel(&ident.cancel, &state.shutdown);
     match state
         .hid
-        .start_paste(&ident.principal.to_string(), body.text, body.delay_ms)
+        .start_paste_with_cancel(
+            &ident.principal.to_string(),
+            body.text,
+            body.delay_ms,
+            cancel,
+        )
         .await
     {
         Ok(()) => {
@@ -1219,20 +1397,29 @@ struct HoldRequest {
 
 async fn handle_hid_hold(
     State(state): State<Arc<AppState>>,
+    uri: Uri,
     headers: HeaderMap,
     Json(body): Json<HoldRequest>,
 ) -> Response {
-    let (ident, _) =
-        match authenticate_request(&state, &headers, &Method::POST, AuthScope::Console, false) {
-            Ok(v) => v,
-            Err(resp) => return resp,
-        };
+    let ident = match authenticate_request(
+        &state,
+        &headers,
+        &uri,
+        &Method::POST,
+        AuthScope::Console,
+        false,
+    ) {
+        Ok(v) => v,
+        Err(resp) => return resp,
+    };
+    let cancel = link_cancel(&ident.cancel, &state.shutdown);
     match state
         .hid
-        .start_bios_hold(
+        .start_bios_hold_with_cancel(
             &ident.principal.to_string(),
             body.key.clone(),
             body.duration_secs,
+            cancel,
         )
         .await
     {
@@ -1249,12 +1436,22 @@ async fn handle_hid_hold(
     }
 }
 
-async fn handle_hid_cancel_job(State(state): State<Arc<AppState>>, headers: HeaderMap) -> Response {
-    let (ident, _) =
-        match authenticate_request(&state, &headers, &Method::DELETE, AuthScope::Console, false) {
-            Ok(v) => v,
-            Err(resp) => return resp,
-        };
+async fn handle_hid_cancel_job(
+    State(state): State<Arc<AppState>>,
+    uri: Uri,
+    headers: HeaderMap,
+) -> Response {
+    let ident = match authenticate_request(
+        &state,
+        &headers,
+        &uri,
+        &Method::DELETE,
+        AuthScope::Console,
+        false,
+    ) {
+        Ok(v) => v,
+        Err(resp) => return resp,
+    };
     match state.hid.cancel_job().await {
         Ok(()) => {
             state.record_audit(format!(
@@ -1267,10 +1464,19 @@ async fn handle_hid_cancel_job(State(state): State<Arc<AppState>>, headers: Head
     }
 }
 
-async fn handle_video_idr(State(state): State<Arc<AppState>>, headers: HeaderMap) -> Response {
-    if let Err(resp) =
-        authenticate_request(&state, &headers, &Method::POST, AuthScope::Console, false)
-    {
+async fn handle_video_idr(
+    State(state): State<Arc<AppState>>,
+    uri: Uri,
+    headers: HeaderMap,
+) -> Response {
+    if let Err(resp) = authenticate_request(
+        &state,
+        &headers,
+        &uri,
+        &Method::POST,
+        AuthScope::Console,
+        false,
+    ) {
         return resp;
     }
     match state.capture.force_idr().await {
@@ -1290,12 +1496,18 @@ struct VideoConfigRequest {
 
 async fn handle_video_config(
     State(state): State<Arc<AppState>>,
+    uri: Uri,
     headers: HeaderMap,
     Json(body): Json<VideoConfigRequest>,
 ) -> Response {
-    if let Err(resp) =
-        authenticate_request(&state, &headers, &Method::PATCH, AuthScope::Admin, false)
-    {
+    if let Err(resp) = authenticate_request(
+        &state,
+        &headers,
+        &uri,
+        &Method::PATCH,
+        AuthScope::Admin,
+        false,
+    ) {
         return resp;
     }
     match state
@@ -1318,12 +1530,18 @@ struct EdidRequest {
 
 async fn handle_display_edid(
     State(state): State<Arc<AppState>>,
+    uri: Uri,
     headers: HeaderMap,
     Json(body): Json<EdidRequest>,
 ) -> Response {
-    if let Err(resp) =
-        authenticate_request(&state, &headers, &Method::POST, AuthScope::Admin, false)
-    {
+    if let Err(resp) = authenticate_request(
+        &state,
+        &headers,
+        &uri,
+        &Method::POST,
+        AuthScope::Admin,
+        false,
+    ) {
         return resp;
     }
     match state.capture.set_edid(&body.mode).await {
@@ -1343,12 +1561,18 @@ struct SimulateSignalRequest {
 
 async fn handle_simulate_signal(
     State(state): State<Arc<AppState>>,
+    uri: Uri,
     headers: HeaderMap,
     Json(body): Json<SimulateSignalRequest>,
 ) -> Response {
-    if let Err(resp) =
-        authenticate_request(&state, &headers, &Method::POST, AuthScope::Admin, false)
-    {
+    if let Err(resp) = authenticate_request(
+        &state,
+        &headers,
+        &uri,
+        &Method::POST,
+        AuthScope::Admin,
+        false,
+    ) {
         return resp;
     }
     match state.capture.set_simulated_signal(body.present).await {
@@ -1364,10 +1588,19 @@ async fn handle_simulate_signal(
     }
 }
 
-async fn handle_usb_reconnect(State(state): State<Arc<AppState>>, headers: HeaderMap) -> Response {
-    if let Err(resp) =
-        authenticate_request(&state, &headers, &Method::POST, AuthScope::Admin, false)
-    {
+async fn handle_usb_reconnect(
+    State(state): State<Arc<AppState>>,
+    uri: Uri,
+    headers: HeaderMap,
+) -> Response {
+    if let Err(resp) = authenticate_request(
+        &state,
+        &headers,
+        &uri,
+        &Method::POST,
+        AuthScope::Admin,
+        false,
+    ) {
         return resp;
     }
     match state.hid.reconnect_usb().await {
@@ -1379,10 +1612,19 @@ async fn handle_usb_reconnect(State(state): State<Arc<AppState>>, headers: Heade
     }
 }
 
-async fn handle_media_list(State(state): State<Arc<AppState>>, headers: HeaderMap) -> Response {
-    if let Err(resp) =
-        authenticate_request(&state, &headers, &Method::GET, AuthScope::Readonly, false)
-    {
+async fn handle_media_list(
+    State(state): State<Arc<AppState>>,
+    uri: Uri,
+    headers: HeaderMap,
+) -> Response {
+    if let Err(resp) = authenticate_request(
+        &state,
+        &headers,
+        &uri,
+        &Method::GET,
+        AuthScope::Readonly,
+        false,
+    ) {
         return resp;
     }
     Json(state.media.list_status().await).into_response()
@@ -1396,16 +1638,28 @@ struct UploadQuery {
 async fn handle_media_upload(
     State(state): State<Arc<AppState>>,
     Query(query): Query<UploadQuery>,
+    uri: Uri,
     headers: HeaderMap,
     body: Body,
 ) -> Response {
-    if let Err(resp) =
-        authenticate_request(&state, &headers, &Method::POST, AuthScope::Admin, false)
-    {
-        return resp;
-    }
+    let ident = match authenticate_request(
+        &state,
+        &headers,
+        &uri,
+        &Method::POST,
+        AuthScope::Admin,
+        false,
+    ) {
+        Ok(v) => v,
+        Err(resp) => return resp,
+    };
+    let cancel = link_cancel(&ident.cancel, &state.shutdown);
     let stream = body.into_data_stream();
-    match state.media.upload_bytes(&query.name, stream).await {
+    match state
+        .media
+        .upload_bytes_with_cancel(&query.name, stream, cancel)
+        .await
+    {
         Ok(info) => {
             state.record_audit(format!(
                 "Media uploaded · {} ({} bytes)",
@@ -1425,12 +1679,18 @@ struct MediaAttachRequest {
 
 async fn handle_media_attach(
     State(state): State<Arc<AppState>>,
+    uri: Uri,
     headers: HeaderMap,
     Json(body): Json<MediaAttachRequest>,
 ) -> Response {
-    if let Err(resp) =
-        authenticate_request(&state, &headers, &Method::POST, AuthScope::Admin, false)
-    {
+    if let Err(resp) = authenticate_request(
+        &state,
+        &headers,
+        &uri,
+        &Method::POST,
+        AuthScope::Admin,
+        false,
+    ) {
         return resp;
     }
     match state.media.attach(&body.name).await {
@@ -1443,10 +1703,19 @@ async fn handle_media_attach(
     }
 }
 
-async fn handle_media_detach(State(state): State<Arc<AppState>>, headers: HeaderMap) -> Response {
-    if let Err(resp) =
-        authenticate_request(&state, &headers, &Method::POST, AuthScope::Admin, false)
-    {
+async fn handle_media_detach(
+    State(state): State<Arc<AppState>>,
+    uri: Uri,
+    headers: HeaderMap,
+) -> Response {
+    if let Err(resp) = authenticate_request(
+        &state,
+        &headers,
+        &uri,
+        &Method::POST,
+        AuthScope::Admin,
+        false,
+    ) {
         return resp;
     }
     match state.media.detach().await {
@@ -1462,11 +1731,17 @@ async fn handle_media_detach(State(state): State<Arc<AppState>>, headers: Header
 async fn handle_media_delete(
     State(state): State<Arc<AppState>>,
     Path(name): Path<String>,
+    uri: Uri,
     headers: HeaderMap,
 ) -> Response {
-    if let Err(resp) =
-        authenticate_request(&state, &headers, &Method::DELETE, AuthScope::Admin, false)
-    {
+    if let Err(resp) = authenticate_request(
+        &state,
+        &headers,
+        &uri,
+        &Method::DELETE,
+        AuthScope::Admin,
+        false,
+    ) {
         return resp;
     }
     match state.media.delete(&name).await {
@@ -1491,20 +1766,28 @@ struct WebRtcAnswerResponse {
 
 async fn handle_webrtc_offer(
     State(state): State<Arc<AppState>>,
+    uri: Uri,
     headers: HeaderMap,
     Json(body): Json<WebRtcOfferRequest>,
 ) -> Response {
-    let (ident, _) =
-        match authenticate_request(&state, &headers, &Method::POST, AuthScope::Console, false) {
-            Ok(v) => v,
-            Err(resp) => return resp,
-        };
+    let ident = match authenticate_request(
+        &state,
+        &headers,
+        &uri,
+        &Method::POST,
+        AuthScope::Console,
+        false,
+    ) {
+        Ok(v) => v,
+        Err(resp) => return resp,
+    };
 
+    let cancel = link_cancel(&ident.cancel, &state.shutdown);
     match state
         .webrtc
         .handle_offer(
             ident.principal.to_string(),
-            ident.cancel,
+            cancel,
             body.sdp,
             Arc::clone(&state.capture),
             Arc::clone(&state.audio),
@@ -1536,14 +1819,21 @@ async fn handle_webrtc_offer(
 
 async fn handle_ws_video(
     State(state): State<Arc<AppState>>,
+    uri: Uri,
     headers: HeaderMap,
     ws: WebSocketUpgrade,
 ) -> Response {
-    let (ident, _) =
-        match authenticate_request(&state, &headers, &Method::GET, AuthScope::Console, true) {
-            Ok(v) => v,
-            Err(resp) => return resp,
-        };
+    let ident = match authenticate_request(
+        &state,
+        &headers,
+        &uri,
+        &Method::GET,
+        AuthScope::Console,
+        true,
+    ) {
+        Ok(v) => v,
+        Err(resp) => return resp,
+    };
 
     let permit = match state
         .limiter
@@ -1561,23 +1851,31 @@ async fn handle_ws_video(
 
     let capture = Arc::clone(&state.capture);
     let status_tx = state.status_tx.clone();
+    let cancel = link_cancel(&ident.cancel, &state.shutdown);
     let _ = status_tx.send(());
     ws.on_upgrade(move |socket| async move {
-        serve_video_ws(socket, permit, ident.cancel, capture).await;
+        serve_video_ws(socket, permit, cancel, capture).await;
         let _ = status_tx.send(());
     })
 }
 
 async fn handle_ws_control(
     State(state): State<Arc<AppState>>,
+    uri: Uri,
     headers: HeaderMap,
     ws: WebSocketUpgrade,
 ) -> Response {
-    let (ident, _) =
-        match authenticate_request(&state, &headers, &Method::GET, AuthScope::Console, true) {
-            Ok(v) => v,
-            Err(resp) => return resp,
-        };
+    let ident = match authenticate_request(
+        &state,
+        &headers,
+        &uri,
+        &Method::GET,
+        AuthScope::Console,
+        true,
+    ) {
+        Ok(v) => v,
+        Err(resp) => return resp,
+    };
 
     let permit = match state
         .limiter
@@ -1594,9 +1892,10 @@ async fn handle_ws_control(
     };
 
     let principal_id = ident.principal.to_string();
+    let cancel = link_cancel(&ident.cancel, &state.shutdown);
     let bridge: Arc<dyn ControlBridge> = state.clone();
     ws.on_upgrade(move |socket| async move {
-        serve_control_ws(socket, permit, principal_id, ident.cancel, bridge).await;
+        serve_control_ws(socket, permit, principal_id, cancel, bridge).await;
     })
 }
 
@@ -1626,29 +1925,41 @@ mod tests {
     }
 
     #[test]
+    fn csrf_accepts_http2_uri_authority_without_host_header() {
+        let mut h = HeaderMap::new();
+        h.insert(ORIGIN, HeaderValue::from_static("https://127.0.0.1:8443"));
+        h.insert(
+            HeaderName::from_static(CSRF_HEADER_NAME),
+            HeaderValue::from_static("1"),
+        );
+        let h2_uri: Uri = "https://127.0.0.1:8443/api/auth/login".parse().unwrap();
+        assert!(check_browser_csrf(&h, &h2_uri, "https").is_ok());
+
+        let wrong_uri: Uri = "https://127.0.0.1:9443/api/auth/login".parse().unwrap();
+        assert!(check_browser_csrf(&h, &wrong_uri, "https").is_err());
+    }
+
+    #[test]
     fn csrf_requires_marker_and_matching_origin_or_sec_fetch() {
+        let uri: Uri = "/api/auth/login".parse().unwrap();
         let mut h = HeaderMap::new();
         h.insert(HOST, HeaderValue::from_static("127.0.0.1:8443"));
         h.insert(ORIGIN, HeaderValue::from_static("https://127.0.0.1:8443"));
-        // Missing X-KVMKit-Request
-        assert!(check_browser_csrf(&h, "https").is_err());
+        assert!(check_browser_csrf(&h, &uri, "https").is_err());
 
         h.insert(
             HeaderName::from_static(CSRF_HEADER_NAME),
             HeaderValue::from_static("1"),
         );
-        assert!(check_browser_csrf(&h, "https").is_ok());
+        assert!(check_browser_csrf(&h, &uri, "https").is_ok());
+        assert!(check_browser_csrf(&h, &uri, "http").is_err());
 
-        // Mismatched scheme fails
-        assert!(check_browser_csrf(&h, "http").is_err());
-
-        // Absent Origin falls back only to Sec-Fetch-Site: same-origin
         h.remove(ORIGIN);
-        assert!(check_browser_csrf(&h, "https").is_err());
+        assert!(check_browser_csrf(&h, &uri, "https").is_err());
         h.insert(
             HeaderName::from_static("sec-fetch-site"),
             HeaderValue::from_static("same-origin"),
         );
-        assert!(check_browser_csrf(&h, "https").is_ok());
+        assert!(check_browser_csrf(&h, &uri, "https").is_ok());
     }
 }

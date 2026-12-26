@@ -1,10 +1,8 @@
 //! Video capture, hardware encoding, and audio capture abstractions for `kvmkitd`.
 
-#[cfg(target_os = "linux")]
 pub mod alsa;
 pub mod mock;
 pub mod rkmpp;
-#[cfg(target_os = "linux")]
 pub mod v4l2;
 
 use std::sync::Arc;

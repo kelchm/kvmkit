@@ -149,6 +149,25 @@ fn try_adopt_systemd_socket() -> Result<Option<UnixListener>> {
         bail!("systemd-activated fd 3 is not a SOCK_STREAM socket");
     }
 
+    let mut sock_domain: libc::c_int = 0;
+    let mut domain_len = std::mem::size_of::<libc::c_int>() as libc::socklen_t;
+    let domain_rc = unsafe {
+        libc::getsockopt(
+            SD_LISTEN_FDS_START,
+            libc::SOL_SOCKET,
+            libc::SO_DOMAIN,
+            (&mut sock_domain as *mut libc::c_int).cast::<libc::c_void>(),
+            &mut domain_len,
+        )
+    };
+    if domain_rc != 0 {
+        return Err(std::io::Error::last_os_error())
+            .context("getsockopt(SO_DOMAIN) failed on systemd-activated IPC socket fd 3");
+    }
+    if sock_domain != libc::AF_UNIX {
+        bail!("systemd-activated fd 3 is not an AF_UNIX socket");
+    }
+
     // Ensure FD_CLOEXEC and O_NONBLOCK before handing the descriptor to Tokio.
     let fd_flags = unsafe { libc::fcntl(SD_LISTEN_FDS_START, libc::F_GETFD) };
     if fd_flags < 0 {

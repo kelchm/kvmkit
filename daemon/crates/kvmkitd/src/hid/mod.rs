@@ -45,7 +45,17 @@ struct State {
     lease: Option<(String, u64)>,
     keyboard: Keyboard,
     pending_neutral: bool,
+    shutting_down: bool,
+    last_paste: Option<PasteOutcome>,
     job: Option<Job>,
+}
+
+/// Number of characters whose press and release both succeeded.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PasteOutcome {
+    Completed(u32),
+    Cancelled(u32),
+    Failed(u32),
 }
 
 struct Job {
@@ -112,10 +122,28 @@ enum Release<'a> {
     Principal(&'a str),
     Owner(u64, u64),
     Job,
-    Finished(u64),
 }
 
 impl State {
+    fn ensure_running(&self) -> Result<()> {
+        if self.shutting_down {
+            return Err(HardwareError::HidDisconnected);
+        }
+        Ok(())
+    }
+
+    fn available(&self, recovery: bool) -> Result<()> {
+        self.ensure_running()?;
+        if self
+            .job
+            .as_ref()
+            .is_some_and(|job| !recovery || job.status.kind == JobKind::UsbReconnect)
+        {
+            return Err(busy());
+        }
+        Ok(())
+    }
+
     fn owns(&self, conn_id: u64, generation: u64) -> bool {
         self.owner_gen == generation && self.lease.as_ref().is_some_and(|(_, id)| *id == conn_id)
     }
@@ -125,9 +153,19 @@ impl State {
         self.lease = None;
         self.keyboard = Keyboard::default();
         if let Some(job) = self.job.take() {
+            if job.status.kind == JobKind::Paste {
+                self.last_paste = Some(PasteOutcome::Cancelled(job.status.progress));
+            }
             job.cancel.cancel();
         }
     }
+}
+
+fn check_principal(cancel: &CancellationToken) -> Result<()> {
+    if cancel.is_cancelled() {
+        return Err(HardwareError::Conflict("principal revoked".into()));
+    }
+    Ok(())
 }
 
 fn busy() -> HardwareError {
@@ -164,6 +202,10 @@ impl HidEngine {
         self.gadget.usb_class()
     }
 
+    pub fn last_paste_outcome(&self) -> Option<PasteOutcome> {
+        self.state().last_paste
+    }
+
     pub fn status(&self) -> HidStatus {
         let udc_state = self.sink.udc_state();
         let state = self.state();
@@ -179,28 +221,38 @@ impl HidEngine {
 
     // Check on both sides of the lock. A USB transaction holds the gate across
     // unbind/rebind, but concurrent job requests must still fail immediately.
-    async fn idle(&self) -> Result<OwnedMutexGuard<()>> {
-        if self.state().job.is_some() {
-            return Err(busy());
-        }
+    async fn enter(&self, recovery: bool) -> Result<OwnedMutexGuard<()>> {
+        self.state().available(recovery)?;
         let guard = self.gate.clone().lock_owned().await;
-        if self.state().job.is_some() {
-            return Err(busy());
-        }
+        self.state().available(recovery)?;
         Ok(guard)
+    }
+
+    async fn enter_for(&self, cancel: &CancellationToken) -> Result<OwnedMutexGuard<()>> {
+        let gate = tokio::select! {
+            biased;
+            _ = cancel.cancelled() => return Err(HardwareError::Conflict("principal revoked".into())),
+            gate = self.enter(false) => gate?,
+        };
+        check_principal(cancel)?;
+        Ok(gate)
     }
 
     // Always attempt all three endpoints, even when one is disconnected.
     // Mark pending before awaiting so an interrupted release also fails closed.
     async fn neutral(&self) -> Result<()> {
+        self.neutral_with_timeout(REPORT_TIMEOUT).await
+    }
+
+    async fn neutral_with_timeout(&self, per_report: Duration) -> Result<()> {
         {
             let mut state = self.state();
             state.keyboard = Keyboard::default();
             state.pending_neutral = true;
         }
-        let deadline = self.clock.now_monotonic() + REPORT_TIMEOUT * 3;
+        let deadline = self.clock.now_monotonic() + per_report * 3;
         let remaining =
-            || REPORT_TIMEOUT.min(deadline.saturating_duration_since(self.clock.now_monotonic()));
+            || per_report.min(deadline.saturating_duration_since(self.clock.now_monotonic()));
         let keyboard = self
             .sink
             .write_keyboard(KEYBOARD_NEUTRAL, remaining())
@@ -241,9 +293,10 @@ impl HidEngine {
     }
 
     pub async fn acquire_capture(&self, principal_id: &str, conn_id: u64) -> Result<u64> {
-        let _gate = self.idle().await?;
+        let _gate = self.enter(false).await?;
         self.take_over().await?;
         let mut state = self.state();
+        state.ensure_running()?;
         state.lease = Some((principal_id.into(), conn_id));
         self.changed();
         Ok(state.owner_gen)
@@ -264,9 +317,6 @@ impl HidEngine {
                             .is_some_and(|job| job.principal.as_deref() == Some(id))
                 }
                 Release::Job => state.job.is_some(),
-                Release::Finished(generation) => {
-                    state.owner_gen == generation && state.job.is_some()
-                }
             };
             if !matches {
                 return Ok(());
@@ -293,18 +343,42 @@ impl HidEngine {
     }
 
     pub async fn shutdown_bounded(&self, timeout: Duration) {
-        if let Some(job) = &self.state().job {
-            job.cancel.cancel();
+        let deadline = tokio::time::Instant::now() + timeout;
+        let mut changes = self.subscribe_changes();
+        {
+            let mut state = self.state();
+            state.shutting_down = true;
+            if let Some(job) = &state.job {
+                job.cancel.cancel();
+            }
         }
-        let _ = tokio::time::timeout(timeout, self.release_all()).await;
+        // Give a sleeping worker a chance to retire, reserving most of the
+        // same budget for the final release even if the worker is blocked.
+        let grace = (timeout / 4).min(Duration::from_millis(50));
+        let _ = tokio::time::timeout(grace, async {
+            while self.state().job.is_some() {
+                let _ = changes.recv().await;
+            }
+        })
+        .await;
+        let _ = tokio::time::timeout_at(deadline, async {
+            let _gate = self.gate.lock().await;
+            self.state().invalidate();
+            // A stalled keyboard must leave time for both mouse endpoints.
+            let budget = deadline.saturating_duration_since(tokio::time::Instant::now());
+            self.neutral_with_timeout(REPORT_TIMEOUT.min(budget / 3))
+                .await
+        })
+        .await;
     }
 
     async fn interactive(&self, conn_id: u64, generation: u64) -> Result<OwnedMutexGuard<()>> {
-        let gate = self.idle().await?;
+        let gate = self.enter(false).await?;
         if !self.state().owns(conn_id, generation) {
             return Err(HardwareError::Conflict("capture lease expired".into()));
         }
         self.recover().await?;
+        self.state().ensure_running()?;
         Ok(gate)
     }
 
@@ -370,27 +444,54 @@ impl HidEngine {
         )
     }
 
-    pub async fn send_key_combo(&self, _principal_id: &str, keys: &[String]) -> Result<()> {
+    pub async fn send_key_combo(&self, principal_id: &str, keys: &[String]) -> Result<()> {
+        self.send_key_combo_with_cancel(principal_id, keys, CancellationToken::new())
+            .await
+    }
+
+    pub async fn send_key_combo_with_cancel(
+        &self,
+        _principal_id: &str,
+        keys: &[String],
+        principal_cancel: CancellationToken,
+    ) -> Result<()> {
+        self.state().ensure_running()?;
+        let gate = self.enter_for(&principal_cancel).await?;
         let report = Keyboard::chord(keys)?;
-        let gate = self.idle().await?;
-        self.take_over().await?;
+        // Clear held input without expiring the interactive capture lease.
+        self.neutral().await?;
         // Keep the brief chord and its release together even if the caller drops.
         let engine = self.clone();
         tokio::spawn(async move {
             let _gate = gate;
-            let result = engine.sink.write_keyboard(report, REPORT_TIMEOUT).await;
-            if result.is_ok() {
-                tokio::time::sleep(Duration::from_millis(40)).await;
+            engine.state().ensure_running()?;
+            check_principal(&principal_cancel)?;
+            let result = async {
+                engine.sink.write_keyboard(report, REPORT_TIMEOUT).await?;
+                tokio::select! {
+                    biased;
+                    _ = principal_cancel.cancelled() => check_principal(&principal_cancel),
+                    _ = tokio::time::sleep(Duration::from_millis(40)) => Ok(()),
+                }
             }
+            .await;
             result.and(engine.neutral().await)
         })
         .await
         .map_err(|_| HardwareError::Io("chord interrupted".into()))?
     }
 
-    fn register(&self, principal: Option<&str>, kind: JobKind, label: &str, total: u32) -> Running {
-        let cancel = CancellationToken::new();
+    fn register(
+        &self,
+        principal: Option<&str>,
+        kind: JobKind,
+        label: &str,
+        total: u32,
+        cancel: CancellationToken,
+    ) -> Result<Running> {
         let mut state = self.state();
+        state.ensure_running()?;
+        check_principal(&cancel)?;
         state.job = Some(Job {
             principal: principal.map(str::to_owned),
             cancel: cancel.clone(),
@@ -403,11 +504,11 @@ impl HidEngine {
             },
         });
         self.changed();
-        Running {
+        Ok(Running {
             engine: self.clone(),
             generation: state.owner_gen,
             cancel,
-        }
+        })
     }
 
     async fn start(
@@ -416,13 +517,32 @@ impl HidEngine {
         kind: JobKind,
         label: &str,
         total: u32,
+        principal_cancel: CancellationToken,
     ) -> Result<Running> {
-        let _gate = self.idle().await?;
+        let _gate = self.enter_for(&principal_cancel).await?;
         self.take_over().await?;
-        Ok(self.register(Some(principal), kind, label, total))
+        self.register(
+            Some(principal),
+            kind,
+            label,
+            total,
+            principal_cancel.child_token(),
+        )
     }
 
     pub async fn start_paste(&self, principal_id: &str, text: String, delay_ms: u64) -> Result<()> {
+        self.start_paste_with_cancel(principal_id, text, delay_ms, CancellationToken::new())
+            .await
+    }
+
+    pub async fn start_paste_with_cancel(
+        &self,
+        principal_id: &str,
+        text: String,
+        delay_ms: u64,
+        principal_cancel: CancellationToken,
+    ) -> Result<()> {
+        self.state().ensure_running()?;
         if text.len() > 16 * 1024 || text.is_empty() {
             return Err(HardwareError::InvalidArgument(
                 "paste requires 1–16384 bytes".into(),
@@ -431,6 +551,7 @@ impl HidEngine {
         // Validate everything before emitting the first key. Never include the
         // text or an offending character in status, logs or errors.
         let reports = text
+            .replace("\r\n", "\n")
             .chars()
             .map(|c| {
                 ascii_char_to_hid(c)
@@ -441,7 +562,13 @@ impl HidEngine {
             })
             .collect::<Result<Vec<_>>>()?;
         let job = self
-            .start(principal_id, JobKind::Paste, "Paste", reports.len() as u32)
+            .start(
+                principal_id,
+                JobKind::Paste,
+                "Paste",
+                reports.len() as u32,
+                principal_cancel,
+            )
             .await?;
         tokio::spawn(async move {
             let _ = job
@@ -457,6 +584,18 @@ impl HidEngine {
         key: String,
         duration_secs: u64,
     ) -> Result<()> {
+        self.start_bios_hold_with_cancel(principal_id, key, duration_secs, CancellationToken::new())
+            .await
+    }
+
+    pub async fn start_bios_hold_with_cancel(
+        &self,
+        principal_id: &str,
+        key: String,
+        duration_secs: u64,
+        principal_cancel: CancellationToken,
+    ) -> Result<()> {
+        self.state().ensure_running()?;
         if !(1..=120).contains(&duration_secs) {
             return Err(HardwareError::InvalidArgument(
                 "hold duration must be 1–120 seconds".into(),
@@ -469,6 +608,7 @@ impl HidEngine {
                 JobKind::BiosHold,
                 "BIOS hold",
                 duration_secs as u32,
+                principal_cancel,
             )
             .await?;
         tokio::spawn(async move {
@@ -484,6 +624,25 @@ impl HidEngine {
         hold: Duration,
         inter_key: Duration,
     ) -> Result<()> {
+        self.run_hotkey_sequence_with_cancel(
+            principal_id,
+            keys,
+            hold,
+            inter_key,
+            CancellationToken::new(),
+        )
+        .await
+    }
+
+    pub async fn run_hotkey_sequence_with_cancel(
+        &self,
+        principal_id: &str,
+        keys: &[String],
+        hold: Duration,
+        inter_key: Duration,
+        principal_cancel: CancellationToken,
+    ) -> Result<()> {
+        self.state().ensure_running()?;
         if keys.is_empty() {
             return Err(HardwareError::InvalidArgument("empty sequence".into()));
         }
@@ -497,6 +656,7 @@ impl HidEngine {
                 JobKind::Switch,
                 "Switch",
                 reports.len() as u32,
+                principal_cancel,
             )
             .await?;
         // Abandoning a switch request stops the sequence but leaves a worker
@@ -508,9 +668,23 @@ impl HidEngine {
     }
 
     async fn usb(&self, action: UsbAction) -> Result<()> {
-        let gate = self.idle().await?;
-        self.take_over().await?;
-        let job = self.register(None, JobKind::UsbReconnect, "USB reconnect", 1);
+        let recovery = matches!(action, UsbAction::Reconnect | UsbAction::Detach);
+        let gate = self.enter(recovery).await?;
+        match self.take_over().await {
+            Err(
+                HardwareError::HidTimeout
+                | HardwareError::HidDisconnected
+                | HardwareError::PendingNeutral,
+            ) if recovery => (),
+            result => result?,
+        }
+        let job = self.register(
+            None,
+            JobKind::UsbReconnect,
+            "USB reconnect",
+            1,
+            CancellationToken::new(),
+        )?;
         // Once unbind starts, caller cancellation must never strand the UDC.
         tokio::spawn(async move {
             let _gate = gate;
@@ -525,6 +699,7 @@ impl HidEngine {
     }
 
     async fn change_gadget(&self, action: UsbAction) -> Result<()> {
+        self.state().ensure_running()?;
         self.sink.close_handles().await?;
         let result = match &action {
             UsbAction::Attach(path) => self.gadget.attach_readonly_image(path).await,
@@ -541,6 +716,9 @@ impl HidEngine {
             rollback?;
         } else if reopened.is_err() {
             self.state().pending_neutral = true;
+        } else if !matches!(action, UsbAction::Attach(_)) {
+            // A reopened descriptor alone does not prove the host accepts input.
+            return result.and(self.neutral().await);
         }
         result.and(reopened)
     }
@@ -569,6 +747,8 @@ impl Running {
             return Err(HardwareError::Conflict("HID job cancelled".into()));
         }
         self.engine.recover().await?;
+        self.engine.state().ensure_running()?;
+        check_principal(&self.cancel)?;
         self.engine.written(
             self.engine
                 .sink
@@ -599,6 +779,42 @@ impl Running {
         }
     }
 
+    async fn finish(&self, result: Result<()>) -> Result<()> {
+        let _gate = self.engine.gate.lock().await;
+        // During shutdown the coordinator owns the final bounded release.
+        let shutdown = {
+            let state = self.engine.state();
+            if state.owner_gen != self.generation {
+                return Err(HardwareError::Conflict("HID job cancelled".into()));
+            }
+            state.shutting_down
+        };
+        let release = if shutdown {
+            Ok(())
+        } else {
+            self.engine.neutral().await
+        };
+        let mut state = self.engine.state();
+        let cancelled = self.cancel.is_cancelled();
+        let job = state.job.take().expect("current generation owns the job");
+        if job.status.kind == JobKind::Paste {
+            let count = job.status.progress;
+            state.last_paste = Some(if cancelled {
+                PasteOutcome::Cancelled(count)
+            } else if result.is_err() || release.is_err() {
+                PasteOutcome::Failed(count)
+            } else {
+                PasteOutcome::Completed(count)
+            });
+        }
+        state.invalidate();
+        self.engine.changed();
+        if cancelled {
+            return Err(HardwareError::Conflict("HID job cancelled".into()));
+        }
+        result.and(release)
+    }
+
     async fn sequence(
         self,
         reports: Vec<[u8; 8]>,
@@ -618,11 +834,7 @@ impl Running {
             Ok(())
         }
         .await;
-        result.and(
-            self.engine
-                .release(Release::Finished(self.generation))
-                .await,
-        )
+        self.finish(result).await
     }
 
     async fn hold(self, report: [u8; 8], duration: Duration) {
@@ -653,10 +865,7 @@ impl Running {
                 }
             }
         }
-        let _ = self
-            .engine
-            .release(Release::Finished(self.generation))
-            .await;
+        let _ = self.finish(Ok(())).await;
     }
 }
 

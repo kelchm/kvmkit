@@ -19,7 +19,8 @@ use argon2::{Algorithm, Argon2, Params, PasswordHasher, Version};
 use base64::Engine;
 use clap::{Subcommand, ValueEnum};
 use kvmkit_core::auth_schema::{
-    API_TOKEN_PREFIX, ApiTokenRecord, AuthFile, ZeroizingString, parse_api_token,
+    API_TOKEN_PREFIX, ARGON2_MEMORY_KIB, ARGON2_OUTPUT_LEN, ARGON2_PARALLELISM, ARGON2_TIME_COST,
+    ApiTokenRecord, AuthFile, ZeroizingString, parse_api_token,
 };
 use kvmkit_core::ipc_protocol::IpcRequest;
 use kvmkit_core::protocol::AuthScope;
@@ -34,15 +35,6 @@ use crate::client::{NotifyOutcome, notify_daemon_optional};
 
 /// Default path for the root-owned mutable credential file.
 pub const DEFAULT_AUTH_FILE: &str = "/persist/kvmkit/auth.json";
-
-/// Argon2id memory cost in KiB (64 MiB), matching `docs/design/security-architecture.md`.
-const ARGON2_MEMORY_KIB: u32 = 65_536;
-/// Argon2id iteration count.
-const ARGON2_TIME_COST: u32 = 3;
-/// Argon2id parallelism.
-const ARGON2_PARALLELISM: u32 = 1;
-/// Argon2id derived key length in bytes.
-const ARGON2_OUTPUT_LEN: usize = 32;
 /// Password input upper bound in bytes.
 const MAX_PASSWORD_BYTES: usize = 4096;
 

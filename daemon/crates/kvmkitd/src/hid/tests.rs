@@ -175,7 +175,7 @@ async fn paste_excludes_jobs_and_principal_cancellation_cannot_release_next_leas
         Err(HardwareError::Conflict(_))
     ));
     assert!(matches!(
-        hid.reconnect_usb().await,
+        hid.attach_media_image(Path::new("test.iso")).await,
         Err(HardwareError::Conflict(_))
     ));
     assert!(matches!(
@@ -188,6 +188,7 @@ async fn paste_excludes_jobs_and_principal_cancellation_cannot_release_next_leas
         Err(HardwareError::Conflict(_))
     ));
     hid.release_for_principal("one").await.unwrap();
+    assert_eq!(hid.last_paste_outcome(), Some(PasteOutcome::Cancelled(1)));
     assert!(hid.status().active_job.is_none());
     assert!(sink.reports().ends_with(&neutral()));
     let new = hid.acquire_capture("two", 3).await.unwrap();
@@ -309,4 +310,283 @@ async fn bios_reasserts_after_disconnect_and_neutral_recovery() {
     assert!(!hid.status().pending_neutral);
     hid.cancel_job().await.unwrap();
     assert!(sink.reports().ends_with(&neutral()));
+}
+
+#[derive(Default)]
+struct ControlledSink {
+    inner: MockHidSink,
+    keyboard: AsyncMutex<()>,
+}
+
+#[async_trait::async_trait]
+impl HidSink for ControlledSink {
+    async fn write_keyboard(&self, report: [u8; 8], timeout: Duration) -> Result<()> {
+        let _guard = self.keyboard.lock().await;
+        self.inner.write_keyboard(report, timeout).await
+    }
+
+    async fn write_abs_mouse(&self, report: [u8; 6], timeout: Duration) -> Result<()> {
+        self.inner.write_abs_mouse(report, timeout).await
+    }
+
+    async fn write_rel_mouse(&self, report: [u8; 4], timeout: Duration) -> Result<()> {
+        self.inner.write_rel_mouse(report, timeout).await
+    }
+
+    async fn close_handles(&self) -> Result<()> {
+        self.inner.close_handles().await
+    }
+
+    async fn reopen_handles(&self, timeout: Duration) -> Result<()> {
+        assert!(self.inner.handles_closed());
+        self.inner.set_stalled(false);
+        self.inner.set_disconnected(false);
+        self.inner.reopen_handles(timeout).await
+    }
+
+    fn udc_state(&self) -> String {
+        self.inner.udc_state()
+    }
+
+    fn write_stalls(&self) -> u64 {
+        self.inner.write_stalls()
+    }
+}
+
+#[tokio::test]
+async fn shutdown_blocks_queued_input_and_chord_paused_at_initial_neutral() {
+    let sink = Arc::new(ControlledSink::default());
+    let hid = HidEngine::new(
+        sink.clone(),
+        Arc::new(MockGadgetManager::new()),
+        Arc::new(SystemClock),
+    );
+    let generation = hid.acquire_capture("one", 1).await.unwrap();
+    let pause = sink.keyboard.lock().await;
+    let keys = ["KeyA".into()];
+    let mut combo = std::pin::pin!(hid.send_key_combo("one", &keys));
+    assert!(futures_util::poll!(combo.as_mut()).is_pending());
+    let mut queued = std::pin::pin!(hid.send_key_event(1, generation, "KeyB", true, 0));
+    assert!(futures_util::poll!(queued.as_mut()).is_pending());
+    let mut shutdown = std::pin::pin!(hid.shutdown_bounded(Duration::from_secs(1)));
+    assert!(futures_util::poll!(shutdown.as_mut()).is_pending());
+    assert!(matches!(
+        hid.send_key_event(1, generation, "KeyC", true, 0).await,
+        Err(HardwareError::HidDisconnected)
+    ));
+    drop(pause);
+    let (combo, queued, ()) = tokio::join!(combo, queued, shutdown);
+    assert!(matches!(combo, Err(HardwareError::HidDisconnected)));
+    assert!(matches!(queued, Err(HardwareError::HidDisconnected)));
+    assert!(matches!(
+        hid.acquire_capture("one", 1).await,
+        Err(HardwareError::HidDisconnected)
+    ));
+    for result in [
+        hid.send_key_combo("one", &keys).await,
+        hid.send_mouse_abs(1, generation, 0, 0, 1, 0).await,
+        hid.send_mouse_rel(1, generation, 0, 0, 1, 0).await,
+        hid.start_paste("one", "a".into(), 0).await,
+        hid.start_bios_hold("one", "F2".into(), 1).await,
+        hid.run_hotkey_sequence("one", &keys, Duration::ZERO, Duration::ZERO)
+            .await,
+        hid.reconnect_usb().await,
+        hid.attach_media_image(Path::new("one.iso")).await,
+        hid.detach_media_image().await,
+    ] {
+        assert!(matches!(result, Err(HardwareError::HidDisconnected)));
+    }
+    assert_eq!(sink.inner.reports(), neutral().repeat(3));
+}
+
+#[tokio::test]
+async fn queued_revoked_requests_never_touch_an_existing_lease() {
+    let (hid, sink, _) = setup();
+    let generation = hid.acquire_capture("one", 1).await.unwrap();
+    hid.send_key_event(1, generation, "Alt", true, 0)
+        .await
+        .unwrap();
+    let reports = sink.reports();
+    let gate = hid.gate.lock().await;
+    let cancel = CancellationToken::new();
+    let keys = ["KeyA".into()];
+    let mut jobs: Vec<std::pin::Pin<Box<dyn Future<Output = Result<()>> + '_>>> = vec![
+        Box::pin(hid.start_paste_with_cancel("two", "a".into(), 0, cancel.clone())),
+        Box::pin(hid.start_bios_hold_with_cancel("two", "F2".into(), 120, cancel.clone())),
+        Box::pin(hid.run_hotkey_sequence_with_cancel(
+            "two",
+            &keys,
+            Duration::ZERO,
+            Duration::ZERO,
+            cancel.clone(),
+        )),
+        Box::pin(hid.send_key_combo_with_cancel("two", &keys, cancel.clone())),
+    ];
+    for job in &mut jobs {
+        assert!(futures_util::poll!(job.as_mut()).is_pending());
+    }
+    cancel.cancel();
+    drop(gate);
+    for job in jobs {
+        assert!(
+            matches!(job.await, Err(HardwareError::Conflict(msg)) if msg == "principal revoked")
+        );
+    }
+    assert_eq!(sink.reports(), reports);
+    assert_eq!(hid.status().held_modifiers, ["Alt"]);
+    assert_eq!(hid.status().owner_generation, generation);
+}
+
+#[tokio::test]
+async fn principal_revocation_releases_running_paste_hold_and_hotkeys() {
+    let (hid, sink, _) = setup();
+    let cancel = CancellationToken::new();
+    hid.start_paste_with_cancel("one", "ab".into(), 60_000, cancel.clone())
+        .await
+        .unwrap();
+    until(&hid, || {
+        hid.status().active_job.is_some_and(|job| job.progress == 1)
+    })
+    .await;
+    cancel.cancel();
+    until(&hid, || {
+        hid.last_paste_outcome() == Some(PasteOutcome::Cancelled(1))
+    })
+    .await;
+    assert!(sink.reports().ends_with(&neutral()));
+
+    let cancel = CancellationToken::new();
+    hid.start_bios_hold_with_cancel("one", "F2".into(), 120, cancel.clone())
+        .await
+        .unwrap();
+    until(&hid, || {
+        sink.reports().last() == Some(&Keyboard([0, 0, 59, 0, 0, 0, 0, 0]))
+    })
+    .await;
+    cancel.cancel();
+    until(&hid, || hid.status().active_job.is_none()).await;
+    assert!(sink.reports().ends_with(&neutral()));
+
+    let cancel = CancellationToken::new();
+    let keys = ["KeyA".into(), "KeyB".into()];
+    let mut seq = std::pin::pin!(hid.run_hotkey_sequence_with_cancel(
+        "one",
+        &keys,
+        Duration::ZERO,
+        Duration::from_secs(60),
+        cancel.clone()
+    ));
+    assert!(futures_util::poll!(seq.as_mut()).is_pending());
+    until(&hid, || {
+        hid.status().active_job.is_some_and(|job| job.progress == 1)
+    })
+    .await;
+    cancel.cancel();
+    let result = tokio::time::timeout(Duration::from_secs(2), seq)
+        .await
+        .expect("revoked hotkey sequence still running");
+    assert!(matches!(result, Err(HardwareError::Conflict(_))));
+    assert!(sink.reports().ends_with(&neutral()));
+}
+
+#[tokio::test]
+async fn recovery_actions_cancel_jobs_and_retry_all_endpoints_after_reopen() {
+    for detach in [false, true] {
+        let sink = Arc::new(ControlledSink::default());
+        let gadget = Arc::new(MockGadgetManager::new());
+        let hid = HidEngine::new(sink.clone(), gadget.clone(), Arc::new(SystemClock));
+        let image = Path::new("one.iso");
+        hid.attach_media_image(image).await.unwrap();
+        hid.start_paste("one", "ab".into(), 60_000).await.unwrap();
+        until(&hid, || {
+            hid.status().active_job.is_some_and(|job| job.progress == 1)
+        })
+        .await;
+        if detach {
+            hid.detach_media_image().await.unwrap();
+        } else {
+            hid.reconnect_usb().await.unwrap();
+        }
+        assert_eq!(hid.last_paste_outcome(), Some(PasteOutcome::Cancelled(1)));
+        assert!(hid.status().active_job.is_none());
+        if detach {
+            hid.attach_media_image(image).await.unwrap();
+        }
+        let generation = hid.acquire_capture("one", 1).await.unwrap();
+        sink.inner.set_stalled(true);
+        assert!(matches!(
+            hid.send_key_event(1, generation, "KeyA", true, 0).await,
+            Err(HardwareError::HidTimeout)
+        ));
+        assert!(hid.status().pending_neutral);
+        let before = sink.inner.reports().len();
+        if detach {
+            hid.detach_media_image().await.unwrap();
+        } else {
+            hid.reconnect_usb().await.unwrap();
+        }
+        assert_eq!(
+            gadget.attached_path().as_deref(),
+            (!detach).then_some(image)
+        );
+        assert_eq!(hid.status().write_stalls_total, 4);
+        assert!(!hid.status().pending_neutral);
+        assert_eq!(&sink.inner.reports()[before..], &neutral());
+        assert!(
+            hid.send_key_event(1, generation, "KeyA", true, 0)
+                .await
+                .is_err()
+        );
+    }
+}
+
+#[tokio::test]
+async fn paste_normalizes_crlf_and_notifies_success_and_failure() {
+    let (hid, sink, _) = setup();
+    hid.start_paste("one", "a\r\nb".into(), 0).await.unwrap();
+    until(&hid, || {
+        hid.last_paste_outcome() == Some(PasteOutcome::Completed(3))
+    })
+    .await;
+    assert_eq!(
+        sink.reports()
+            .iter()
+            .filter(|&&r| r == Keyboard([0, 0, 40, 0, 0, 0, 0, 0]))
+            .count(),
+        1
+    );
+    // The current-thread executor cannot poll the new worker until we yield.
+    hid.start_paste("one", "private".into(), 0).await.unwrap();
+    sink.set_stalled(true);
+    until(&hid, || {
+        hid.last_paste_outcome() == Some(PasteOutcome::Failed(0))
+    })
+    .await;
+    assert!(hid.status().active_job.is_none());
+    assert!(hid.status().pending_neutral);
+}
+
+#[tokio::test]
+async fn chord_clears_held_keys_and_keeps_lease_usable() {
+    let (hid, sink, _) = setup();
+    let generation = hid.acquire_capture("one", 1).await.unwrap();
+    hid.send_key_event(1, generation, "Shift", true, 0)
+        .await
+        .unwrap();
+    let mut changes = hid.subscribe_changes();
+    hid.send_key_combo("one", &["Ctrl".into(), "KeyA".into()])
+        .await
+        .unwrap();
+    assert!(changes.try_recv().is_ok());
+    assert_eq!(&sink.reports()[4..7], &neutral());
+    assert_eq!(sink.reports()[7], Keyboard([1, 0, 4, 0, 0, 0, 0, 0]));
+    assert!(sink.reports().ends_with(&neutral()));
+    assert!(hid.status().held_modifiers.is_empty());
+    hid.send_key_event(1, generation, "KeyB", true, 0)
+        .await
+        .unwrap();
+    assert_eq!(
+        sink.reports().last(),
+        Some(&Keyboard([0, 0, 5, 0, 0, 0, 0, 0]))
+    );
 }

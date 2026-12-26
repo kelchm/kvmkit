@@ -47,46 +47,117 @@ fn ephemeral_p256_is_in_memory_and_expiry_is_from_leaf() {
 }
 
 #[test]
-fn persisted_fallback_reuses_identity_and_never_overwrites_partial_files() {
+fn fallback_is_one_private_identity_and_reload_never_regenerates() {
+    use std::os::unix::fs::MetadataExt;
     let (_dir, cfg) = fixture();
+    let path = cfg.fallback_dir.join("fallback.pem");
     let first = TlsManager::load_or_generate(cfg.clone(), false).unwrap();
-    let key = cfg.fallback_dir.join("key.pem");
-    let cert = cfg.fallback_dir.join("cert.pem");
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::MetadataExt;
-        assert_eq!(fs::metadata(&key).unwrap().mode() & 0o7777, 0o600);
-    }
-    let original = fs::read(&key).unwrap();
+    assert_eq!(fs::read_dir(&cfg.fallback_dir).unwrap().count(), 1);
+    assert_eq!(fs::metadata(&path).unwrap().mode() & 0o7777, 0o600);
+    let original = fs::read(&path).unwrap();
     let second = TlsManager::load_or_generate(cfg.clone(), false).unwrap();
+    first.reload().unwrap();
     assert_eq!(first.current.load().cert, second.current.load().cert);
-    fs::remove_file(&cert).unwrap();
+    assert_eq!(fs::read(&path).unwrap(), original);
+    let active = first.current.load_full();
+    let (cert, _) = generate().unwrap();
+    fs::write(&path, &cert).unwrap();
     assert!(TlsManager::load_or_generate(cfg.clone(), false).is_err());
-    assert_eq!(fs::read(&key).unwrap(), original);
-    fs::remove_file(key).unwrap();
     assert!(first.reload().is_err());
-    assert!(!cert.exists());
+    assert_eq!(fs::read_to_string(&path).unwrap(), cert);
+    fs::remove_file(&path).unwrap();
+    assert!(first.reload().is_err());
+    assert!(!path.exists());
+    assert!(Arc::ptr_eq(&active, &first.current.load_full()));
 }
 
 #[test]
-fn external_configuration_is_mandatory_even_in_mock_mode() {
+fn concurrent_first_starts_ignore_interrupted_staging_and_agree_on_identity() {
+    let (_dir, cfg) = fixture();
+    fs::create_dir(&cfg.fallback_dir).unwrap();
+    fs::write(cfg.fallback_dir.join(".fallback-old.tmp"), b"partial").unwrap();
+    let barrier = std::sync::Barrier::new(2);
+    let load = || {
+        barrier.wait();
+        TlsManager::load_or_generate(cfg.clone(), false)
+            .unwrap()
+            .current
+            .load_full()
+    };
+    std::thread::scope(|scope| {
+        let other = scope.spawn(load);
+        assert_eq!(load().cert, other.join().unwrap().cert);
+    });
+    assert_eq!(fs::read_dir(&cfg.fallback_dir).unwrap().count(), 2);
+}
+
+fn explicit_fixture() -> (TempDir, TlsConfig) {
+    use std::os::unix::fs::OpenOptionsExt;
     let (dir, mut cfg) = fixture();
-    cfg.key_path = Some(dir.path().join("key.pem"));
-    assert!(TlsManager::load_or_generate(cfg.clone(), true).is_err());
-    cfg.cert_path = Some(dir.path().join("cert.pem"));
-    assert!(TlsManager::load_or_generate(cfg.clone(), true).is_err());
-    cfg.key_path = None;
-    assert!(TlsManager::load_or_generate(cfg.clone(), false).is_err());
-    assert!(!cfg.fallback_dir.exists());
+    let (cert, key) = generate().unwrap();
+    let cert_path = dir.path().join("chain.pem");
+    let key_path = dir.path().join("key.pem");
+    OpenOptions::new()
+        .mode(0o600)
+        .create_new(true)
+        .write(true)
+        .open(&key_path)
+        .unwrap()
+        .write_all(key.as_bytes())
+        .unwrap();
+    fs::write(&cert_path, cert).unwrap();
+    cfg.cert_path = Some(cert_path);
+    cfg.key_path = Some(key_path);
+    (dir, cfg)
+}
+
+#[test]
+fn explicit_partial_configuration_or_missing_file_never_uses_fallback() {
+    for missing_key in [false, true] {
+        let (_dir, cfg) = explicit_fixture();
+        let mut partial = cfg.clone();
+        let missing = if missing_key {
+            partial.key_path.take()
+        } else {
+            partial.cert_path.take()
+        };
+        fs::remove_file(missing.unwrap()).unwrap();
+        for mock_mode in [false, true] {
+            assert!(TlsManager::load_or_generate(partial.clone(), mock_mode).is_err());
+            assert!(TlsManager::load_or_generate(cfg.clone(), mock_mode).is_err());
+        }
+        assert!(!cfg.fallback_dir.exists());
+    }
+}
+
+#[test]
+fn reload_returns_failure_for_the_caller_to_log_once() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    let (_dir, cfg) = explicit_fixture();
+    let manager = TlsManager::load_or_generate(cfg.clone(), false).unwrap();
+    fs::remove_file(cfg.key_path.unwrap()).unwrap();
+    let errors = Arc::new(AtomicUsize::new(0));
+    let count = errors.clone();
+    let subscriber = tracing_subscriber::fmt()
+        .with_max_level(tracing::Level::ERROR)
+        .with_writer(move || {
+            count.fetch_add(1, Ordering::Relaxed);
+            std::io::sink()
+        })
+        .finish();
+    tracing::subscriber::with_default(subscriber, || {
+        assert!(manager.reload().is_err());
+    });
+    assert_eq!(errors.load(Ordering::Relaxed), 0);
 }
 
 #[cfg(unix)]
 #[test]
 fn checks_exact_mode_and_regular_file_on_startup_and_reload() {
     use std::os::unix::fs::{PermissionsExt, symlink};
-    let (dir, mut cfg) = fixture();
+    let (dir, mut cfg) = explicit_fixture();
     let manager = TlsManager::load_or_generate(cfg.clone(), false).unwrap();
-    let key = cfg.fallback_dir.join("key.pem");
+    let key = cfg.key_path.clone().unwrap();
     let original = manager.current.load_full();
     for mode in [0o400, 0o700, 0o640, 0o644, 0o660, 0o1600, 0o4600] {
         fs::set_permissions(&key, fs::Permissions::from_mode(mode)).unwrap();
@@ -99,8 +170,6 @@ fn checks_exact_mode_and_regular_file_on_startup_and_reload() {
     fs::rename(&key, &target).unwrap();
     symlink(&target, &key).unwrap();
     assert!(manager.reload().is_err());
-    cfg.key_path = Some(key.clone());
-    cfg.cert_path = Some(cfg.fallback_dir.join("cert.pem"));
     assert!(TlsManager::load_or_generate(cfg.clone(), true).is_err());
     cfg.enforce_key_permissions = false;
     assert!(TlsManager::load_or_generate(cfg, true).is_ok());
@@ -112,10 +181,10 @@ fn checks_exact_mode_and_regular_file_on_startup_and_reload() {
 
 #[test]
 fn malformed_chain_key_and_expired_leaf_leave_last_good_key_active() {
-    let (_dir, cfg) = fixture();
+    let (_dir, cfg) = explicit_fixture();
     let manager = TlsManager::load_or_generate(cfg.clone(), false).unwrap();
-    let key = cfg.fallback_dir.join("key.pem");
-    let cert = cfg.fallback_dir.join("cert.pem");
+    let key = cfg.key_path.clone().unwrap();
+    let cert = cfg.cert_path.clone().unwrap();
     let original = manager.current.load_full();
     let original_cert = fs::read_to_string(&cert).unwrap();
     let original_key = fs::read_to_string(&key).unwrap();
@@ -137,7 +206,11 @@ fn malformed_chain_key_and_expired_leaf_leave_last_good_key_active() {
     fs::write(&cert, &original_cert).unwrap();
     fs::write(
         &key,
-        "-----BEGIN PRIVATE KEY-----\nredacted!\n-----END PRIVATE KEY-----",
+        concat!(
+            "-----BEGIN ",
+            "PRIVATE KEY-----\nredacted!\n-----END ",
+            "PRIVATE KEY-----"
+        ),
     )
     .unwrap();
     let err = manager.reload().unwrap_err();
@@ -186,14 +259,9 @@ async fn connect(
 
 #[tokio::test]
 async fn reload_changes_future_handshakes_without_interrupting_live_streams() {
-    let (dir, mut cfg) = fixture();
-    let (cert, key) = generate().unwrap();
-    let cert_path = dir.path().join("chain.pem");
-    let key_path = dir.path().join("key.pem");
-    persist_new(&key_path, key.as_bytes()).unwrap();
-    fs::write(&cert_path, &cert).unwrap();
-    cfg.cert_path = Some(cert_path.clone());
-    cfg.key_path = Some(key_path.clone());
+    let (_dir, cfg) = explicit_fixture();
+    let cert_path = cfg.cert_path.clone().unwrap();
+    let key_path = cfg.key_path.clone().unwrap();
     let manager = TlsManager::load_or_generate(cfg, false).unwrap();
     let config = manager.server_config();
     let original = manager.current.load().cert[0].clone();

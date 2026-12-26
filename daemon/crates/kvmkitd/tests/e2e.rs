@@ -370,3 +370,132 @@ async fn full_rest_csrf_auth_switch_media_metrics_and_ipc_flow() {
 
     server.shutdown().await;
 }
+
+#[derive(Debug)]
+struct AcceptSelfSignedCert;
+
+impl rustls::client::danger::ServerCertVerifier for AcceptSelfSignedCert {
+    fn verify_server_cert(
+        &self,
+        _end_entity: &rustls_pki_types::CertificateDer<'_>,
+        _intermediates: &[rustls_pki_types::CertificateDer<'_>],
+        _server_name: &rustls_pki_types::ServerName<'_>,
+        _ocsp_response: &[u8],
+        _now: rustls_pki_types::UnixTime,
+    ) -> Result<rustls::client::danger::ServerCertVerified, rustls::Error> {
+        Ok(rustls::client::danger::ServerCertVerified::assertion())
+    }
+
+    fn verify_tls12_signature(
+        &self,
+        _message: &[u8],
+        _cert: &rustls_pki_types::CertificateDer<'_>,
+        _dss: &rustls::DigitallySignedStruct,
+    ) -> Result<rustls::client::danger::HandshakeSignatureValid, rustls::Error> {
+        Ok(rustls::client::danger::HandshakeSignatureValid::assertion())
+    }
+
+    fn verify_tls13_signature(
+        &self,
+        _message: &[u8],
+        _cert: &rustls_pki_types::CertificateDer<'_>,
+        _dss: &rustls::DigitallySignedStruct,
+    ) -> Result<rustls::client::danger::HandshakeSignatureValid, rustls::Error> {
+        Ok(rustls::client::danger::HandshakeSignatureValid::assertion())
+    }
+
+    #[allow(deprecated)]
+    fn supported_verify_schemes(&self) -> Vec<rustls::SignatureScheme> {
+        rustls::crypto::ring::default_provider()
+            .signature_verification_algorithms
+            .supported_schemes()
+    }
+}
+
+#[tokio::test]
+#[allow(deprecated)]
+async fn https_http2_browser_login_and_metrics_tls_remaining_seconds() {
+    use http::Request;
+    use hyper::body::Bytes;
+    use hyper_util::rt::{TokioExecutor, TokioIo};
+    use rustls_pki_types::ServerName;
+
+    let provider = Arc::new(rustls::crypto::ring::default_provider());
+
+    let tmp = tempfile::tempdir().unwrap();
+    let cfg = test_config(tmp.path(), false);
+    let server = kvmkitd::start_server(cfg, Some("h2-test-password".to_string()))
+        .await
+        .expect("start TLS server");
+    let addr = server.listen_addr;
+
+    let mut tls_cfg = rustls::ClientConfig::builder_with_provider(provider)
+        .with_safe_default_protocol_versions()
+        .unwrap()
+        .dangerous()
+        .with_custom_certificate_verifier(Arc::new(AcceptSelfSignedCert))
+        .with_no_client_auth();
+    tls_cfg.alpn_protocols = vec![b"h2".to_vec()];
+    let connector = tokio_rustls::TlsConnector::from(Arc::new(tls_cfg));
+    let tcp = TcpStream::connect(addr).await.unwrap();
+    let tls_stream = connector
+        .connect(ServerName::try_from("127.0.0.1").unwrap(), tcp)
+        .await
+        .expect("TLS h2 handshake");
+    assert_eq!(tls_stream.get_ref().1.alpn_protocol(), Some(&b"h2"[..]));
+
+    let (mut sender, conn) =
+        hyper::client::conn::http2::handshake(TokioExecutor::new(), TokioIo::new(tls_stream))
+            .await
+            .expect("h2 client handshake");
+    tokio::spawn(async move {
+        let _ = conn.await;
+    });
+
+    // HTTP/2 browser request uses :authority (URI) without a separate Host header!
+    let uri = format!("https://{addr}/api/auth/login");
+    let origin = format!("https://{addr}");
+    let req = Request::builder()
+        .method(Method::POST)
+        .uri(&uri)
+        .header("content-type", "application/json")
+        .header("origin", &origin)
+        .header("x-kvmkit-request", "1")
+        .body(axum::body::Body::from(Bytes::from_static(
+            br#"{"password":"h2-test-password"}"#,
+        )))
+        .unwrap();
+    let resp = sender.send_request(req).await.expect("send h2 login");
+    assert_eq!(resp.status(), 200);
+    let set_cookie = resp
+        .headers()
+        .get("set-cookie")
+        .expect("set-cookie header")
+        .to_str()
+        .unwrap();
+    assert!(set_cookie.contains("Secure"));
+    assert!(set_cookie.contains("HttpOnly"));
+
+    // Verify kvmkit_tls_cert_expiry_seconds reports seconds remaining (not a Unix epoch ~1.7e9).
+    let metrics_addr = server.metrics_addr.expect("metrics listener");
+    let (status, _, body) = http_raw(metrics_addr, Method::GET, "/metrics", &[], b"").await;
+    assert_eq!(status, 200);
+    let metrics_text = String::from_utf8_lossy(&body);
+    let expiry_line = metrics_text
+        .lines()
+        .find(|l| l.starts_with("kvmkit_tls_cert_expiry_seconds "))
+        .expect("tls expiry metric present");
+    let remaining: i64 = expiry_line
+        .split_whitespace()
+        .nth(1)
+        .unwrap()
+        .parse()
+        .unwrap();
+    // Self-signed cert validity is < 10 years (~3.15e8s) and > 1 day (86400s), definitely not a ~1.8e9 Unix epoch!
+    assert!(
+        remaining > 86_400 && remaining < 350_000_000,
+        "expected seconds remaining, got {remaining}"
+    );
+
+    server.shutdown().await;
+}

@@ -22,6 +22,7 @@ use hyper_util::rt::{TokioExecutor, TokioIo};
 use hyper_util::server::conn::auto::Builder as AutoServerBuilder;
 use kvmkit_core::config::DaemonConfig;
 use kvmkit_core::traits::{Clock, GadgetManager, HidSink, SystemClock};
+use tokio::io::{AsyncRead, AsyncWrite};
 use tokio::net::TcpListener;
 use tokio_rustls::TlsAcceptor;
 use tokio_util::sync::CancellationToken;
@@ -51,9 +52,11 @@ pub struct RunningServer {
 }
 
 impl RunningServer {
-    /// Trigger graceful shutdown, releasing HID state within 500 ms and stopping listeners.
+    /// Trigger graceful shutdown: cancel active transports/sessions, latch HID shut down,
+    /// run bounded 500 ms neutral release, and drain server tasks.
     pub async fn shutdown(self) {
         self.shutdown.cancel();
+        self.state.auth.revoke_all_sessions();
         self.state
             .hid
             .shutdown_bounded(Duration::from_millis(500))
@@ -77,6 +80,9 @@ pub async fn start_server(
 }
 
 /// Start `kvmkitd` with an injectable `Clock` for deterministic integration tests.
+///
+/// All listeners (HTTP/TLS, optional `/metrics`, optional local IPC, and WebRTC UDP)
+/// are bound transactionally before spawning any background accept tasks.
 pub async fn start_server_with_clock(
     config: DaemonConfig,
     mock_password: Option<String>,
@@ -88,6 +94,28 @@ pub async fn start_server_with_clock(
             config.listen_addr.ip()
         );
     }
+
+    // Bind all TCP/Unix listeners upfront so a later bind error never leaks detached tasks.
+    let main_listener = TcpListener::bind(config.listen_addr)
+        .await
+        .with_context(|| format!("bind listen_addr {}", config.listen_addr))?;
+    let listen_addr = main_listener.local_addr()?;
+
+    let metrics_listener = if let Some(addr) = config.metrics_listen_addr {
+        let listener = TcpListener::bind(addr)
+            .await
+            .with_context(|| format!("bind metrics_listen_addr {addr}"))?;
+        let bound = listener.local_addr()?;
+        Some((listener, bound))
+    } else {
+        None
+    };
+
+    let ipc_cfg = IpcServerConfig {
+        socket_path: config.ipc_socket_path.clone(),
+        mock_mode: config.mock_mode,
+    };
+    let ipc_listener = bind_ipc_listener(&ipc_cfg).context("bind local IPC listener")?;
 
     let auth = Arc::new(
         AuthManager::new(config.auth.clone(), mock_password, Arc::clone(&clock))
@@ -107,7 +135,7 @@ pub async fn start_server_with_clock(
 
     let (hid_sink, gadget): (Arc<dyn HidSink>, Arc<dyn GadgetManager>) =
         build_hid_backends(&config);
-    let hid = Arc::new(HidEngine::new(hid_sink, gadget, clock));
+    let hid = Arc::new(HidEngine::new(hid_sink, gadget, Arc::clone(&clock)));
     let switch = Arc::new(SwitchCoordinator::new(
         config.switch.clone(),
         Arc::clone(&hid),
@@ -129,8 +157,11 @@ pub async fn start_server_with_clock(
         .context("bind WebRTC UDP mux socket")?;
     let webrtc_udp_addr = webrtc.local_udp_addr();
 
+    let shutdown = CancellationToken::new();
     let state = AppState::new(
         config.clone(),
+        clock,
+        shutdown.clone(),
         auth,
         tls.clone(),
         capture,
@@ -142,28 +173,15 @@ pub async fn start_server_with_clock(
         webrtc,
     );
 
-    let shutdown = CancellationToken::new();
     let mut tasks = Vec::new();
-
-    // Main HTTPS / loopback-HTTP server
-    let main_listener = TcpListener::bind(config.listen_addr)
-        .await
-        .with_context(|| format!("bind listen_addr {}", config.listen_addr))?;
-    let listen_addr = main_listener.local_addr()?;
     let router = build_router(Arc::clone(&state));
-
     let main_shutdown = shutdown.child_token();
     let tls_acceptor = tls.as_ref().map(|t| TlsAcceptor::from(t.server_config()));
     tasks.push(tokio::spawn(async move {
         serve_http_or_tls(main_listener, router, tls_acceptor, main_shutdown).await;
     }));
 
-    // Optional separate unauthenticated read-only `/metrics` listener
-    let metrics_addr = if let Some(addr) = config.metrics_listen_addr {
-        let m_listener = TcpListener::bind(addr)
-            .await
-            .with_context(|| format!("bind metrics_listen_addr {addr}"))?;
-        let bound = m_listener.local_addr()?;
+    let metrics_addr = if let Some((m_listener, bound)) = metrics_listener {
         let state_ref = Arc::clone(&state);
         let m_router = metrics_router(Arc::new(move || state_ref.metrics_snapshot()));
         let m_shutdown = shutdown.child_token();
@@ -180,12 +198,7 @@ pub async fn start_server_with_clock(
         None
     };
 
-    // Optional local Unix control IPC (systemd socket activation on Linux, or explicit mock socket)
-    let ipc_cfg = IpcServerConfig {
-        socket_path: config.ipc_socket_path.clone(),
-        mock_mode: config.mock_mode,
-    };
-    if let Some(ipc_listener) = bind_ipc_listener(&ipc_cfg).context("bind local IPC listener")? {
+    if let Some(ipc_listener) = ipc_listener {
         let ipc_handler: Arc<dyn IpcHandler> = state.clone();
         let ipc_shutdown = shutdown.child_token();
         let mock_mode = config.mock_mode;
@@ -231,6 +244,37 @@ fn build_hid_backends(config: &DaemonConfig) -> (Arc<dyn HidSink>, Arc<dyn Gadge
     )
 }
 
+async fn serve_connection<I>(
+    io: I,
+    peer_addr: SocketAddr,
+    router: axum::Router,
+    shutdown: CancellationToken,
+) where
+    I: AsyncRead + AsyncWrite + Unpin + Send + 'static,
+{
+    let service = hyper::service::service_fn(move |mut req: hyper::Request<Incoming>| {
+        req.extensions_mut().insert(ConnectInfo(peer_addr));
+        let router = router.clone();
+        async move {
+            let req = req.map(axum::body::Body::new);
+            router.oneshot(req).await
+        }
+    });
+
+    let builder = AutoServerBuilder::new(TokioExecutor::new());
+    let conn = builder.serve_connection_with_upgrades(TokioIo::new(io), service);
+    tokio::pin!(conn);
+    tokio::select! {
+        biased;
+        _ = shutdown.cancelled() => conn.as_mut().graceful_shutdown(),
+        res = conn.as_mut() => {
+            if let Err(e) = res {
+                tracing::debug!("connection error from {peer_addr}: {e}");
+            }
+        }
+    }
+}
+
 async fn serve_http_or_tls(
     listener: TcpListener,
     router: axum::Router,
@@ -256,16 +300,6 @@ async fn serve_http_or_tls(
         let conn_shutdown = shutdown.child_token();
 
         tokio::spawn(async move {
-            let service = hyper::service::service_fn(move |mut req: hyper::Request<Incoming>| {
-                req.extensions_mut().insert(ConnectInfo(peer_addr));
-                let router = router.clone();
-                async move {
-                    let req = req.map(axum::body::Body::new);
-                    router.oneshot(req).await
-                }
-            });
-
-            let builder = AutoServerBuilder::new(TokioExecutor::new());
             if let Some(acceptor) = acceptor {
                 let tls_stream =
                     match tokio::time::timeout(Duration::from_secs(10), acceptor.accept(stream))
@@ -281,31 +315,9 @@ async fn serve_http_or_tls(
                             return;
                         }
                     };
-                let io = TokioIo::new(tls_stream);
-                let conn = builder.serve_connection_with_upgrades(io, service);
-                tokio::pin!(conn);
-                tokio::select! {
-                    biased;
-                    _ = conn_shutdown.cancelled() => conn.as_mut().graceful_shutdown(),
-                    res = conn.as_mut() => {
-                        if let Err(e) = res {
-                            tracing::debug!("TLS connection error from {peer_addr}: {e}");
-                        }
-                    }
-                }
+                serve_connection(tls_stream, peer_addr, router, conn_shutdown).await;
             } else {
-                let io = TokioIo::new(stream);
-                let conn = builder.serve_connection_with_upgrades(io, service);
-                tokio::pin!(conn);
-                tokio::select! {
-                    biased;
-                    _ = conn_shutdown.cancelled() => conn.as_mut().graceful_shutdown(),
-                    res = conn.as_mut() => {
-                        if let Err(e) = res {
-                            tracing::debug!("HTTP connection error from {peer_addr}: {e}");
-                        }
-                    }
-                }
+                serve_connection(stream, peer_addr, router, conn_shutdown).await;
             }
         });
     }

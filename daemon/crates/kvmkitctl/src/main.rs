@@ -73,7 +73,7 @@ enum Command {
         #[arg(value_parser = clap::value_parser!(u8).range(1..))]
         port: u8,
     },
-    /// Type UTF-8 text from a file or stdin into the target host (max 16 KiB; never accepts argv text).
+    /// Type US-ANSI ASCII text from a file or stdin into the target host (max 16 KiB; never accepts argv text).
     Type {
         /// Use slower inter-key pacing (100 ms per keystroke).
         #[arg(long, conflicts_with = "delay_ms")]

@@ -81,16 +81,14 @@ impl BoundedVideoRing {
         }
 
         if frame.is_keyframe() {
-            // A newer IDR supersedes older queued frames when capacity is tight.
-            while self.queue.len() >= VIDEO_RING_MAX_FRAMES
+            // If capacity is exceeded, clear the entire obsolete queue so we never leave
+            // orphaned inter-frames whose reference IDR was evicted.
+            if self.queue.len() >= VIDEO_RING_MAX_FRAMES
                 || self.total_bytes.saturating_add(frame_bytes) > VIDEO_RING_MAX_BYTES
             {
-                if let Some(evicted) = self.queue.pop_front() {
-                    self.total_bytes = self.total_bytes.saturating_sub(evicted.payload.len());
-                    self.dropped_frames = self.dropped_frames.saturating_add(1);
-                } else {
-                    break;
-                }
+                self.dropped_frames = self.dropped_frames.saturating_add(self.queue.len() as u64);
+                self.queue.clear();
+                self.total_bytes = 0;
             }
             self.total_bytes = self.total_bytes.saturating_add(frame_bytes);
             self.queue.push_back(frame);
@@ -372,5 +370,36 @@ mod tests {
         // Oversized single frame (> 2 MiB) is rejected to uphold memory cap.
         assert!(ring.push(mk_frame(true, 4, VIDEO_RING_MAX_BYTES + 1)));
         assert!(ring.total_bytes() <= VIDEO_RING_MAX_BYTES);
+    }
+
+    #[test]
+    fn keyframe_overflow_clears_entire_queue_without_leaving_orphaned_pframes() {
+        let mut ring = BoundedVideoRing::new();
+        assert!(!ring.push(mk_frame(true, 1, 1000))); // IDR1
+        assert!(!ring.push(mk_frame(false, 2, 500))); // P2
+        assert!(!ring.push(mk_frame(false, 3, 500))); // P3
+        assert!(!ring.push(mk_frame(false, 4, 500))); // P4
+        assert_eq!(ring.len(), VIDEO_RING_MAX_FRAMES);
+        assert_eq!(ring.dropped_frames(), 0);
+
+        // Pushing IDR5 when queue is full must clear [IDR1, P2, P3, P4] completely so ONLY [IDR5] remains.
+        assert!(!ring.push(mk_frame(true, 5, 1200)));
+        assert_eq!(ring.len(), 1);
+        assert_eq!(ring.total_bytes(), 1200);
+        assert_eq!(ring.dropped_frames(), 4);
+        let remaining = ring.pop_front().expect("IDR5 present");
+        assert_eq!(remaining.pts_us, 5);
+        assert!(remaining.is_keyframe());
+        assert!(ring.is_empty());
+
+        // Byte-cap overflow on a new keyframe also clears the entire obsolete queue.
+        let one_mib = 1024 * 1024;
+        assert!(!ring.push(mk_frame(true, 10, one_mib)));
+        assert!(!ring.push(mk_frame(false, 11, 512 * 1024)));
+        assert!(!ring.push(mk_frame(true, 12, one_mib)));
+        assert_eq!(ring.len(), 1);
+        assert_eq!(ring.total_bytes(), one_mib);
+        assert_eq!(ring.dropped_frames(), 6);
+        assert_eq!(ring.pop_front().expect("IDR12 present").pts_us, 12);
     }
 }

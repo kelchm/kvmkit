@@ -9,7 +9,7 @@
 use std::collections::HashMap;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, RwLock};
+use std::sync::{Arc, Mutex, RwLock};
 use std::time::{Duration, Instant};
 
 use bytes::Bytes;
@@ -50,15 +50,15 @@ pub enum WebRtcError {
 }
 
 type UdpPacket = (Instant, SocketAddr, Bytes);
+type PeerChangeCallback = Arc<dyn Fn() + Send + Sync>;
 
 /// Single-UDP-port ICE-lite WebRTC peer manager.
 pub struct WebRtcManager {
     socket: Arc<UdpSocket>,
     local_addr: SocketAddr,
-    candidate_addrs: Vec<SocketAddr>,
     limiter: Arc<ConnectionLimiter>,
     peers: Arc<RwLock<HashMap<u64, mpsc::Sender<UdpPacket>>>>,
-    addr_routes: Arc<RwLock<HashMap<SocketAddr, u64>>>,
+    on_peer_change: Arc<Mutex<Option<PeerChangeCallback>>>,
     next_peer_id: AtomicU64,
     shutdown: CancellationToken,
 }
@@ -72,17 +72,14 @@ impl WebRtcManager {
     ) -> Result<Arc<Self>, anyhow::Error> {
         let socket = Arc::new(UdpSocket::bind(bind_addr).await?);
         let local_addr = socket.local_addr()?;
-        let candidate_addrs = collect_local_candidate_addrs(local_addr);
 
         let peers: Arc<RwLock<HashMap<u64, mpsc::Sender<UdpPacket>>>> =
             Arc::new(RwLock::new(HashMap::new()));
-        let addr_routes: Arc<RwLock<HashMap<SocketAddr, u64>>> =
-            Arc::new(RwLock::new(HashMap::new()));
+        let on_peer_change: Arc<Mutex<Option<PeerChangeCallback>>> = Arc::new(Mutex::new(None));
         let shutdown = CancellationToken::new();
 
         let reader_socket = Arc::clone(&socket);
         let reader_peers = Arc::clone(&peers);
-        let reader_routes = Arc::clone(&addr_routes);
         let reader_shutdown = shutdown.child_token();
 
         tokio::spawn(async move {
@@ -106,25 +103,9 @@ impl WebRtcManager {
                 let now = Instant::now();
                 let data = Bytes::copy_from_slice(&buf[..n]);
 
-                // Fast path: route directly to peer previously matched for `src_addr`.
-                let cached_id = reader_routes
-                    .read()
-                    .expect("webrtc routes lock poisoned")
-                    .get(&src_addr)
-                    .copied();
-                if let Some(peer_id) = cached_id {
-                    let tx_opt = reader_peers
-                        .read()
-                        .expect("webrtc peers lock poisoned")
-                        .get(&peer_id)
-                        .cloned();
-                    if let Some(tx) = tx_opt {
-                        let _ = tx.try_send((now, src_addr, data));
-                        continue;
-                    }
-                }
-
-                // Fallback (initial STUN binding or NAT rebind): fan out to at most 4 active peers.
+                // Fan out across at most `MAX_WEBRTC_GLOBAL` (4) active peers; each peer's
+                // `rtc.accepts(&input)` cleanly demuxes by ICE credentials/DTLS/SRTP without
+                // maintaining an unbounded or source-port-colliding address map.
                 let senders: Vec<mpsc::Sender<UdpPacket>> = reader_peers
                     .read()
                     .expect("webrtc peers lock poisoned")
@@ -140,10 +121,9 @@ impl WebRtcManager {
         Ok(Arc::new(Self {
             socket,
             local_addr,
-            candidate_addrs,
             limiter,
             peers,
-            addr_routes,
+            on_peer_change,
             next_peer_id: AtomicU64::new(1),
             shutdown,
         }))
@@ -152,6 +132,15 @@ impl WebRtcManager {
     /// Return the actual bound local UDP socket address.
     pub fn local_udp_addr(&self) -> SocketAddr {
         self.local_addr
+    }
+
+    /// Register a callback invoked whenever a WebRTC peer is added, connected, disconnected,
+    /// or timed out so callers can broadcast updated `viewers_webrtc` counts.
+    pub fn set_on_peer_change(&self, cb: Arc<dyn Fn() + Send + Sync>) {
+        *self
+            .on_peer_change
+            .lock()
+            .expect("webrtc on_peer_change lock poisoned") = Some(cb);
     }
 
     /// Accept a browser SDP offer, reserve a WebRTC permit (including negotiation),
@@ -212,7 +201,10 @@ impl WebRtcManager {
             .enable_opus(true, false)
             .build(now);
 
-        for &addr in &self.candidate_addrs {
+        // Enumerate local host candidate addresses dynamically so DHCP/VPN interfaces
+        // brought up after daemon startup are immediately offered without restarting.
+        let candidate_addrs = collect_local_candidate_addrs(self.local_addr);
+        for &addr in &candidate_addrs {
             if let Ok(candidate) = Candidate::host(addr, Protocol::Udp) {
                 rtc.add_local_candidate(candidate);
             }
@@ -231,11 +223,11 @@ impl WebRtcManager {
             .write()
             .expect("webrtc peers lock poisoned")
             .insert(peer_id, udp_tx);
+        notify_peer_change(&self.on_peer_change);
 
         let socket = Arc::clone(&self.socket);
         let peers = Arc::clone(&self.peers);
-        let addr_routes = Arc::clone(&self.addr_routes);
-        let candidate_addrs = self.candidate_addrs.clone();
+        let on_peer_change = Arc::clone(&self.on_peer_change);
         let shutdown = self.shutdown.child_token();
 
         tokio::spawn(async move {
@@ -249,7 +241,7 @@ impl WebRtcManager {
                 candidate_addrs,
                 udp_rx,
                 peers,
-                addr_routes,
+                on_peer_change,
                 capture,
                 audio,
                 negotiation_timeout,
@@ -258,6 +250,16 @@ impl WebRtcManager {
         });
 
         Ok(answer_sdp)
+    }
+}
+
+fn notify_peer_change(slot: &Arc<Mutex<Option<PeerChangeCallback>>>) {
+    let cb = slot
+        .lock()
+        .expect("webrtc on_peer_change lock poisoned")
+        .clone();
+    if let Some(cb) = cb {
+        cb();
     }
 }
 
@@ -277,14 +279,14 @@ struct PeerLoopArgs {
     candidate_addrs: Vec<SocketAddr>,
     udp_rx: mpsc::Receiver<UdpPacket>,
     peers: Arc<RwLock<HashMap<u64, mpsc::Sender<UdpPacket>>>>,
-    addr_routes: Arc<RwLock<HashMap<SocketAddr, u64>>>,
+    on_peer_change: Arc<Mutex<Option<PeerChangeCallback>>>,
     capture: Arc<dyn CaptureSource>,
     audio: Arc<dyn AudioSource>,
     negotiation_timeout: Duration,
 }
 
 async fn run_peer_loop(mut args: PeerLoopArgs) {
-    let _permit = args.permit;
+    let permit = args.permit;
     let mut video_rx = args.capture.subscribe_video();
     let mut audio_rx = args.audio.subscribe_audio();
 
@@ -316,6 +318,7 @@ async fn run_peer_loop(mut args: PeerLoopArgs) {
                     Event::Connected => {
                         connected = true;
                         awaiting_video_keyframe = true;
+                        notify_peer_change(&args.on_peer_change);
                         let _ = args.capture.force_idr().await;
                     }
                     Event::IceConnectionStateChange(IceConnectionState::Disconnected) => {
@@ -396,16 +399,12 @@ async fn run_peer_loop(mut args: PeerLoopArgs) {
                     && let Ok(receive) = Receive::new(Protocol::Udp, src_addr, dst_addr, &data)
                 {
                     let input = Input::Receive(recv_at, receive);
-                    if args.rtc.accepts(&input) {
-                        args.addr_routes
-                            .write()
-                            .expect("webrtc routes lock poisoned")
-                            .insert(src_addr, args.peer_id);
-                        if let Err(e) = args.rtc.handle_input(input) {
-                            debug!(peer_id = args.peer_id, "str0m handle_input error: {e}");
-                            args.rtc.disconnect();
-                            break;
-                        }
+                    if args.rtc.accepts(&input)
+                        && let Err(e) = args.rtc.handle_input(input)
+                    {
+                        debug!(peer_id = args.peer_id, "str0m handle_input error: {e}");
+                        args.rtc.disconnect();
+                        break;
                     }
                 }
             }
@@ -479,15 +478,14 @@ async fn run_peer_loop(mut args: PeerLoopArgs) {
         }
     }
 
-    // Remove peer & address routes cleanly before dropping `_permit`.
+    // Remove peer and release the limiter permit before notifying listeners so
+    // `viewers_webrtc()` already reflects the decremented count inside the callback.
     args.peers
         .write()
         .expect("webrtc peers lock poisoned")
         .remove(&args.peer_id);
-    args.addr_routes
-        .write()
-        .expect("webrtc routes lock poisoned")
-        .retain(|_, id| *id != args.peer_id);
+    drop(permit);
+    notify_peer_change(&args.on_peer_change);
 }
 
 fn select_destination_addr(candidates: &[SocketAddr], src_addr: SocketAddr) -> Option<SocketAddr> {
@@ -558,15 +556,19 @@ fn enumerate_unix_interface_ips(want_v4: bool) -> Vec<IpAddr> {
         // SAFETY: `cur` is a valid node within the `getifaddrs` list.
         let ifa = unsafe { &*cur };
         if !ifa.ifa_addr.is_null() && (ifa.ifa_flags & libc::IFF_UP as u32) != 0 {
-            let family = i32::from(unsafe { (*ifa.ifa_addr).sa_family });
+            // SAFETY: `ifa_addr` is non-null; `read_unaligned` avoids UB if `sockaddr`
+            // is less aligned than `sockaddr_in` / `sockaddr_in6`.
+            let family = i32::from(unsafe { std::ptr::read_unaligned(ifa.ifa_addr).sa_family });
             if want_v4 && family == libc::AF_INET {
-                let sin = unsafe { &*(ifa.ifa_addr.cast::<libc::sockaddr_in>()) };
+                let sin =
+                    unsafe { std::ptr::read_unaligned(ifa.ifa_addr.cast::<libc::sockaddr_in>()) };
                 let ip = Ipv4Addr::from(u32::from_be(sin.sin_addr.s_addr));
                 if !ip.is_unspecified() && !ip.is_link_local() && !ip.is_multicast() {
                     out.push(IpAddr::V4(ip));
                 }
             } else if !want_v4 && family == libc::AF_INET6 {
-                let sin6 = unsafe { &*(ifa.ifa_addr.cast::<libc::sockaddr_in6>()) };
+                let sin6 =
+                    unsafe { std::ptr::read_unaligned(ifa.ifa_addr.cast::<libc::sockaddr_in6>()) };
                 let ip = Ipv6Addr::from(sin6.sin6_addr.s6_addr);
                 let is_link_local = (ip.segments()[0] & 0xffc0) == 0xfe80;
                 if !ip.is_unspecified() && !is_link_local && !ip.is_multicast() {
@@ -837,5 +839,149 @@ mod tests {
         assert!(got_audio, "client did not receive Opus audio over WebRTC");
 
         cancel.cancel();
+    }
+
+    #[tokio::test]
+    async fn two_concurrent_loopback_peers_connect_receive_media_and_trigger_peer_change_callback()
+    {
+        let limiter = ConnectionLimiter::new();
+        let mgr = WebRtcManager::new("127.0.0.1:0".parse().unwrap(), Arc::clone(&limiter))
+            .await
+            .expect("bind server udp");
+        let observed_counts: Arc<Mutex<Vec<usize>>> = Arc::new(Mutex::new(Vec::new()));
+        {
+            let lim = Arc::clone(&limiter);
+            let counts = Arc::clone(&observed_counts);
+            mgr.set_on_peer_change(Arc::new(move || {
+                counts.lock().unwrap().push(lim.viewers_webrtc());
+            }));
+        }
+
+        let capture = MockCaptureSource::new(1);
+        let cancel = CancellationToken::new();
+
+        async fn run_client(
+            mgr: Arc<WebRtcManager>,
+            capture: Arc<MockCaptureSource>,
+            principal: &str,
+            cancel: CancellationToken,
+        ) {
+            let client_sock = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+            let client_addr = client_sock.local_addr().unwrap();
+
+            let mut client = Rtc::builder()
+                .clear_codecs()
+                .enable_h264(true)
+                .enable_opus(true, false)
+                .build(Instant::now());
+            client.add_local_candidate(Candidate::host(client_addr, Protocol::Udp).unwrap());
+            let mut sdp = client.sdp_api();
+            let _v = sdp.add_media(MediaKind::Video, Direction::RecvOnly, None, None, None);
+            let _a = sdp.add_media(MediaKind::Audio, Direction::RecvOnly, None, None, None);
+            let (offer, pending) = sdp.apply().unwrap();
+
+            let answer_sdp = mgr
+                .handle_offer(
+                    principal.to_string(),
+                    cancel,
+                    offer.to_sdp_string(),
+                    capture.clone(),
+                    capture.clone(),
+                )
+                .await
+                .expect("server accepts offer");
+            let answer = str0m::change::SdpAnswer::from_sdp_string(&answer_sdp).unwrap();
+            client.sdp_api().accept_answer(pending, answer).unwrap();
+
+            let mut connected = false;
+            let mut got_video = false;
+            let mut got_audio = false;
+            let mut buf = vec![0u8; 4096];
+            let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+
+            while tokio::time::Instant::now() < deadline && !(connected && got_video && got_audio) {
+                let next_timeout = loop {
+                    match client.poll_output().unwrap() {
+                        Output::Timeout(t) => break t,
+                        Output::Transmit(tx) => {
+                            client_sock
+                                .send_to(&tx.contents, tx.destination)
+                                .await
+                                .unwrap();
+                        }
+                        Output::Event(Event::Connected) => connected = true,
+                        Output::Event(Event::MediaData(data)) => {
+                            if !data.data.is_empty() {
+                                match data.params.spec().codec {
+                                    Codec::H264 => got_video = true,
+                                    Codec::Opus => got_audio = true,
+                                    _ => {}
+                                }
+                            }
+                        }
+                        Output::Event(_) => {}
+                    }
+                };
+                if connected && got_video && got_audio {
+                    break;
+                }
+                let wait = next_timeout
+                    .saturating_duration_since(Instant::now())
+                    .min(Duration::from_millis(50));
+                tokio::select! {
+                    res = client_sock.recv_from(&mut buf) => {
+                        let (n, src) = res.unwrap();
+                        if let Ok(rec) = Receive::new(Protocol::Udp, src, client_addr, &buf[..n]) {
+                            let _ = client.handle_input(Input::Receive(Instant::now(), rec));
+                        }
+                    }
+                    _ = tokio::time::sleep(wait) => {
+                        let _ = client.handle_input(Input::Timeout(Instant::now()));
+                    }
+                }
+            }
+            assert!(connected, "{principal}: did not connect");
+            assert!(got_video, "{principal}: did not receive H.264 video");
+            assert!(got_audio, "{principal}: did not receive Opus audio");
+        }
+
+        let ((), ()) = tokio::join!(
+            run_client(
+                Arc::clone(&mgr),
+                Arc::clone(&capture),
+                "session:peer-a",
+                cancel.child_token()
+            ),
+            run_client(
+                Arc::clone(&mgr),
+                Arc::clone(&capture),
+                "session:peer-b",
+                cancel.child_token()
+            ),
+        );
+
+        assert_eq!(limiter.viewers_webrtc(), 2);
+
+        cancel.cancel();
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+        while limiter.viewers_webrtc() != 0 {
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "concurrent peers did not release permits"
+            );
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+
+        // Wait briefly for the final post-drop callback to record 0.
+        let cb_deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+        while observed_counts.lock().unwrap().last().copied() != Some(0) {
+            assert!(
+                tokio::time::Instant::now() < cb_deadline,
+                "on_peer_change callback did not observe final 0 count: {:?}",
+                *observed_counts.lock().unwrap()
+            );
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert!(observed_counts.lock().unwrap().contains(&2));
     }
 }

@@ -9,12 +9,21 @@ use subtle::ConstantTimeEq;
 use zeroize::{ZeroizeOnDrop, Zeroizing};
 
 use super::AuthError;
+use kvmkit_core::auth_schema::{
+    ARGON2_MEMORY_KIB, ARGON2_OUTPUT_LEN, ARGON2_PARALLELISM, ARGON2_TIME_COST,
+};
 
 fn kdf() -> Argon2<'static> {
     Argon2::new(
         Algorithm::Argon2id,
         Version::V0x13,
-        Params::new(65536, 3, 1, Some(32)).expect("fixed Argon2 parameters"),
+        Params::new(
+            ARGON2_MEMORY_KIB,
+            ARGON2_TIME_COST,
+            ARGON2_PARALLELISM,
+            Some(ARGON2_OUTPUT_LEN),
+        )
+        .expect("fixed Argon2 parameters"),
     )
 }
 

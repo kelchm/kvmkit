@@ -9,7 +9,8 @@ use kvmkit_core::{
     protocol::{CaptureEvent, SwitchEvidence, SwitchState, VideoStatus},
     traits::{CaptureSource, HardwareError},
 };
-use tokio::sync::broadcast;
+use tokio::sync::broadcast::{self, error::RecvError};
+use tokio_util::sync::CancellationToken;
 
 use crate::hid::HidEngine;
 
@@ -61,6 +62,16 @@ impl SwitchCoordinator {
         port: u8,
         principal_id: &str,
     ) -> Result<SwitchState, HardwareError> {
+        self.request_port_with_cancel(port, principal_id, CancellationToken::new())
+            .await
+    }
+
+    pub async fn request_port_with_cancel(
+        &self,
+        port: u8,
+        principal_id: &str,
+        principal_cancel: CancellationToken,
+    ) -> Result<SwitchState, HardwareError> {
         if self.cfg.kind != SwitchKind::HidHotkey {
             return Err(HardwareError::Unsupported(
                 "no HID hotkey switch configured".into(),
@@ -93,11 +104,12 @@ impl SwitchCoordinator {
         let events = self.capture.subscribe_events();
         let before = self.capture.status();
         self.hid
-            .run_hotkey_sequence(
+            .run_hotkey_sequence_with_cancel(
                 principal_id,
                 &keys,
                 Duration::from_millis(self.cfg.key_hold_ms),
                 Duration::from_millis(self.cfg.inter_key_ms),
+                principal_cancel.clone(),
             )
             .await?;
 
@@ -119,6 +131,7 @@ impl SwitchCoordinator {
             events,
             before,
             Duration::from_millis(self.cfg.observe_timeout_ms),
+            principal_cancel,
         )
         .await?;
         state.evidence = evidence;
@@ -149,6 +162,7 @@ async fn observe(
     mut events: broadcast::Receiver<CaptureEvent>,
     before: VideoStatus,
     timeout: Duration,
+    principal_cancel: CancellationToken,
 ) -> Result<(SwitchEvidence, &'static str), HardwareError> {
     use SwitchEvidence::*;
     let mut lost = false;
@@ -156,20 +170,25 @@ async fn observe(
     loop {
         let event = tokio::select! {
             biased;
+            _ = principal_cancel.cancelled() => return Err(HardwareError::Conflict("principal revoked".into())),
             _ = tokio::time::sleep_until(deadline) => {
                 return Ok(if lost || !before.signal { (Timeout, "No HDMI signal") }
                     else { (NoTransitionObserved, "No HDMI transition observed") });
             }
-            event = events.recv() => event.map_err(|_| HardwareError::Io("HDMI event stream interrupted".into()))?,
+            event = events.recv() => match event {
+                Ok(event) => event,
+                Err(RecvError::Lagged(_)) => continue,
+                Err(RecvError::Closed) => return Err(HardwareError::Io("HDMI event stream interrupted".into())),
+            },
         };
         match event {
             CaptureEvent::SignalLost => lost = true,
             CaptureEvent::ModeChanged { .. } => return Ok((VideoChanged, "Video mode changed")),
-            CaptureEvent::SignalLocked { width, height, .. } => {
+            CaptureEvent::SignalLocked { width, height, fps } => {
                 if !before.signal {
                     return Ok((VideoDetected, "Video detected"));
                 }
-                if (width, height) != (before.width, before.height) {
+                if (width, height, fps) != (before.width, before.height, before.fps) {
                     return Ok((VideoChanged, "Video mode changed"));
                 }
                 if lost {
@@ -289,13 +308,70 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn lagged_observer_still_detects_refresh_only_changes() {
+        let (switch, _) = setup();
+        let before = switch.capture.status();
+        let (tx, rx) = broadcast::channel(1);
+        tx.send(CaptureEvent::SignalLost).unwrap();
+        tx.send(CaptureEvent::SignalLocked {
+            width: before.width,
+            height: before.height,
+            fps: before.fps + 1,
+        })
+        .unwrap();
+        let (evidence, _) = observe(rx, before, Duration::from_secs(1), CancellationToken::new())
+            .await
+            .unwrap();
+        assert_eq!(evidence, SwitchEvidence::VideoChanged);
+    }
+
+    #[tokio::test]
+    async fn revocation_blocks_hotkeys_and_interrupts_observation() {
+        let (mut switch, sink) = setup();
+        let cancel = CancellationToken::new();
+        cancel.cancel();
+        assert!(matches!(
+            switch.request_port_with_cancel(2, "one", cancel).await,
+            Err(HardwareError::Conflict(_))
+        ));
+        assert!(sink.reports().is_empty());
+        assert_eq!(switch.state().pending_port, None);
+
+        switch.cfg.observe_timeout_ms = 60_000;
+        let cancel = CancellationToken::new();
+        let mut changes = switch.subscribe_changes();
+        let mut request = std::pin::pin!(switch.request_port_with_cancel(1, "one", cancel.clone()));
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while switch.state().evidence != SwitchEvidence::WatchingVideo {
+                tokio::select! {
+                    result = &mut request => panic!("observation ended early: {result:?}"),
+                    _ = changes.recv() => (),
+                }
+            }
+            cancel.cancel();
+            assert!(matches!(request.await, Err(HardwareError::Conflict(_))));
+        })
+        .await
+        .expect("switch did not stop after revocation");
+        let state = switch.state();
+        assert_eq!(state.pending_port, None);
+        assert_eq!(state.last_requested_port, Some(1));
+        assert_eq!(state.evidence, SwitchEvidence::Idle);
+    }
+
+    #[tokio::test]
     async fn loss_without_return_and_explicit_mode_change() {
         let (switch, _) = setup();
         let (tx, rx) = broadcast::channel(8);
         tx.send(CaptureEvent::SignalLost).unwrap();
-        let (evidence, _) = observe(rx, switch.capture.status(), Duration::from_millis(5))
-            .await
-            .unwrap();
+        let (evidence, _) = observe(
+            rx,
+            switch.capture.status(),
+            Duration::from_millis(5),
+            CancellationToken::new(),
+        )
+        .await
+        .unwrap();
         assert_eq!(evidence, SwitchEvidence::Timeout);
         let rx = tx.subscribe();
         tx.send(CaptureEvent::ModeChanged {
@@ -307,10 +383,15 @@ mod tests {
         })
         .unwrap();
         assert_eq!(
-            observe(rx, switch.capture.status(), Duration::from_secs(1))
-                .await
-                .unwrap()
-                .0,
+            observe(
+                rx,
+                switch.capture.status(),
+                Duration::from_secs(1),
+                CancellationToken::new()
+            )
+            .await
+            .unwrap()
+            .0,
             SwitchEvidence::VideoChanged
         );
     }

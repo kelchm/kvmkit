@@ -160,104 +160,118 @@ pub(crate) async fn serve_control_ws_with_timings(
     // Consume the immediate first tick so we ping after `ping_interval_dur`.
     ping_ticker.tick().await;
 
+    enum LoopEvent {
+        Cancelled,
+        LivenessTimeout,
+        PingTick,
+        Incoming(Option<Result<Message, axum::Error>>),
+        StatusChanged(Result<(), broadcast::error::RecvError>),
+        CaptureEvent(Result<CaptureEvent, broadcast::error::RecvError>),
+    }
+
     let mut close_code_opt: Option<(u16, &'static str)> = None;
 
     loop {
+        if cancel.is_cancelled() {
+            close_code_opt = Some((close_code::POLICY, "session revoked"));
+            break;
+        }
         let deadline = last_activity + liveness_deadline_dur;
-        tokio::select! {
+        // Prioritize principal cancellation explicitly while polling incoming client traffic,
+        // status pushes, capture events, and timers fairly so continuous mouse motion never
+        // starves `CaptureState` or status notifications.
+        let event = tokio::select! {
             biased;
-            _ = cancel.cancelled() => {
+            _ = cancel.cancelled() => LoopEvent::Cancelled,
+            ev = async {
+                tokio::select! {
+                    _ = tokio::time::sleep_until(deadline) => LoopEvent::LivenessTimeout,
+                    _ = ping_ticker.tick() => LoopEvent::PingTick,
+                    incoming = ws_rx.next() => LoopEvent::Incoming(incoming),
+                    status_ev = status_rx.recv() => LoopEvent::StatusChanged(status_ev),
+                    cap_ev = events_rx.recv() => LoopEvent::CaptureEvent(cap_ev),
+                }
+            } => ev,
+        };
+
+        match event {
+            LoopEvent::Cancelled => {
                 close_code_opt = Some((close_code::POLICY, "session revoked"));
                 break;
             }
-            _ = tokio::time::sleep_until(deadline) => {
+            LoopEvent::LivenessTimeout => {
                 debug!(conn_id, "control ws liveness deadline exceeded");
                 close_code_opt = Some((close_code::POLICY, "liveness timeout"));
                 break;
             }
-            _ = ping_ticker.tick() => {
+            LoopEvent::PingTick => {
                 if !matches!(
-                    tokio::time::timeout(CONTROL_WRITE_TIMEOUT, ws_tx.send(Message::Ping(Vec::new().into()))).await,
+                    tokio::time::timeout(
+                        CONTROL_WRITE_TIMEOUT,
+                        ws_tx.send(Message::Ping(Vec::new().into()))
+                    )
+                    .await,
                     Ok(Ok(()))
                 ) {
                     break;
                 }
             }
-            incoming = ws_rx.next() => {
-                match incoming {
-                    None | Some(Ok(Message::Close(_))) | Some(Err(_)) => break,
-                    Some(Ok(Message::Pong(_))) | Some(Ok(Message::Ping(_))) => {
-                        last_activity = Instant::now();
-                    }
-                    Some(Ok(Message::Binary(bin))) => {
-                        last_activity = Instant::now();
-                        if bin.len() > CONTROL_MAX_MSG_BYTES {
-                            let _ = send_json(&mut ws_tx, &ControlServerMsg::Error {
+            LoopEvent::Incoming(incoming) => match incoming {
+                None | Some(Ok(Message::Close(_))) | Some(Err(_)) => break,
+                Some(Ok(Message::Pong(_))) | Some(Ok(Message::Ping(_))) => {
+                    last_activity = Instant::now();
+                }
+                Some(Ok(Message::Binary(bin))) => {
+                    last_activity = Instant::now();
+                    if bin.len() > CONTROL_MAX_MSG_BYTES {
+                        let _ = send_json(
+                            &mut ws_tx,
+                            &ControlServerMsg::Error {
                                 code: "message_too_large".to_string(),
                                 message: "control message exceeds 64 KiB limit".to_string(),
-                            }, &cancel).await;
-                            close_code_opt = Some((close_code::SIZE, "message too large"));
-                            break;
-                        }
-                        if !send_json(&mut ws_tx, &ControlServerMsg::Error {
+                            },
+                            &cancel,
+                        )
+                        .await;
+                        close_code_opt = Some((close_code::SIZE, "message too large"));
+                        break;
+                    }
+                    if !send_json(
+                        &mut ws_tx,
+                        &ControlServerMsg::Error {
                             code: "invalid_message".to_string(),
                             message: "binary control messages are not supported".to_string(),
-                        }, &cancel).await {
-                            break;
-                        }
-                    }
-                    Some(Ok(Message::Text(text))) => {
-                        last_activity = Instant::now();
-                        if text.len() > CONTROL_MAX_MSG_BYTES {
-                            let _ = send_json(&mut ws_tx, &ControlServerMsg::Error {
-                                code: "message_too_large".to_string(),
-                                message: "control message exceeds 64 KiB limit".to_string(),
-                            }, &cancel).await;
-                            close_code_opt = Some((close_code::SIZE, "message too large"));
-                            break;
-                        }
-                        let parsed: ControlClientMsg = match serde_json::from_str(&text) {
-                            Ok(m) => m,
-                            Err(_) => {
-                                if !send_json(&mut ws_tx, &ControlServerMsg::Error {
-                                    code: "invalid_message".to_string(),
-                                    message: "malformed control message".to_string(),
-                                }, &cancel).await {
-                                    break;
-                                }
-                                continue;
-                            }
-                        };
-
-                        let keep_open = handle_client_msg(
-                            parsed,
-                            conn_id,
-                            &principal_id,
-                            &mut owned_gen,
-                            &bridge,
-                            &mut ws_tx,
-                            &cancel,
-                        ).await;
-                        if !keep_open {
-                            break;
-                        }
+                        },
+                        &cancel,
+                    )
+                    .await
+                    {
+                        break;
                     }
                 }
-            }
-            status_ev = status_rx.recv() => {
-                match status_ev {
-                    Ok(()) | Err(broadcast::error::RecvError::Lagged(_)) => {
-                        let status = bridge.snapshot_status().await;
-                        if let Some(my_gen) = owned_gen
-                            && status.hid.owner_generation > my_gen
-                        {
-                            owned_gen = None;
+                Some(Ok(Message::Text(text))) => {
+                    last_activity = Instant::now();
+                    if text.len() > CONTROL_MAX_MSG_BYTES {
+                        let _ = send_json(
+                            &mut ws_tx,
+                            &ControlServerMsg::Error {
+                                code: "message_too_large".to_string(),
+                                message: "control message exceeds 64 KiB limit".to_string(),
+                            },
+                            &cancel,
+                        )
+                        .await;
+                        close_code_opt = Some((close_code::SIZE, "message too large"));
+                        break;
+                    }
+                    let parsed: ControlClientMsg = match serde_json::from_str(&text) {
+                        Ok(m) => m,
+                        Err(_) => {
                             if !send_json(
                                 &mut ws_tx,
-                                &ControlServerMsg::CaptureState {
-                                    owned: false,
-                                    owner_generation: status.hid.owner_generation,
-                                    reason: Some("superseded".to_string()),
+                                &ControlServerMsg::Error {
+                                    code: "invalid_message".to_string(),
+                                    message: "malformed control message".to_string(),
                                 },
                                 &cancel,
                             )
@@ -265,34 +279,88 @@ pub(crate) async fn serve_control_ws_with_timings(
                             {
                                 break;
                             }
+                            continue;
                         }
-                        if !send_json(&mut ws_tx, &ControlServerMsg::Status {
-                            status: Box::new(status),
-                        }, &cancel).await {
-                            break;
-                        }
+                    };
+
+                    let keep_open = handle_client_msg(
+                        parsed,
+                        conn_id,
+                        &principal_id,
+                        &mut owned_gen,
+                        &bridge,
+                        &mut ws_tx,
+                        &cancel,
+                    )
+                    .await;
+                    if !keep_open {
+                        break;
                     }
-                    Err(broadcast::error::RecvError::Closed) => break,
                 }
-            }
-            cap_ev = events_rx.recv() => {
-                match cap_ev {
-                    Ok(event) => {
-                        if !send_json(&mut ws_tx, &ControlServerMsg::CaptureEvent { event }, &cancel).await {
+            },
+            LoopEvent::StatusChanged(status_ev) => match status_ev {
+                Ok(()) | Err(broadcast::error::RecvError::Lagged(_)) => {
+                    let status = bridge.snapshot_status().await;
+                    if let Some(my_gen) = owned_gen
+                        && status.hid.owner_generation > my_gen
+                    {
+                        owned_gen = None;
+                        if !send_json(
+                            &mut ws_tx,
+                            &ControlServerMsg::CaptureState {
+                                owned: false,
+                                owner_generation: status.hid.owner_generation,
+                                reason: Some("superseded".to_string()),
+                            },
+                            &cancel,
+                        )
+                        .await
+                        {
                             break;
                         }
                     }
-                    Err(broadcast::error::RecvError::Lagged(_)) => {
-                        let status = bridge.snapshot_status().await;
-                        if !send_json(&mut ws_tx, &ControlServerMsg::Status {
+                    if !send_json(
+                        &mut ws_tx,
+                        &ControlServerMsg::Status {
                             status: Box::new(status),
-                        }, &cancel).await {
-                            break;
-                        }
+                        },
+                        &cancel,
+                    )
+                    .await
+                    {
+                        break;
                     }
-                    Err(broadcast::error::RecvError::Closed) => break,
                 }
-            }
+                Err(broadcast::error::RecvError::Closed) => break,
+            },
+            LoopEvent::CaptureEvent(cap_ev) => match cap_ev {
+                Ok(event) => {
+                    if !send_json(
+                        &mut ws_tx,
+                        &ControlServerMsg::CaptureEvent { event },
+                        &cancel,
+                    )
+                    .await
+                    {
+                        break;
+                    }
+                }
+                Err(broadcast::error::RecvError::Lagged(_)) => {
+                    let status = bridge.snapshot_status().await;
+                    if !send_json(
+                        &mut ws_tx,
+                        &ControlServerMsg::Status {
+                            status: Box::new(status),
+                        },
+                        &cancel,
+                    )
+                    .await
+                    {
+                        break;
+                    }
+                }
+                Err(broadcast::error::RecvError::Closed) => break,
+            },
         }
     }
 
@@ -355,42 +423,30 @@ where
             }
         }
         ControlClientMsg::ReleaseAll => {
-            if let Some(owner_gen) = owned_gen.take() {
-                if let Err(e) = bridge.release_for_owner(conn_id, owner_gen).await {
-                    let _ = send_json(
-                        ws_tx,
-                        &ControlServerMsg::Error {
-                            code: hardware_error_code(&e).to_string(),
-                            message: e.to_string(),
-                        },
-                        cancel,
-                    )
-                    .await;
-                }
-                let status = bridge.snapshot_status().await;
-                send_json(
+            if let Some(owner_gen) = owned_gen.take()
+                && let Err(e) = bridge.release_for_owner(conn_id, owner_gen).await
+            {
+                let _ = send_json(
                     ws_tx,
-                    &ControlServerMsg::CaptureState {
-                        owned: false,
-                        owner_generation: status.hid.owner_generation,
-                        reason: Some("released".to_string()),
+                    &ControlServerMsg::Error {
+                        code: hardware_error_code(&e).to_string(),
+                        message: e.to_string(),
                     },
                     cancel,
                 )
-                .await
-            } else {
-                let status = bridge.snapshot_status().await;
-                send_json(
-                    ws_tx,
-                    &ControlServerMsg::CaptureState {
-                        owned: false,
-                        owner_generation: status.hid.owner_generation,
-                        reason: Some("released".to_string()),
-                    },
-                    cancel,
-                )
-                .await
+                .await;
             }
+            let status = bridge.snapshot_status().await;
+            send_json(
+                ws_tx,
+                &ControlServerMsg::CaptureState {
+                    owned: false,
+                    owner_generation: status.hid.owner_generation,
+                    reason: Some("released".to_string()),
+                },
+                cancel,
+            )
+            .await
         }
         ControlClientMsg::Key {
             code,
@@ -412,6 +468,9 @@ where
                 .send_key(conn_id, owner_gen, &code, down, modifiers)
                 .await
             {
+                if matches!(e, HardwareError::Conflict(_)) {
+                    *owned_gen = None;
+                }
                 return send_json(
                     ws_tx,
                     &ControlServerMsg::Error {
@@ -459,6 +518,9 @@ where
                 .send_mouse_abs(conn_id, owner_gen, x, y, buttons, wheel)
                 .await
             {
+                if matches!(e, HardwareError::Conflict(_)) {
+                    *owned_gen = None;
+                }
                 return send_json(
                     ws_tx,
                     &ControlServerMsg::Error {
@@ -492,6 +554,9 @@ where
                 .send_mouse_rel(conn_id, owner_gen, dx, dy, buttons, wheel)
                 .await
             {
+                if matches!(e, HardwareError::Conflict(_)) {
+                    *owned_gen = None;
+                }
                 return send_json(
                     ws_tx,
                     &ControlServerMsg::Error {
@@ -537,6 +602,7 @@ mod tests {
 
     struct FakeBridge {
         owner_gen: AtomicU64,
+        fail_inputs_with_conflict: std::sync::atomic::AtomicBool,
         releases: Mutex<Vec<(u64, u64)>>,
         keys: Mutex<Vec<RecordedKey>>,
         status_tx: broadcast::Sender<()>,
@@ -549,6 +615,7 @@ mod tests {
             let (events_tx, _) = broadcast::channel(16);
             Arc::new(Self {
                 owner_gen: AtomicU64::new(0),
+                fail_inputs_with_conflict: std::sync::atomic::AtomicBool::new(false),
                 releases: Mutex::new(Vec::new()),
                 keys: Mutex::new(Vec::new()),
                 status_tx,
@@ -643,6 +710,9 @@ mod tests {
             down: bool,
             modifiers: u8,
         ) -> Result<(), HardwareError> {
+            if self.fail_inputs_with_conflict.load(Ordering::Relaxed) {
+                return Err(HardwareError::Conflict("capture lease expired".to_string()));
+            }
             self.keys.lock().unwrap().push(RecordedKey {
                 conn_id,
                 owner_gen,
@@ -670,6 +740,9 @@ mod tests {
             _buttons: u8,
             _wheel: i8,
         ) -> Result<(), HardwareError> {
+            if self.fail_inputs_with_conflict.load(Ordering::Relaxed) {
+                return Err(HardwareError::Conflict("capture lease expired".to_string()));
+            }
             Ok(())
         }
 
@@ -682,6 +755,9 @@ mod tests {
             _buttons: u8,
             _wheel: i8,
         ) -> Result<(), HardwareError> {
+            if self.fail_inputs_with_conflict.load(Ordering::Relaxed) {
+                return Err(HardwareError::Conflict("capture lease expired".to_string()));
+            }
             Ok(())
         }
 
@@ -861,6 +937,128 @@ mod tests {
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
         assert_eq!(*bridge.releases.lock().unwrap(), vec![(conn_id, owner_gen)]);
+
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn conflict_error_clears_owned_gen_and_release_all_works_when_uncaptured() {
+        let bridge = FakeBridge::new();
+        let limiter = ConnectionLimiter::new();
+        let cancel = CancellationToken::new();
+
+        let b = Arc::clone(&bridge);
+        let l = Arc::clone(&limiter);
+        let c = cancel.child_token();
+
+        let app = Router::new().route(
+            "/ws",
+            get(move |ws: WebSocketUpgrade| {
+                let b = Arc::clone(&b);
+                let l = Arc::clone(&l);
+                let c = c.child_token();
+                async move {
+                    let permit = l.try_acquire_control("session:conflict").unwrap();
+                    ws.on_upgrade(move |socket| {
+                        serve_control_ws(socket, permit, "session:conflict".to_string(), c, b)
+                    })
+                }
+            }),
+        );
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            axum::serve(listener, app).await.unwrap();
+        });
+
+        let mut client = ws_connect(addr).await;
+        let _hello = tokio::time::timeout(Duration::from_secs(2), ws_read_text(&mut client))
+            .await
+            .unwrap()
+            .unwrap();
+
+        // ReleaseAll while uncaptured still returns CaptureState { owned: false, reason: "released" }.
+        ws_send_text(
+            &mut client,
+            &serde_json::to_string(&ControlClientMsg::ReleaseAll).unwrap(),
+        )
+        .await;
+        let rel_raw = tokio::time::timeout(Duration::from_secs(2), ws_read_text(&mut client))
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(matches!(
+            serde_json::from_str::<ControlServerMsg>(&rel_raw).unwrap(),
+            ControlServerMsg::CaptureState {
+                owned: false,
+                reason: Some(ref r),
+                ..
+            } if r == "released"
+        ));
+
+        // Acquire capture, then simulate superseded lease (Conflict) on mouse input.
+        ws_send_text(
+            &mut client,
+            &serde_json::to_string(&ControlClientMsg::AcquireCapture).unwrap(),
+        )
+        .await;
+        let _cap = tokio::time::timeout(Duration::from_secs(2), ws_read_text(&mut client))
+            .await
+            .unwrap()
+            .unwrap();
+
+        bridge
+            .fail_inputs_with_conflict
+            .store(true, Ordering::Relaxed);
+        ws_send_text(
+            &mut client,
+            &serde_json::to_string(&ControlClientMsg::MouseRel {
+                dx: 5,
+                dy: -3,
+                buttons: 0,
+                wheel: 0,
+            })
+            .unwrap(),
+        )
+        .await;
+        let err1 = tokio::time::timeout(Duration::from_secs(2), ws_read_text(&mut client))
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(matches!(
+            serde_json::from_str::<ControlServerMsg>(&err1).unwrap(),
+            ControlServerMsg::Error { ref code, .. } if code == "conflict"
+        ));
+
+        // Next input must immediately return `not_captured` because `owned_gen` was cleared.
+        ws_send_text(
+            &mut client,
+            &serde_json::to_string(&ControlClientMsg::Key {
+                code: "KeyB".to_string(),
+                down: true,
+                modifiers: 0,
+            })
+            .unwrap(),
+        )
+        .await;
+        let err2 = tokio::time::timeout(Duration::from_secs(2), ws_read_text(&mut client))
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(matches!(
+            serde_json::from_str::<ControlServerMsg>(&err2).unwrap(),
+            ControlServerMsg::Error { ref code, .. } if code == "not_captured"
+        ));
+
+        // Cancelling after Conflict must NOT call release_for_owner on the expired lease.
+        cancel.cancel();
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while limiter.active_control() != 0 {
+            assert!(Instant::now() < deadline, "control permit not released");
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert!(bridge.releases.lock().unwrap().is_empty());
 
         server.abort();
     }

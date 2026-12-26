@@ -20,6 +20,7 @@ use kvmkit_core::{
     traits::HardwareError,
 };
 use tokio::{io::AsyncWriteExt, sync::Mutex};
+use tokio_util::sync::CancellationToken;
 
 use crate::hid::HidEngine;
 
@@ -132,7 +133,40 @@ impl MediaManager {
         Ok(self.directory()?.join(name))
     }
 
-    pub async fn upload_bytes<S, E>(&self, name: &str, mut stream: S) -> Result<MediaImageInfo>
+    pub async fn upload_bytes<S, E>(&self, name: &str, stream: S) -> Result<MediaImageInfo>
+    where
+        S: Stream<Item = std::result::Result<Bytes, E>> + Unpin,
+        E: std::fmt::Display,
+    {
+        self.upload_bytes_with_cancel(name, stream, CancellationToken::new())
+            .await
+    }
+
+    pub async fn upload_bytes_with_cancel<S, E>(
+        &self,
+        name: &str,
+        stream: S,
+        cancel: CancellationToken,
+    ) -> Result<MediaImageInfo>
+    where
+        S: Stream<Item = std::result::Result<Bytes, E>> + Unpin,
+        E: std::fmt::Display,
+    {
+        // Dropping the transfer also drops its staging guard and upload lock,
+        // including during a disk write or while waiting for publication.
+        tokio::select! {
+            biased;
+            _ = cancel.cancelled() => Err(HardwareError::Conflict("principal revoked".into())),
+            result = self.transfer(name, stream, &cancel) => result,
+        }
+    }
+
+    async fn transfer<S, E>(
+        &self,
+        name: &str,
+        mut stream: S,
+        cancel: &CancellationToken,
+    ) -> Result<MediaImageInfo>
     where
         S: Stream<Item = std::result::Result<Bytes, E>> + Unpin,
         E: std::fmt::Display,
@@ -184,6 +218,9 @@ impl MediaManager {
             }
             file.write_all(&chunk).await.map_err(io_error)?;
         }
+        if written == 0 {
+            return Err(HardwareError::InvalidArgument("empty media image".into()));
+        }
         file.flush().await.map_err(io_error)?;
         file.sync_all().await.map_err(io_error)?;
         let attached = self.attached.lock().await;
@@ -197,6 +234,9 @@ impl MediaManager {
         }
         if free_bytes(dir)? < self.cfg.min_free_bytes {
             return Err(no_space());
+        }
+        if cancel.is_cancelled() {
+            return Err(HardwareError::Conflict("principal revoked".into()));
         }
         fs::rename(&staging.0, &target).map_err(io_error)?;
         File::open(dir)
@@ -248,17 +288,22 @@ impl MediaManager {
     }
 
     pub async fn attach(&self, name: &str) -> Result<MediaStatus> {
-        let path = self.path(name)?;
         let mut attached = self.attached.clone().lock_owned().await;
+        if attached.is_some() {
+            return Err(HardwareError::Conflict(
+                "detach current image before attaching another".into(),
+            ));
+        }
+        let path = self.path(name)?;
         regular(&path)?.ok_or_else(invalid_file)?;
         let hid = self.hid.clone();
         let name = name.to_owned();
         // Keep the lock and commit the result even if the HTTP client leaves
         // during unbind, before the image could otherwise be overwritten.
         tokio::spawn(async move {
-            hid.attach_media_image(&path).await?;
-            *attached = Some(name);
-            Ok::<_, HardwareError>(())
+            let result = hid.attach_media_image(&path).await;
+            *attached = result.is_ok().then_some(name);
+            result
         })
         .await
         .map_err(|_| HardwareError::Io("attach interrupted".into()))??;
@@ -383,6 +428,60 @@ mod tests {
         assert_eq!(media.detach().await.unwrap().attached_image, None);
         assert_eq!(gadget.attached_path(), None);
         assert!(media.delete(&image.name).await.unwrap().images.is_empty());
+    }
+
+    #[tokio::test]
+    async fn swap_requires_detach_and_failed_attach_leaves_no_image() {
+        let (temp, media, gadget) = setup();
+        media.upload_bytes("one.iso", body()).await.unwrap();
+        media.upload_bytes("two.iso", body()).await.unwrap();
+        media.attach("one.iso").await.unwrap();
+        gadget.set_fail_on_attach(true);
+        for name in ["one.iso", "two.iso"] {
+            assert!(matches!(media.attach(name).await,
+                Err(HardwareError::Conflict(message)) if message == "detach current image before attaching another"));
+            assert_eq!(
+                media.list_status().await.attached_image.as_deref(),
+                Some("one.iso")
+            );
+            assert_eq!(gadget.attached_path(), Some(temp.path().join("one.iso")));
+        }
+        media.detach().await.unwrap();
+        assert!(matches!(
+            media.attach("two.iso").await,
+            Err(HardwareError::Io(_))
+        ));
+        assert_eq!(media.list_status().await.attached_image, None);
+        assert_eq!(gadget.attached_path(), None);
+    }
+
+    #[tokio::test]
+    async fn revoked_or_empty_upload_drops_staging_and_preserves_destination() {
+        let (temp, media, _) = setup();
+        let path = temp.path().join("one.img");
+        fs::write(&path, b"old").unwrap();
+        let cancel = CancellationToken::new();
+        let stream = stream::pending::<std::result::Result<Bytes, &str>>();
+        let mut upload =
+            std::pin::pin!(media.upload_bytes_with_cancel("one.img", stream, cancel.clone()));
+        assert!(futures_util::poll!(upload.as_mut()).is_pending());
+        assert_eq!(fs::read_dir(temp.path()).unwrap().count(), 2);
+        cancel.cancel();
+        assert!(matches!(
+            futures_util::poll!(upload.as_mut()),
+            std::task::Poll::Ready(Err(HardwareError::Conflict(_)))
+        ));
+        assert!(!media.list_status().await.upload_in_progress);
+        assert_eq!(fs::read_dir(temp.path()).unwrap().count(), 1);
+        for chunks in [vec![], vec![Ok::<_, &str>(Bytes::new())]] {
+            assert!(matches!(
+                media.upload_bytes("one.img", stream::iter(chunks)).await,
+                Err(HardwareError::InvalidArgument(_))
+            ));
+            assert_eq!(fs::read_dir(temp.path()).unwrap().count(), 1);
+            assert_eq!(fs::read(&path).unwrap(), b"old");
+        }
+        media.upload_bytes("one.img", body()).await.unwrap();
     }
 
     #[tokio::test]

@@ -19,20 +19,6 @@ fn copy_dir_recursive(src: &Path, dst: &Path) -> std::io::Result<()> {
     Ok(())
 }
 
-fn emit_rerun_recursive(dir: &Path) {
-    println!("cargo:rerun-if-changed={}", dir.display());
-    if let Ok(entries) = fs::read_dir(dir) {
-        for entry in entries.flatten() {
-            let path = entry.path();
-            if path.is_dir() {
-                emit_rerun_recursive(&path);
-            } else {
-                println!("cargo:rerun-if-changed={}", path.display());
-            }
-        }
-    }
-}
-
 fn main() {
     let manifest_dir = PathBuf::from(env::var("CARGO_MANIFEST_DIR").expect("CARGO_MANIFEST_DIR"));
     let out_dir = PathBuf::from(env::var("OUT_DIR").expect("OUT_DIR"));
@@ -40,10 +26,6 @@ fn main() {
     let staged = out_dir.join("webui");
 
     println!("cargo:rerun-if-changed={}", web_dist.display());
-    println!(
-        "cargo:rerun-if-changed={}",
-        web_dist.join("index.html").display()
-    );
 
     if staged.exists() {
         let _ = fs::remove_dir_all(&staged);
@@ -51,7 +33,6 @@ fn main() {
     fs::create_dir_all(&staged).expect("create staged webui dir");
 
     if web_dist.join("index.html").is_file() {
-        emit_rerun_recursive(&web_dist);
         copy_dir_recursive(&web_dist, &staged).expect("copy web/dist into OUT_DIR/webui");
     } else {
         fs::write(

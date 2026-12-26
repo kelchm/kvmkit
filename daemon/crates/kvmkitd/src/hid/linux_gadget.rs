@@ -79,12 +79,12 @@ impl LinuxGadgetManager {
         };
 
         let pure_hid = || {
-            match fs::remove_file(&link) {
-                Ok(()) => (),
-                Err(e) if e.kind() == io::ErrorKind::NotFound => (),
-                Err(e) => return Err(e),
-            }
-            set(&backing, "\n")
+            let unlink = match fs::remove_file(&link) {
+                Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
+                result => result,
+            };
+            // Clear the backing even if unlink failed.
+            unlink.and(set(&backing, "\n"))
         };
 
         if !current.trim().is_empty() {
@@ -101,14 +101,13 @@ impl LinuxGadgetManager {
             set(&udc, name)
         })();
         if let Err(error) = result {
-            // Failed UDC binds leave the gadget unbound. Always try to
-            // rebind, including when unlinking or clearing the LUN fails.
-            let cleanup = if matches!(change, Change::Reconnect) {
-                Ok(())
-            } else {
-                pure_hid()
+            // Never rebind storage on rollback. Only ENOENT proves the
+            // link is absent, including when its target is dangling.
+            let cleanup = pure_hid();
+            let rebind = match fs::symlink_metadata(&link) {
+                Err(e) if e.kind() == io::ErrorKind::NotFound => set(&udc, name),
+                _ => Err(io::Error::other("cannot confirm storage unlink")),
             };
-            let rebind = set(&udc, name);
             cleanup
                 .and(rebind)
                 .map_err(|_| io::Error::other("USB gadget rollback failed"))?;
@@ -145,6 +144,33 @@ impl GadgetManager for LinuxGadgetManager {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn rollback_clears_backing_but_never_rebinds_with_storage_link_present() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path();
+        let backing = root.join("functions/mass_storage.0/lun.0/file");
+        let link = root.join("configs/c.1/mass_storage.0");
+        let udc = root.join("UDC");
+        fs::create_dir_all(backing.parent().unwrap()).unwrap();
+        fs::write(&backing, "old").unwrap();
+        fs::write(&udc, "controller").unwrap();
+        // A directory makes unlink fail even as root.
+        fs::create_dir_all(&link).unwrap();
+        let manager = LinuxGadgetManager::new(&HardwareConfig {
+            gadget_root: root.into(),
+            ..Default::default()
+        });
+        assert!(manager.apply(Change::Detach).is_err());
+        assert_eq!(fs::read_to_string(&backing).unwrap(), "\n");
+        assert_eq!(fs::read_to_string(&udc).unwrap(), "\n");
+        fs::remove_dir(&link).unwrap();
+        symlink("missing", &link).unwrap();
+        fs::remove_file(&backing).unwrap();
+        assert!(manager.apply(Change::Detach).is_err());
+        assert!(link.symlink_metadata().is_err());
+        assert_eq!(fs::read_to_string(&udc).unwrap(), "controller");
+    }
 
     #[tokio::test]
     async fn delegated_nodes_only_and_pinned_backing_file() {

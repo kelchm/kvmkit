@@ -212,6 +212,8 @@ pub fn mock_port_palette(port: u8) -> ([u8; 3], [u8; 3], [u8; 3]) {
 /// Encode a synthetic test-card RGB buffer as a valid H.264 Annex-B IDR access unit
 /// (SPS + PPS + `I_PCM` IDR slice).
 pub fn encode_test_frame_h264(width: u16, height: u16, port: u8, frame_idx: u32) -> Bytes {
+    let width = width.max(16);
+    let height = height.max(16);
     let mb_w = (width as usize).div_ceil(16);
     let mb_h = (height as usize).div_ceil(16);
     let (bg, accent, fg) = mock_port_palette(port);

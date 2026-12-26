@@ -9,6 +9,12 @@ use crate::protocol::AuthScope;
 /// Prefix for all `kvmkit` scoped Bearer API tokens (`kvmk_<16hex>_<43b64url>`).
 pub const API_TOKEN_PREFIX: &str = "kvmk_";
 
+/// Shared Argon2id KDF parameters used by both `kvmkitd` and `kvmkitctl`.
+pub const ARGON2_MEMORY_KIB: u32 = 65_536;
+pub const ARGON2_TIME_COST: u32 = 3;
+pub const ARGON2_PARALLELISM: u32 = 1;
+pub const ARGON2_OUTPUT_LEN: usize = 32;
+
 /// On-disk credential file format owned `root:kvmkit` (`0640`).
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct AuthFile {

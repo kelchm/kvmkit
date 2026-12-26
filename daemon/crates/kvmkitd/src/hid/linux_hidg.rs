@@ -127,7 +127,8 @@ impl LinuxHidSink {
         let name = cfg
             .udc_name
             .clone()
-            .or_else(|| fs::read_to_string(cfg.gadget_root.join("UDC")).ok());
+            .or_else(|| fs::read_to_string(cfg.gadget_root.join("UDC")).ok())
+            .filter(|name| !name.trim().is_empty());
         Self {
             paths: Arc::new([
                 cfg.hid_keyboard.clone(),
@@ -248,6 +249,25 @@ mod tests {
         io::Read,
         os::{fd::IntoRawFd, unix::net::UnixStream},
     };
+
+    #[test]
+    fn empty_controller_has_no_state_path() {
+        let temp = tempfile::tempdir().unwrap();
+        let cfg = HardwareConfig {
+            gadget_root: temp.path().into(),
+            udc_name: None,
+            ..Default::default()
+        };
+        for empty in ["", "  \n"] {
+            fs::write(temp.path().join("UDC"), empty).unwrap();
+            assert!(LinuxHidSink::new(&cfg).udc.is_none());
+        }
+        fs::write(temp.path().join("UDC"), "controller\n").unwrap();
+        assert_eq!(
+            LinuxHidSink::new(&cfg).udc.as_deref(),
+            Some(Path::new("/sys/class/udc/controller/state"))
+        );
+    }
 
     #[tokio::test]
     async fn opens_writes_reopens_and_bounds_missing_handles() {
