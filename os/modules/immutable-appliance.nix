@@ -26,6 +26,7 @@ let
 
   rugixCtrlConfig = {
     install.auto-index = true;
+    compatibility.require-bundle-components = true;
   }
   // lib.optionalAttrs (rootCertEntries != [ ]) {
     signatures = {
@@ -34,6 +35,7 @@ let
     };
   };
 
+  # Rugix v1.5.1 forbids declaring both `version` and `value` on the same selector.
   rugixFloorComponent = {
     id = "kvmkit-appliance-floor";
     version = "${toString cfg.securityEpoch}.0.0";
@@ -115,6 +117,7 @@ let
       printf '%s\n' "$now" > "$tmp"
       chmod 0644 "$tmp"
       chown root:root "$tmp"
+      ${pkgs.coreutils}/bin/sync "$tmp"
       mv -f "$tmp" "$saved_file"
       trap - EXIT
     fi
@@ -124,48 +127,101 @@ let
     set -euo pipefail
 
     boot_dir="/run/kvmkit-boot"
+    if [ -e "$boot_dir/persist-degraded" ]; then
+      echo "kvmkit-health-commit: /persist is in degraded tmpfs recovery mode; refusing to commit" >&2
+      exit 1
+    fi
+
     if [ ! -s "$boot_dir/verity-roothash" ]; then
       echo "kvmkit-health-commit: missing $boot_dir/verity-roothash; refusing to commit" >&2
       exit 1
     fi
 
-    # Wait up to 30 s for kvmkitd to serve /api/auth/session before committing the slot.
-    ready=0
-    i=0
-    while [ "$i" -lt 60 ]; do
-      code=$(${pkgs.curl}/bin/curl -sSk -o /dev/null -w '%{http_code}' --max-time 2 ${lib.escapeShellArg cfg.healthCommit.probeUrl} || echo "000")
-      if [ "$code" = "200" ]; then
-        ready=1
-        break
-      fi
-      sleep 0.5
-      i=$((i + 1))
-    done
-
-    if [ "$ready" -ne 1 ]; then
-      echo "kvmkit-health-commit: kvmkitd did not become healthy on ${cfg.healthCommit.probeUrl}" >&2
+    if ! ${pkgs.gnugrep}/bin/grep -Eq '^/dev/mapper/nix-store /nix/store erofs ([^ ]*,)?ro(,| )' /proc/mounts; then
+      echo "kvmkit-health-commit: /dev/mapper/nix-store is not mounted ro erofs at /nix/store; refusing to commit" >&2
       exit 1
     fi
 
-    committed_file="$boot_dir/committed"
-    current=$(tr -d '[:space:]' < "$committed_file" 2>/dev/null || echo "0")
-    if [ "$current" != "1" ]; then
-      ${lib.optionalString (cfg.rugixBootController != null) ''
+    verity_status=$(DM_DISABLE_UDEV=1 ${pkgs.lvm2.bin}/bin/dmsetup status nix-store 2>/dev/null | ${pkgs.gnused}/bin/sed 's/[[:space:]]*$//' || true)
+    case "$verity_status" in
+      *" verity V"|*" verity "*" V") ;;
+      *)
+        echo "kvmkit-health-commit: nix-store dm-verity target is not valid ($verity_status); refusing to commit" >&2
+        exit 1
+        ;;
+    esac
+
+    ${lib.optionalString config.networking.nftables.enable ''
+      if ! ${pkgs.systemd}/bin/systemctl is-active --quiet nftables.service; then
+        echo "kvmkit-health-commit: nftables.service is not active; refusing to commit" >&2
+        exit 1
+      fi
+    ''}
+
+    ${lib.optionalString cfg.sshEnable ''
+      if ! ${pkgs.systemd}/bin/systemctl is-active --quiet sshd.service; then
+        echo "kvmkit-health-commit: sshd.service is not active; refusing to commit" >&2
+        exit 1
+      fi
+    ''}
+
+    ${lib.optionalString kvmEnabled ''
+      # Wait up to 30 s for kvmkitd to serve /api/auth/session before committing the slot.
+      ready=0
+      i=0
+      while [ "$i" -lt 60 ]; do
+        code=$(${pkgs.curl}/bin/curl -sSk -o /dev/null -w '%{http_code}' --max-time 2 ${lib.escapeShellArg cfg.healthCommit.probeUrl} || echo "000")
+        if [ "$code" = "200" ]; then
+          ready=1
+          break
+        fi
+        sleep 0.5
+        i=$((i + 1))
+      done
+
+      if [ "$ready" -ne 1 ]; then
+        echo "kvmkit-health-commit: kvmkitd did not become healthy on ${cfg.healthCommit.probeUrl}" >&2
+        exit 1
+      fi
+    ''}
+
+    ${if cfg.rugixBootController != null then ''
+      committed_file="$boot_dir/committed"
+      current=$(tr -d '[:space:]' < "$committed_file" 2>/dev/null || echo "0")
+      if [ "$current" != "1" ]; then
         ${cfg.rugixPackage}/bin/rugix-ctrl system commit
-      ''}
-      tmp=$(mktemp "$boot_dir/.committed.XXXXXX")
-      trap 'rm -f "$tmp"' EXIT
-      printf '1\n' > "$tmp"
-      chmod 0644 "$tmp"
-      chown root:root "$tmp"
-      mv -f "$tmp" "$committed_file"
-      trap - EXIT
-    fi
+        tmp=$(mktemp "$boot_dir/.committed.XXXXXX")
+        trap 'rm -f "$tmp"' EXIT
+        printf '1\n' > "$tmp"
+        chmod 0644 "$tmp"
+        chown root:root "$tmp"
+        mv -f "$tmp" "$committed_file"
+        trap - EXIT
+      fi
+    '' else ''
+      echo "kvmkit-health-commit: health checks passed, but no rugixBootController is configured; leaving /run/kvmkit-boot/committed at 0"
+    ''}
   '';
 
   kvmEnabled = config.services.kvmkit.enable or false;
   httpsPort = cfg.firewall.httpsPort;
   webrtcUdpPort = cfg.firewall.webrtcUdpPort;
+  probeHost =
+    if !kvmEnabled then
+      "127.0.0.1"
+    else
+      let
+        addr = config.services.kvmkit.listenAddr;
+        isBracketed = lib.hasPrefix "[" addr && lib.hasSuffix "]" addr;
+      in
+      if addr == "0.0.0.0" then
+        "127.0.0.1"
+      else if addr == "::" || addr == "[::]" then
+        "[::1]"
+      else if lib.hasInfix ":" addr && !isBracketed then
+        "[${addr}]"
+      else
+        addr;
 in
 {
   imports = [
@@ -334,7 +390,7 @@ in
           let
             scheme = if (kvmEnabled && config.services.kvmkit.insecureHttp) then "http" else "https";
           in
-          "${scheme}://127.0.0.1:${toString httpsPort}/api/auth/session";
+          "${scheme}://${probeHost}:${toString httpsPort}/api/auth/session";
         description = "Local URL polled by kvmkit-health-commit.service to confirm kvmkitd readiness.";
       };
     };
@@ -418,10 +474,9 @@ in
       ];
     };
 
-    systemd.tmpfiles.rules = [
-      "d /persist/ssh 0700 root root -"
-      "d /persist/kvmkit 0750 root root -"
-    ];
+    systemd.tmpfiles.rules =
+      [ "d /persist/ssh 0700 root root -" ]
+      ++ lib.optional (!kvmEnabled) "d /persist/kvmkit 0750 root root -";
 
     # NTS-capable chrony storing drift/NTS cookies under /persist/chrony.
     services.chrony = {
@@ -465,9 +520,9 @@ in
 
         chain output {
           type filter hook output priority filter; policy accept;
-          oifname "lo" accept
           ct state established,related accept
           ${lib.optionalString kvmEnabled "meta skuid ${toString config.users.users.kvmkit.uid} drop"}
+          oifname "lo" accept
         }
       '';
     };
@@ -533,10 +588,19 @@ in
 
     # Post-boot health check and Rugix slot commit.
     systemd.services.kvmkit-health-commit = lib.mkIf cfg.healthCommit.enable {
-      description = "Verify dm-verity and kvmkitd readiness before committing active A/B slot";
+      description = "Verify dm-verity, firewall, SSH, and kvmkitd readiness before committing active A/B slot";
       wantedBy = [ "multi-user.target" ];
-      after = [ "kvmkit-clock-floor.service" ] ++ lib.optional kvmEnabled "kvmkitd.service";
-      requires = lib.optional kvmEnabled "kvmkitd.service";
+      after =
+        [ "kvmkit-clock-floor.service" ]
+        ++ lib.optional config.networking.nftables.enable "nftables.service"
+        ++ lib.optional cfg.sshEnable "sshd.service"
+        ++ lib.optional kvmEnabled "kvmkitd.service";
+      requires =
+        [ "kvmkit-clock-floor.service" ]
+        ++ lib.optional config.networking.nftables.enable "nftables.service"
+        ++ lib.optional cfg.sshEnable "sshd.service"
+        ++ lib.optional kvmEnabled "kvmkitd.service";
+      path = [ pkgs.coreutils ];
       serviceConfig = {
         Type = "oneshot";
         RemainAfterExit = true;

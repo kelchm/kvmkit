@@ -73,14 +73,11 @@ let
   mkBundle =
     { fitImage ? null
     , version ? "0.1.0"
-    , signCert ? null
-    , signKey ? null
-    , intermediateCerts ? [ ]
     }:
     mkBundleFn {
       boardId = resolvedBoardId;
       securityEpoch = resolvedSecurityEpoch;
-      inherit rootfsImage fitImage version signCert signKey intermediateCerts;
+      inherit rootfsImage fitImage version;
     };
 in
 {

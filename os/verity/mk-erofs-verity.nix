@@ -36,9 +36,20 @@ runCommand "${name}-erofs-verity" {
     cp -a "$store_path" staging/
   done < ${ci}/store-paths
 
+  # Deterministic 32-byte salt and RFC 4122 v4 UUID derived from the closure identity
+  # before EROFS creation so both the EROFS superblock UUID and dm-verity UUID are reproducible.
+  salt=$(printf '%s' ${lib.escapeShellArg seedStr} | sha256sum | cut -d' ' -f1)
+  uuid=$(printf '%s-%s-4%s-8%s-%s' \
+    "$(printf '%s' "$salt" | cut -c1-8)" \
+    "$(printf '%s' "$salt" | cut -c9-12)" \
+    "$(printf '%s' "$salt" | cut -c14-16)" \
+    "$(printf '%s' "$salt" | cut -c18-20)" \
+    "$(printf '%s' "$salt" | cut -c21-32)")
+
   # Build a deterministic Zstd-compressed EROFS image with hardlinks dereferenced.
   mkfs.erofs \
     -T0 \
+    -U "$uuid" \
     --all-root \
     --hard-dereference \
     -zzstd,level=6 \
@@ -50,15 +61,6 @@ runCommand "${name}-erofs-verity" {
   data_bytes=$(( (erofs_bytes + 4095) / 4096 * 4096 ))
   data_blocks=$(( data_bytes / 4096 ))
   truncate -s "$data_bytes" rootfs.verity.img
-
-  # Deterministic 32-byte salt and RFC 4122 v4 UUID derived from the closure identity.
-  salt=$(printf '%s' ${lib.escapeShellArg seedStr} | sha256sum | cut -d' ' -f1)
-  uuid=$(printf '%s-%s-4%s-8%s-%s' \
-    "$(printf '%s' "$salt" | cut -c1-8)" \
-    "$(printf '%s' "$salt" | cut -c9-12)" \
-    "$(printf '%s' "$salt" | cut -c14-16)" \
-    "$(printf '%s' "$salt" | cut -c18-20)" \
-    "$(printf '%s' "$salt" | cut -c21-32)")
 
   veritysetup format \
     --format=1 \

@@ -41,10 +41,7 @@ in
       hardened = false;
       openFirewall = false;
       openInternalFirewall = false;
-      environment = {
-        NB_STATE_DIR = "/persist/netbird";
-        NB_CONFIG = "/persist/netbird/config.json";
-      };
+      dir.state = "/persist/netbird";
       login = lib.mkIf (cfg.setupKeyFile != null) {
         enable = true;
         setupKeyFile = cfg.setupKeyFile;

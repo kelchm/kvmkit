@@ -10,9 +10,6 @@
 , fitImage ? null
 , securityEpoch ? 1
 , version ? "0.1.0"
-, signCert ? null
-, signKey ? null
-, intermediateCerts ? [ ]
 }:
 
 let
@@ -54,6 +51,9 @@ let
     inherit payloads;
   };
 
+  # Rugix v1.5.1 forbids declaring both `version` and `value` on the same capability:
+  # `kvmkit.board` uses exact string matching (`value`) and `kvmkit.security-epoch` uses
+  # semver requirement matching (`version`).
   osComponent = tomlFormat.generate "kvmkit-os.toml" {
     id = "kvmkit-os";
     inherit version;
@@ -65,15 +65,10 @@ let
       {
         id = "kvmkit.security-epoch";
         version = "${toString securityEpoch}.0.0";
-        value = toString securityEpoch;
       }
     ];
   };
-
-  signed = signCert != null && signKey != null;
-  intermediateFlags = lib.concatMapStringsSep " " (c: "--intermediate-cert ${lib.escapeShellArg (toString c)}") intermediateCerts;
 in
-assert (signCert == null) == (signKey == null);
 runCommand "${name}-${boardId}-rugixb" {
   nativeBuildInputs = [ rugix ];
 } ''
@@ -88,19 +83,12 @@ runCommand "${name}-${boardId}-rugixb" {
     ln -s ${fitImage} bundle/payloads/boot.fit
   ''}
 
-  ${if signed then ''
-    rugix-bundler bundle bundle ./unsigned.rugixb
-    rugix-bundler signatures sign ${intermediateFlags} \
-      ./unsigned.rugixb \
-      ${lib.escapeShellArg (toString signCert)} \
-      ${lib.escapeShellArg (toString signKey)} \
-      "$out/update.rugixb"
-  '' else ''
-    rugix-bundler bundle bundle "$out/update.rugixb"
-  ''}
+  # Emit unsigned bundles from Nix so signing private keys never enter /nix/store.
+  # Sign out-of-band on the operator host with os/updater/sign-bundle.sh.
+  rugix-bundler bundle bundle "$out/update.rugixb"
+  rugix-bundler hash "$out/update.rugixb" > "$out/update.rugixb-hash"
 
-  rugix-bundler hash "$out/update.rugixb" > "$out/bundle-hash.txt"
   cat > "$out/metadata.json" <<EOF
-{"board_id":${builtins.toJSON boardId},"version":${builtins.toJSON version},"security_epoch":${toString securityEpoch},"signed":${if signed then "true" else "false"}}
+{"board_id":${builtins.toJSON boardId},"version":${builtins.toJSON version},"security_epoch":${toString securityEpoch},"signed":false}
 EOF
 ''

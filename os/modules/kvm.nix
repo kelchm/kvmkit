@@ -1,16 +1,24 @@
-{ config, lib, pkgs, ... }:
+{ config, lib, pkgs, options, ... }:
 
 let
   cfg = config.services.kvmkit;
-  applianceCfg = config.kvmkit.appliance;
+  hasAppliance = options ? kvmkit && options.kvmkit ? appliance;
+  applianceCfg = if hasAppliance then config.kvmkit.appliance else { };
   defaultDaemonPkg = pkgs.callPackage ../packages/daemon.nix {
     kvmkitWeb = pkgs.callPackage ../packages/web.nix { };
   };
 
+  formatHostPort = addr: port:
+    let
+      isBracketed = lib.hasPrefix "[" addr && lib.hasSuffix "]" addr;
+      host = if lib.hasInfix ":" addr && !isBracketed then "[${addr}]" else addr;
+    in
+    "${host}:${toString port}";
+
   daemonConfigJson = pkgs.writeText "kvmkit-config.json" (builtins.toJSON {
     appliance_name = cfg.applianceName;
     board_id = cfg.boardId;
-    listen_addr = "${cfg.listenAddr}:${toString cfg.httpsPort}";
+    listen_addr = formatHostPort cfg.listenAddr cfg.httpsPort;
     insecure_http = cfg.insecureHttp;
     metrics_listen_addr = cfg.metricsListenAddr;
     webrtc_udp_port = cfg.webrtcUdpPort;
@@ -86,10 +94,16 @@ let
     mkdir -p "$GADGET"
     cd "$GADGET"
 
-    # Unbind if already configured before updating descriptors.
+    # Unbind if already configured and unlink existing functions before updating descriptors
+    # (Linux 6.12 f_hid returns -EBUSY when attributes are written while linked into a config).
     if [ -f UDC ] && [ -n "$(cat UDC)" ]; then
       printf '\n' > UDC
     fi
+    rm -f \
+      configs/c.1/hid.usb0 \
+      configs/c.1/hid.usb1 \
+      configs/c.1/hid.usb2 \
+      configs/c.1/mass_storage.0
 
     # Pure HID class 00/00/00 (interface-defined); mass_storage stays unlinked by default.
     echo 0x1d6b > idVendor
@@ -411,8 +425,6 @@ in
 
     systemd.services.kvmkit-usb-gadget = lib.mkIf cfg.enableUsbGadget {
       description = "Configure kvmkit pure-HID configfs USB gadget";
-      before = [ "kvmkitd.service" ];
-      requiredBy = [ "kvmkitd.service" ];
       unitConfig.RequiresMountsFor = "/sys/kernel/config";
       serviceConfig = {
         Type = "oneshot";
@@ -438,9 +450,13 @@ in
       wantedBy = [ "multi-user.target" ];
       requires =
         [ "kvmkitd.socket" ]
+        ++ lib.optional config.networking.nftables.enable "nftables.service"
+        ++ lib.optional hasAppliance "kvmkit-clock-floor.service"
         ++ lib.optional cfg.enableUsbGadget "kvmkit-usb-gadget.service";
       after =
-        [ "network.target" "kvmkitd.socket" "kvmkit-clock-floor.service" ]
+        [ "network.target" "kvmkitd.socket" ]
+        ++ lib.optional config.networking.nftables.enable "nftables.service"
+        ++ lib.optional hasAppliance "kvmkit-clock-floor.service"
         ++ lib.optional cfg.enableUsbGadget "kvmkit-usb-gadget.service";
 
       serviceConfig = {

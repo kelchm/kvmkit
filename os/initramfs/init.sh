@@ -11,7 +11,7 @@ $b mkdir -p /proc /sys /dev /run /n
 $b mount -t proc proc /proc
 $b mount -t sysfs sysfs /sys
 $b mount -t devtmpfs devtmpfs /dev
-$b mount -t tmpfs -o mode=0755 tmpfs /run
+$b mount -t tmpfs -o mode=0755,nosuid,nodev tmpfs /run
 $b --install -s /bin
 
 FAIL_PANIC=0
@@ -30,7 +30,8 @@ fail() {
     echo 1 > /proc/sys/kernel/sysrq 2>/dev/null || true
     echo c > /proc/sysrq-trigger 2>/dev/null || true
   fi
-  while true; do sleep 60; done
+  # Exiting PID 1 triggers a kernel panic (-> panic=1 reboot) even with CONFIG_MAGIC_SYSRQ=n.
+  exit 1
 }
 
 # Load optional kernel modules baked for VM/generic kernels (board FIT kernels build drivers in).
@@ -68,7 +69,7 @@ resolve_block_dev() {
         wanted="${spec#PARTLABEL=}"
         for uev in /sys/class/block/*/uevent; do
           [ -r "$uev" ] || continue
-          if grep -qx "PARTNAME=$wanted" "$uev" 2>/dev/null; then
+          if grep -Fqx "PARTNAME=$wanted" "$uev" 2>/dev/null; then
             devname=$(sed -n 's/^DEVNAME=//p' "$uev" | head -n1)
             if [ -n "$devname" ] && [ -b "/dev/$devname" ]; then
               printf '/dev/%s\n' "$devname"

@@ -55,7 +55,7 @@ let
     else throw "Unsupported initramfs compression: ${compression}";
 
   compressCmd =
-    if compression == "zstd" then "zstd -19 -T0 --quiet"
+    if compression == "zstd" then "zstd -19 -T1 --quiet"
     else if compression == "gzip" then "gzip -n -9"
     else "cat";
 in
@@ -68,7 +68,13 @@ runCommand "${name}" {
 } ''
   set -euo pipefail
 
-  mkdir -p root/bin root/lib "$out"
+  mkdir -p root/bin root/etc root/lib "$out"
+
+  cat > root/etc/e2fsck.conf <<'EOF'
+[options]
+broken_system_clock = true
+EOF
+  chmod 0444 root/etc/e2fsck.conf
 
   install -m 0755 ${./init.sh} root/init
   install -m 0755 ${pkgsStatic.busybox}/bin/busybox root/bin/busybox
@@ -92,10 +98,11 @@ ${lib.concatStringsSep "\n" extraModules}
 EOF
   ''}
 
-  # Build a reproducible newc cpio archive.
+  # Normalize timestamps and build a byte-for-byte reproducible newc cpio archive.
   (
     cd root
-    find . -print0 | LC_ALL=C sort -z | cpio --null -o -H newc --reproducible --quiet
+    find . -exec touch -h -d @0 {} +
+    find . -print0 | LC_ALL=C sort -z | cpio --null --reproducible -o -H newc -R 0:0 --quiet
   ) | ${compressCmd} > "$out/initramfs.${ext}"
 
   ln -s "initramfs.${ext}" "$out/initramfs"
