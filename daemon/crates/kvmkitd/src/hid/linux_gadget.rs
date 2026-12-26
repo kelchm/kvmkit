@@ -139,6 +139,13 @@ impl GadgetManager for LinuxGadgetManager {
     fn usb_class(&self) -> String {
         "00/00/00".into()
     }
+    fn storage_attached(&self) -> bool {
+        // Fail closed: only ENOENT proves configs/c.1/mass_storage.0 is absent.
+        !matches!(
+            fs::symlink_metadata(self.root.join("configs/c.1/mass_storage.0")),
+            Err(e) if e.kind() == io::ErrorKind::NotFound
+        )
+    }
 }
 
 #[cfg(test)]
@@ -194,6 +201,7 @@ mod tests {
         assert!(manager.attach_readonly_image(&bad).await.is_err());
         assert!(!link.is_symlink());
         manager.attach_readonly_image(&path).await.unwrap();
+        assert!(manager.storage_attached());
         assert_eq!(
             fs::read_link(&link).unwrap(),
             root.join("functions/mass_storage.0")
@@ -205,8 +213,15 @@ mod tests {
         );
         manager.soft_reconnect().await.unwrap();
         assert!(link.is_symlink());
+        assert!(manager.storage_attached());
+        // Pre-rollback failure (unreadable UDC) leaves storage linked and storage_attached() true.
+        fs::remove_file(root.join("UDC")).unwrap();
+        assert!(manager.soft_reconnect().await.is_err());
+        assert!(manager.storage_attached());
+        fs::write(root.join("UDC"), "controller\n").unwrap();
         manager.detach_image().await.unwrap();
         assert!(!link.is_symlink());
+        assert!(!manager.storage_attached());
         assert_eq!(fs::read_to_string(lun.join("file")).unwrap(), "\n");
         assert_eq!(fs::read_to_string(lun.join("ro")).unwrap(), "1");
         assert_eq!(fs::read_to_string(root.join("UDC")).unwrap(), "controller");

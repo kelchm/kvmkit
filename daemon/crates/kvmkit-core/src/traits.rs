@@ -172,6 +172,9 @@ pub trait GadgetManager: Send + Sync + 'static {
 
     /// Return current gadget USB class summary (for example `"00/00/00"`).
     fn usb_class(&self) -> String;
+
+    /// Return `true` unless the mass-storage function is confirmed detached/absent.
+    fn storage_attached(&self) -> bool;
 }
 
 /// External KVM switch controller abstraction (hotkey, future serial/sysfs/TCP backends).

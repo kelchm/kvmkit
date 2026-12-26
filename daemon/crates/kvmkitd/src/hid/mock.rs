@@ -143,4 +143,7 @@ impl GadgetManager for MockGadgetManager {
     fn usb_class(&self) -> String {
         "00/00/00".into()
     }
+    fn storage_attached(&self) -> bool {
+        self.image.lock().unwrap().is_some()
+    }
 }
