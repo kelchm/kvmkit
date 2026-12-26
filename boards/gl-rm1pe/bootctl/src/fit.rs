@@ -354,7 +354,7 @@ fn parse_header(bytes: &[u8]) -> Result<(Node<'_>, usize)> {
         .get(reserves..structure)
         .context("invalid FDT reserve map")?;
     ensure!(
-        map.chunks_exact(16).any(|r| r == [0; 16]),
+        map.as_chunks::<16>().0.iter().any(|r| r == &[0; 16]),
         "missing FDT reserve terminator"
     );
     let mut tokens = header

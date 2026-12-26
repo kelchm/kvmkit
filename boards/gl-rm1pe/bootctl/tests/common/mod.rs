@@ -38,7 +38,12 @@ pub fn trial_pair() -> (Vec<u8>, String) {
     let mut levels = Vec::new();
     let mut children = image.as_slice();
     loop {
-        let mut level: Vec<u8> = children.chunks_exact(BLOCK).flat_map(hash).collect();
+        let mut level: Vec<u8> = children
+            .as_chunks::<BLOCK>()
+            .0
+            .iter()
+            .flat_map(|b| hash(b))
+            .collect();
         align(&mut level, BLOCK);
         levels.push(level);
         children = levels.last().unwrap();
@@ -245,7 +250,7 @@ impl Fixture {
         fdt.word(2);
         fdt.word(9);
         let strings = 56 + fdt.tokens.len();
-        for (chunk, word) in fit.chunks_exact_mut(4).zip([
+        for (chunk, word) in fit.as_chunks_mut::<4>().0.iter_mut().zip([
             0xd00dfeedu32,
             0x800,
             56,
@@ -257,7 +262,7 @@ impl Fixture {
             fdt.names.len() as u32,
             fdt.tokens.len() as u32,
         ]) {
-            chunk.copy_from_slice(&word.to_be_bytes());
+            *chunk = word.to_be_bytes();
         }
         fit[56..strings].copy_from_slice(&fdt.tokens);
         fit[strings..strings + fdt.names.len()].copy_from_slice(&fdt.names);
