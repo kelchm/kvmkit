@@ -5,11 +5,15 @@ let
   parts = lib.splitString ":" cfg.listenAddr;
   port = lib.toInt (lib.last parts);
   rawHost = lib.concatStringsSep ":" (lib.init parts);
-  host = lib.removePrefix "[" (lib.removeSuffix "]" rawHost);
+  host = lib.toLower (lib.removePrefix "[" (lib.removeSuffix "]" rawHost));
+  isIpv6Loopback =
+    builtins.match "(0{1,4}:){7}0{0,3}1" host != null
+    || builtins.match "(:|(0{1,4}:)+):0{0,3}1" host != null
+    || builtins.match "((0{1,4}:){5}|(:|(0{1,4}:)+):)ffff:127\\..*" host != null;
   isLoopback =
     host == "localhost"
-    || host == "::1"
-    || lib.hasPrefix "127." host;
+    || lib.hasPrefix "127." host
+    || isIpv6Loopback;
 in
 {
   options.kvmkit.features.metrics = {
