@@ -85,12 +85,13 @@ pub(crate) fn extract_dv_timings(
     Ok((width as u16, height as u16, fps))
 }
 
-/// Compact a potentially stride-padded NV12 capture buffer into tightly packed NV12 (`w * h * 3 / 2`).
-pub(crate) fn compact_nv12(
-    raw: &[u8],
+/// NV12 stores UV after Y in one mapping. NV12M provides a separate UV mapping and stride.
+fn compact_nv12(
+    y: &[u8],
+    uv: Option<&[u8]>,
     width: u16,
     height: u16,
-    bytesperline: usize,
+    strides: [usize; 2],
 ) -> Result<Vec<u8>, HardwareError> {
     let w = usize::from(width);
     let h = usize::from(height);
@@ -99,30 +100,28 @@ pub(crate) fn compact_nv12(
             "NV12 dimensions must be positive even integers, got {w}x{h}"
         )));
     }
-    let stride = bytesperline.max(w);
-    let required_raw = stride * h * 3 / 2;
-    if raw.len() < required_raw {
-        return Err(HardwareError::Io(format!(
-            "V4L2 NV12 frame truncated: got {} bytes, need {required_raw}",
-            raw.len()
-        )));
+    let [ys, uvs] = strides.map(|stride| if stride == 0 { w } else { stride });
+    let truncated = || HardwareError::Io("invalid NV12 stride or truncated plane".into());
+    let (uv, uvs) = match uv {
+        Some(uv) => (uv, uvs),
+        None => (
+            y.get(ys.checked_mul(h).ok_or_else(truncated)?..)
+                .ok_or_else(truncated)?,
+            ys,
+        ),
+    };
+    if ys < w || uvs < w || y.len() / ys < h || uv.len() / uvs < h / 2 {
+        return Err(truncated());
     }
-    if stride == w {
-        return Ok(raw[..w * h * 3 / 2].to_vec());
-    }
-
-    let mut out = vec![0u8; w * h * 3 / 2];
-    for row in 0..h {
-        let src_off = row * stride;
-        let dst_off = row * w;
-        out[dst_off..dst_off + w].copy_from_slice(&raw[src_off..src_off + w]);
-    }
-    let src_uv = stride * h;
-    let dst_uv = w * h;
-    for row in 0..(h / 2) {
-        let src_off = src_uv + row * stride;
-        let dst_off = dst_uv + row * w;
-        out[dst_off..dst_off + w].copy_from_slice(&raw[src_off..src_off + w]);
+    let mut out = Vec::with_capacity(w * (h + h / 2));
+    for (plane, stride, rows) in [(y, ys, h), (uv, uvs, h / 2)] {
+        if stride == w {
+            out.extend_from_slice(&plane[..w * rows]);
+        } else {
+            for row in plane.chunks_exact(stride).take(rows) {
+                out.extend_from_slice(&row[..w]);
+            }
+        }
     }
     Ok(out)
 }
@@ -998,7 +997,7 @@ impl V4l2State {
     }
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", all(test, unix)))]
 mod linux_capture {
     use std::ffi::CString;
     use std::fs::OpenOptions;
@@ -1028,6 +1027,11 @@ mod linux_capture {
     use crate::capture::rkmpp::RkmppEncoder;
 
     const V4L2_BUF_TYPE_VIDEO_CAPTURE: u32 = 1;
+    const V4L2_BUF_TYPE_VIDEO_CAPTURE_MPLANE: u32 = 9;
+    const V4L2_CAP_VIDEO_CAPTURE: u32 = 1;
+    const V4L2_CAP_VIDEO_CAPTURE_MPLANE: u32 = 0x1000;
+    const V4L2_CAP_DEVICE_CAPS: u32 = 0x8000_0000;
+    const V4L2_PIX_FMT_NV12M: u32 = u32::from_le_bytes(*b"NM12");
     const V4L2_MEMORY_MMAP: u32 = 1;
     const V4L2_FIELD_NONE: u32 = 1;
     const V4L2_PIX_FMT_NV12: u32 = u32::from_le_bytes(*b"NV12");
@@ -1048,7 +1052,68 @@ mod linux_capture {
     const IOC_RDWR: u32 = 3;
 
     #[repr(C)]
-    #[derive(Clone, Copy)]
+    #[derive(Default)]
+    struct V4l2Capability {
+        driver: [u8; 16],
+        card: [u8; 32],
+        bus_info: [u8; 32],
+        version: u32,
+        capabilities: u32,
+        device_caps: u32,
+        reserved: [u32; 3],
+    }
+
+    impl V4l2Capability {
+        fn capture_candidates(&self) -> Result<Vec<(u32, u32)>, HardwareError> {
+            let caps = if self.capabilities & V4L2_CAP_DEVICE_CAPS != 0 {
+                self.device_caps
+            } else {
+                self.capabilities
+            };
+            let mut candidates = Vec::with_capacity(3);
+            if caps & V4L2_CAP_VIDEO_CAPTURE_MPLANE != 0 {
+                candidates.push((V4L2_BUF_TYPE_VIDEO_CAPTURE_MPLANE, V4L2_PIX_FMT_NV12));
+                candidates.push((V4L2_BUF_TYPE_VIDEO_CAPTURE_MPLANE, V4L2_PIX_FMT_NV12M));
+            }
+            if caps & V4L2_CAP_VIDEO_CAPTURE != 0 {
+                candidates.push((V4L2_BUF_TYPE_VIDEO_CAPTURE, V4L2_PIX_FMT_NV12));
+            }
+            if candidates.is_empty() {
+                return Err(HardwareError::Unsupported(
+                    "V4L2 device has no video capture capability".into(),
+                ));
+            }
+            Ok(candidates)
+        }
+    }
+
+    #[repr(C, packed)]
+    #[derive(Clone, Copy, Default)]
+    struct V4l2PlanePixFormat {
+        sizeimage: u32,
+        bytesperline: u32,
+        reserved: [u16; 6],
+    }
+
+    #[repr(C, packed)]
+    #[derive(Clone, Copy, Default)]
+    struct V4l2PixFormatMplane {
+        width: u32,
+        height: u32,
+        pixelformat: u32,
+        field: u32,
+        colorspace: u32,
+        plane_fmt: [V4l2PlanePixFormat; 8],
+        num_planes: u8,
+        flags: u8,
+        ycbcr_enc: u8,
+        quantization: u8,
+        xfer_func: u8,
+        reserved: [u8; 7],
+    }
+
+    #[repr(C)]
+    #[derive(Clone, Copy, Default)]
     struct V4l2PixFormat {
         width: u32,
         height: u32,
@@ -1068,6 +1133,7 @@ mod linux_capture {
     #[derive(Clone, Copy)]
     union V4l2FormatUnion {
         pix: V4l2PixFormat,
+        pix_mp: V4l2PixFormatMplane,
         raw_data: [u8; 200],
         _align: *const libc::c_void,
     }
@@ -1113,8 +1179,19 @@ mod linux_capture {
     #[derive(Clone, Copy)]
     union V4l2BufferM {
         offset: u32,
+        planes: *mut V4l2Plane,
         userptr: libc::c_ulong,
         fd: i32,
+    }
+
+    #[repr(C)]
+    #[derive(Clone, Copy)]
+    struct V4l2Plane {
+        bytesused: u32,
+        length: u32,
+        m: V4l2BufferM,
+        data_offset: u32,
+        reserved: [u32; 11],
     }
 
     #[repr(C)]
@@ -1144,6 +1221,7 @@ mod linux_capture {
         edid: *mut u8,
     }
 
+    const VIDIOC_QUERYCAP: libc::c_ulong = ioc(IOC_READ, b'V', 0, size_of::<V4l2Capability>());
     const VIDIOC_S_FMT: libc::c_ulong = ioc(IOC_RDWR, b'V', 5, std::mem::size_of::<V4l2Format>());
     const VIDIOC_REQBUFS: libc::c_ulong =
         ioc(IOC_RDWR, b'V', 8, std::mem::size_of::<V4l2RequestBuffers>());
@@ -1162,6 +1240,17 @@ mod linux_capture {
     const VIDIOC_QUERY_DV_TIMINGS: libc::c_ulong =
         ioc(IOC_READ, b'V', 99, std::mem::size_of::<V4l2DvTimings>());
 
+    const _: () = {
+        use std::mem::offset_of;
+        assert!(size_of::<V4l2Capability>() == 104);
+        assert!(offset_of!(V4l2Capability, device_caps) == 88);
+        assert!(VIDIOC_QUERYCAP == 0x8068_5600);
+        assert!(size_of::<V4l2PlanePixFormat>() == 20);
+        assert!(size_of::<V4l2PixFormatMplane>() == 192);
+        assert!(offset_of!(V4l2PixFormatMplane, plane_fmt) == 20);
+        assert!(offset_of!(V4l2PixFormatMplane, num_planes) == 180);
+        assert!(size_of::<V4l2FormatUnion>() == 200);
+    };
     const _: () = assert!(VIDIOC_G_DV_TIMINGS == 0xc084_5658);
     const _: () = assert!(VIDIOC_QUERY_DV_TIMINGS == 0x8084_5663);
     const _: () = assert!(VIDIOC_REQBUFS == 0xc014_5608);
@@ -1169,6 +1258,13 @@ mod linux_capture {
     const _: () = assert!(VIDIOC_STREAMOFF == 0x4004_5613);
     #[cfg(target_pointer_width = "64")]
     const _: () = {
+        use std::mem::offset_of;
+        assert!(size_of::<V4l2Plane>() == 64);
+        assert!(offset_of!(V4l2Plane, m) == 8);
+        assert!(offset_of!(V4l2Plane, data_offset) == 16);
+        assert!(offset_of!(V4l2Format, fmt) == 8);
+        assert!(offset_of!(V4l2Buffer, m) == 64);
+        assert!(offset_of!(V4l2Buffer, length) == 72);
         assert!(std::mem::size_of::<V4l2Format>() == 208);
         assert!(std::mem::size_of::<V4l2Buffer>() == 88);
         assert!(std::mem::size_of::<V4l2Edid>() == 40);
@@ -1212,22 +1308,160 @@ mod linux_capture {
         extract_dv_timings(&timings)
     }
 
+    struct CaptureFormat {
+        width: u16,
+        height: u16,
+        strides: [usize; 2],
+        plane_count: usize,
+        color: ColorSpaceInfo,
+    }
+
+    fn negotiate(
+        fd: RawFd,
+        kind: u32,
+        width: u16,
+        height: u16,
+        fourcc: u32,
+    ) -> Result<CaptureFormat, HardwareError> {
+        let multi = kind == V4L2_BUF_TYPE_VIDEO_CAPTURE_MPLANE;
+        // Zero the whole union, including the unused tail of the requested format.
+        let mut fmt = V4l2Format {
+            kind,
+            fmt: V4l2FormatUnion { raw_data: [0; 200] },
+        };
+        if multi {
+            fmt.fmt.pix_mp = V4l2PixFormatMplane {
+                width: width.into(),
+                height: height.into(),
+                pixelformat: fourcc,
+                field: V4L2_FIELD_NONE,
+                num_planes: if fourcc == V4L2_PIX_FMT_NV12M { 2 } else { 1 },
+                ..Default::default()
+            };
+        } else {
+            fmt.fmt.pix = V4l2PixFormat {
+                width: width.into(),
+                height: height.into(),
+                pixelformat: fourcc,
+                field: V4L2_FIELD_NONE,
+                ..Default::default()
+            };
+        }
+        if unsafe { ioctl_retry(fd, VIDIOC_S_FMT, &mut fmt) } != 0 {
+            return Err(HardwareError::Io(format!(
+                "VIDIOC_S_FMT failed: {}",
+                std::io::Error::last_os_error()
+            )));
+        }
+        // SAFETY: The buffer type supplied to S_FMT selects the returned UAPI union member.
+        let (w, h, pixel, planes, strides, color) = if multi {
+            let p = unsafe { fmt.fmt.pix_mp };
+            (
+                p.width,
+                p.height,
+                p.pixelformat,
+                p.num_planes,
+                [p.plane_fmt[0].bytesperline, p.plane_fmt[1].bytesperline],
+                ColorSpaceInfo {
+                    ycbcr_enc: u32::from(p.ycbcr_enc),
+                    quantization: u32::from(p.quantization),
+                    colorspace: p.colorspace,
+                },
+            )
+        } else {
+            let p = unsafe { fmt.fmt.pix };
+            (
+                p.width,
+                p.height,
+                p.pixelformat,
+                1,
+                [p.bytesperline, 0],
+                ColorSpaceInfo {
+                    ycbcr_enc: p.ycbcr_enc,
+                    quantization: p.quantization,
+                    colorspace: p.colorspace,
+                },
+            )
+        };
+        if !matches!(
+            (pixel, planes),
+            (V4L2_PIX_FMT_NV12, 1) | (V4L2_PIX_FMT_NV12M, 2)
+        ) {
+            return Err(HardwareError::Unsupported(format!(
+                "unsupported V4L2 format 0x{pixel:08x} with {planes} planes"
+            )));
+        }
+        if [w, h]
+            .into_iter()
+            .any(|n| n == 0 || n > u16::MAX.into() || !n.is_multiple_of(2))
+        {
+            return Err(HardwareError::NoSignal);
+        }
+        Ok(CaptureFormat {
+            width: w as u16,
+            height: h as u16,
+            plane_count: planes.into(),
+            strides: strides.map(|s| s as usize),
+            color,
+        })
+    }
+
     struct MmapRegion {
         ptr: *mut libc::c_void,
         len: usize,
     }
 
-    // SAFETY: `V4l2MmapStream` exclusively owns its mapped regions and never aliases them across threads.
-    unsafe impl Send for MmapRegion {}
+    impl MmapRegion {
+        fn map(fd: RawFd, length: u32, offset: u32) -> Result<Self, HardwareError> {
+            let len = length as usize;
+            if len == 0 || len > isize::MAX as usize {
+                return Err(HardwareError::Io("invalid V4L2 mapping length".into()));
+            }
+            // SAFETY: QUERYBUF supplies this plane's MMAP offset and length.
+            let ptr = unsafe {
+                libc::mmap(
+                    ptr::null_mut(),
+                    len,
+                    libc::PROT_READ | libc::PROT_WRITE,
+                    libc::MAP_SHARED,
+                    fd,
+                    offset as libc::off_t,
+                )
+            };
+            if ptr == libc::MAP_FAILED {
+                return Err(HardwareError::Io(format!(
+                    "mmap V4L2 plane failed: {}",
+                    std::io::Error::last_os_error()
+                )));
+            }
+            Ok(Self { ptr, len })
+        }
 
-    /// RAII V4L2 MMAP streaming session guaranteeing `VIDIOC_STREAMOFF`, `munmap`, and fd close on Drop.
+        /// The caller must own the dequeued buffer until this slice is dropped.
+        unsafe fn payload(&self, used: u32, offset: u32) -> Result<&[u8], HardwareError> {
+            if self.ptr.is_null() || offset > used || used as usize > self.len {
+                return Err(HardwareError::Io("invalid V4L2 plane extent".into()));
+            }
+            // SAFETY: The mapped extent was checked above. bytesused includes data_offset.
+            let bytes = unsafe { std::slice::from_raw_parts(self.ptr.cast::<u8>(), used as usize) };
+            Ok(&bytes[offset as usize..])
+        }
+    }
+
+    impl Drop for MmapRegion {
+        fn drop(&mut self) {
+            // SAFETY: This region owns one successful mmap, including during partial setup.
+            unsafe {
+                libc::munmap(self.ptr, self.len);
+            }
+        }
+    }
+
     struct V4l2MmapStream {
         fd: OwnedFd,
-        width: u16,
-        height: u16,
-        bytesperline: usize,
-        color: ColorSpaceInfo,
-        buffers: Vec<MmapRegion>,
+        kind: u32,
+        format: CaptureFormat,
+        buffers: Vec<Vec<MmapRegion>>,
         streaming: bool,
     }
 
@@ -1252,62 +1486,44 @@ mod linux_capture {
             }
             let fd = unsafe { OwnedFd::from_raw_fd(raw_fd) };
 
-            let mut fmt: V4l2Format = unsafe { std::mem::zeroed() };
-            fmt.kind = V4L2_BUF_TYPE_VIDEO_CAPTURE;
-            fmt.fmt.pix = V4l2PixFormat {
-                width: u32::from(width),
-                height: u32::from(height),
-                pixelformat: V4L2_PIX_FMT_NV12,
-                field: V4L2_FIELD_NONE,
-                bytesperline: 0,
-                sizeimage: 0,
-                colorspace: 0,
-                priv_field: 0,
-                flags: 0,
-                ycbcr_enc: 0,
-                quantization: 0,
-                xfer_func: 0,
-            };
-
-            if unsafe { ioctl_retry(fd.as_raw_fd(), VIDIOC_S_FMT, &mut fmt) } != 0 {
+            let mut caps = V4l2Capability::default();
+            if unsafe { ioctl_retry(raw_fd, VIDIOC_QUERYCAP, &mut caps) } != 0 {
                 return Err(HardwareError::Io(format!(
-                    "VIDIOC_S_FMT(NV12) failed: {}",
+                    "VIDIOC_QUERYCAP failed: {}",
                     std::io::Error::last_os_error()
                 )));
             }
-
-            let pix = unsafe { fmt.fmt.pix };
-            if pix.pixelformat != V4L2_PIX_FMT_NV12 {
-                return Err(HardwareError::Unsupported(format!(
-                    "V4L2 device negotiated pixelformat 0x{:08x} instead of NV12",
-                    pix.pixelformat
-                )));
+            let candidates = caps.capture_candidates()?;
+            let mut negotiated = None;
+            let mut last_err = None;
+            for (candidate_kind, fourcc) in candidates {
+                match negotiate(raw_fd, candidate_kind, width, height, fourcc) {
+                    Ok(format) => {
+                        negotiated = Some((candidate_kind, format));
+                        break;
+                    }
+                    Err(err) => last_err = Some(err),
+                }
             }
-            if pix.width == 0
-                || pix.height == 0
-                || pix.width > u32::from(u16::MAX)
-                || pix.height > u32::from(u16::MAX)
-            {
-                return Err(HardwareError::NoSignal);
-            }
-
+            let (kind, format) = match negotiated {
+                Some(pair) => pair,
+                None => {
+                    return Err(last_err.unwrap_or_else(|| {
+                        HardwareError::Unsupported("no compatible NV12 capture mode".into())
+                    }));
+                }
+            };
             let mut stream = Self {
                 fd,
-                width: pix.width as u16,
-                height: pix.height as u16,
-                bytesperline: (pix.bytesperline as usize).max(pix.width as usize),
-                color: ColorSpaceInfo {
-                    ycbcr_enc: pix.ycbcr_enc,
-                    quantization: pix.quantization,
-                    colorspace: pix.colorspace,
-                },
+                kind,
+                format,
                 buffers: Vec::new(),
                 streaming: false,
             };
 
             let mut req: V4l2RequestBuffers = unsafe { std::mem::zeroed() };
             req.count = MMAP_BUFFER_COUNT;
-            req.kind = V4L2_BUF_TYPE_VIDEO_CAPTURE;
+            req.kind = kind;
             req.memory = V4L2_MEMORY_MMAP;
             if unsafe { ioctl_retry(stream.fd.as_raw_fd(), VIDIOC_REQBUFS, &mut req) } != 0 {
                 return Err(HardwareError::Io(format!(
@@ -1322,52 +1538,25 @@ mod linux_capture {
             }
 
             for idx in 0..req.count {
-                let mut buf: V4l2Buffer = unsafe { std::mem::zeroed() };
-                buf.index = idx;
-                buf.kind = V4L2_BUF_TYPE_VIDEO_CAPTURE;
-                buf.memory = V4L2_MEMORY_MMAP;
-                if unsafe { ioctl_retry(stream.fd.as_raw_fd(), VIDIOC_QUERYBUF, &mut buf) } != 0 {
-                    return Err(HardwareError::Io(format!(
-                        "VIDIOC_QUERYBUF({idx}) failed: {}",
-                        std::io::Error::last_os_error()
-                    )));
+                let (buf, planes) = stream.buffer_ioctl(VIDIOC_QUERYBUF, idx)?;
+                let mut regions = Vec::with_capacity(stream.format.plane_count);
+                if kind == V4L2_BUF_TYPE_VIDEO_CAPTURE_MPLANE {
+                    for plane in &planes[..stream.format.plane_count] {
+                        // SAFETY: MMAP selects the offset member in each queried plane.
+                        regions.push(MmapRegion::map(raw_fd, plane.length, unsafe {
+                            plane.m.offset
+                        })?);
+                    }
+                } else {
+                    regions.push(MmapRegion::map(raw_fd, buf.length, unsafe {
+                        buf.m.offset
+                    })?);
                 }
-                let len = buf.length as usize;
-                let offset = unsafe { buf.m.offset } as libc::off_t;
-                let ptr = unsafe {
-                    libc::mmap(
-                        ptr::null_mut(),
-                        len,
-                        libc::PROT_READ | libc::PROT_WRITE,
-                        libc::MAP_SHARED,
-                        stream.fd.as_raw_fd(),
-                        offset,
-                    )
-                };
-                if ptr == libc::MAP_FAILED {
-                    return Err(HardwareError::Io(format!(
-                        "mmap V4L2 buffer {idx} failed: {}",
-                        std::io::Error::last_os_error()
-                    )));
-                }
-                // Record immediately so Drop always munmaps on any subsequent error.
-                stream.buffers.push(MmapRegion { ptr, len });
+                stream.buffers.push(regions);
+                stream.buffer_ioctl(VIDIOC_QBUF, idx)?;
             }
 
-            for idx in 0..stream.buffers.len() {
-                let mut buf: V4l2Buffer = unsafe { std::mem::zeroed() };
-                buf.index = idx as u32;
-                buf.kind = V4L2_BUF_TYPE_VIDEO_CAPTURE;
-                buf.memory = V4L2_MEMORY_MMAP;
-                if unsafe { ioctl_retry(stream.fd.as_raw_fd(), VIDIOC_QBUF, &mut buf) } != 0 {
-                    return Err(HardwareError::Io(format!(
-                        "VIDIOC_QBUF({idx}) failed: {}",
-                        std::io::Error::last_os_error()
-                    )));
-                }
-            }
-
-            let mut buf_type: libc::c_int = V4L2_BUF_TYPE_VIDEO_CAPTURE as libc::c_int;
+            let mut buf_type = kind as libc::c_int;
             if unsafe { ioctl_retry(stream.fd.as_raw_fd(), VIDIOC_STREAMON, &mut buf_type) } != 0 {
                 return Err(HardwareError::Io(format!(
                     "VIDIOC_STREAMON failed: {}",
@@ -1376,6 +1565,41 @@ mod linux_capture {
             }
             stream.streaming = true;
             Ok(stream)
+        }
+
+        fn buffer_ioctl(
+            &self,
+            request: libc::c_ulong,
+            index: u32,
+        ) -> Result<(V4l2Buffer, [V4l2Plane; 2]), HardwareError> {
+            // SAFETY: Both UAPI objects are integer/pointer POD with zeroed reserved fields.
+            let mut buf: V4l2Buffer = unsafe { std::mem::zeroed() };
+            let mut planes: [V4l2Plane; 2] = unsafe { std::mem::zeroed() };
+            buf.index = index;
+            buf.kind = self.kind;
+            buf.memory = V4L2_MEMORY_MMAP;
+            let multi = self.kind == V4L2_BUF_TYPE_VIDEO_CAPTURE_MPLANE;
+            if multi {
+                buf.m.planes = planes.as_mut_ptr();
+                buf.length = self.format.plane_count as u32;
+            }
+            // SAFETY: The stack array has room for both supported layouts and lives through ioctl.
+            if unsafe { ioctl_retry(self.fd.as_raw_fd(), request, &mut buf) } != 0 {
+                let err = std::io::Error::last_os_error();
+                if request == VIDIOC_DQBUF && err.raw_os_error() == Some(libc::EAGAIN) {
+                    return Err(HardwareError::NoSignal);
+                }
+                return Err(HardwareError::Io(format!(
+                    "V4L2 buffer ioctl {request:#x} failed: {err}"
+                )));
+            }
+            if multi {
+                buf.m.planes = ptr::null_mut();
+                if buf.length as usize != self.format.plane_count {
+                    return Err(HardwareError::Io("unexpected V4L2 plane count".into()));
+                }
+            }
+            Ok((buf, planes))
         }
 
         fn grab_nv12(&mut self, timeout_ms: i32) -> Result<Vec<u8>, HardwareError> {
@@ -1401,56 +1625,100 @@ mod linux_capture {
                 )));
             }
 
-            let mut buf: V4l2Buffer = unsafe { std::mem::zeroed() };
-            buf.kind = V4L2_BUF_TYPE_VIDEO_CAPTURE;
-            buf.memory = V4L2_MEMORY_MMAP;
-            if unsafe { ioctl_retry(self.fd.as_raw_fd(), VIDIOC_DQBUF, &mut buf) } != 0 {
-                let err = std::io::Error::last_os_error();
-                if err.raw_os_error() == Some(libc::EAGAIN) {
-                    return Err(HardwareError::NoSignal);
-                }
-                return Err(HardwareError::Io(format!("VIDIOC_DQBUF failed: {err}")));
-            }
-
-            let idx = buf.index as usize;
-            let extract_res = match self.buffers.get(idx) {
-                Some(region) => {
-                    let used = (buf.bytesused as usize).min(region.len);
-                    // SAFETY: Buffer `idx` was dequeued from the kernel and mapped for `region.len` bytes.
-                    let raw = unsafe { std::slice::from_raw_parts(region.ptr.cast::<u8>(), used) };
-                    compact_nv12(raw, self.width, self.height, self.bytesperline)
-                }
-                None => Err(HardwareError::Io(format!(
-                    "VIDIOC_DQBUF returned out-of-range buffer index {idx}"
-                ))),
+            let (buf, planes) = self.buffer_ioctl(VIDIOC_DQBUF, 0)?;
+            let regions = self.buffers.get(buf.index as usize).ok_or_else(|| {
+                HardwareError::Io(format!(
+                    "VIDIOC_DQBUF returned out-of-range buffer index {}",
+                    buf.index
+                ))
+            })?;
+            let payload = |i: usize| {
+                let (used, offset) = if self.kind == V4L2_BUF_TYPE_VIDEO_CAPTURE_MPLANE {
+                    (planes[i].bytesused, planes[i].data_offset)
+                } else {
+                    (buf.bytesused, 0)
+                };
+                // SAFETY: DQBUF transferred ownership. Only the packed copy survives QBUF.
+                unsafe { regions[i].payload(used, offset) }
             };
-
-            // Always return the dequeued buffer to the kernel before returning.
-            let mut qbuf: V4l2Buffer = unsafe { std::mem::zeroed() };
-            qbuf.index = buf.index;
-            qbuf.kind = V4L2_BUF_TYPE_VIDEO_CAPTURE;
-            qbuf.memory = V4L2_MEMORY_MMAP;
-            let _ = unsafe { ioctl_retry(self.fd.as_raw_fd(), VIDIOC_QBUF, &mut qbuf) };
-
-            extract_res
+            let result = (|| {
+                let y = payload(0)?;
+                let uv = if regions.len() == 2 {
+                    Some(payload(1)?)
+                } else {
+                    None
+                };
+                compact_nv12(
+                    y,
+                    uv,
+                    self.format.width,
+                    self.format.height,
+                    self.format.strides,
+                )
+            })();
+            self.buffer_ioctl(VIDIOC_QBUF, buf.index)?;
+            result
         }
     }
 
     impl Drop for V4l2MmapStream {
         fn drop(&mut self) {
             if self.streaming {
-                let mut buf_type: libc::c_int = V4L2_BUF_TYPE_VIDEO_CAPTURE as libc::c_int;
+                let mut buf_type = self.kind as libc::c_int;
                 let _ =
                     unsafe { ioctl_retry(self.fd.as_raw_fd(), VIDIOC_STREAMOFF, &mut buf_type) };
-                self.streaming = false;
             }
-            for region in self.buffers.drain(..) {
-                // SAFETY: Every region was returned by a successful `libc::mmap` call.
-                unsafe {
-                    libc::munmap(region.ptr, region.len);
-                }
-            }
+            self.buffers.clear();
         }
+    }
+
+    #[test]
+    fn mplane_layout_matches_linux_uapi() {
+        use std::mem::offset_of;
+        assert_eq!(size_of::<V4l2Capability>(), 104);
+        assert_eq!(size_of::<V4l2PlanePixFormat>(), 20);
+        assert_eq!(size_of::<V4l2PixFormatMplane>(), 192);
+        assert_eq!(offset_of!(V4l2PixFormatMplane, num_planes), 180);
+        assert_eq!(offset_of!(V4l2PlanePixFormat, bytesperline), 4);
+        #[cfg(target_pointer_width = "64")]
+        {
+            assert_eq!(size_of::<V4l2Plane>(), 64);
+            assert_eq!(offset_of!(V4l2Plane, data_offset), 16);
+            assert_eq!(offset_of!(V4l2Buffer, m), 64);
+            assert_eq!(size_of::<V4l2Format>(), 208);
+        }
+    }
+
+    #[test]
+    fn capture_candidates_prefer_mplane_with_single_planar_fallback() {
+        let mut caps = V4l2Capability {
+            capabilities: V4L2_CAP_VIDEO_CAPTURE_MPLANE | V4L2_CAP_VIDEO_CAPTURE,
+            device_caps: V4L2_CAP_VIDEO_CAPTURE,
+            ..Default::default()
+        };
+        assert_eq!(
+            caps.capture_candidates().unwrap(),
+            vec![
+                (V4L2_BUF_TYPE_VIDEO_CAPTURE_MPLANE, V4L2_PIX_FMT_NV12),
+                (V4L2_BUF_TYPE_VIDEO_CAPTURE_MPLANE, V4L2_PIX_FMT_NV12M),
+                (V4L2_BUF_TYPE_VIDEO_CAPTURE, V4L2_PIX_FMT_NV12),
+            ]
+        );
+        caps.capabilities |= V4L2_CAP_DEVICE_CAPS;
+        assert_eq!(
+            caps.capture_candidates().unwrap(),
+            vec![(V4L2_BUF_TYPE_VIDEO_CAPTURE, V4L2_PIX_FMT_NV12)]
+        );
+        caps.device_caps = V4L2_CAP_VIDEO_CAPTURE_MPLANE;
+        assert_eq!(
+            caps.capture_candidates().unwrap(),
+            vec![
+                (V4L2_BUF_TYPE_VIDEO_CAPTURE_MPLANE, V4L2_PIX_FMT_NV12),
+                (V4L2_BUF_TYPE_VIDEO_CAPTURE_MPLANE, V4L2_PIX_FMT_NV12M),
+            ]
+        );
+        caps.device_caps = 0;
+        assert!(caps.capture_candidates().is_err());
     }
 
     struct V4l2Inner {
@@ -1554,7 +1822,12 @@ mod linux_capture {
         } else {
             applied_bitrate_cap
         };
-        let mut encoder = build_video_encoder(stream.width, stream.height, fps, initial_bitrate);
+        let mut encoder = build_video_encoder(
+            stream.format.width,
+            stream.format.height,
+            fps,
+            initial_bitrate,
+        );
         let mut last_reprobe = Instant::now();
         let mut last_frame_at: Option<Instant> = None;
         let mut first_frame = true;
@@ -1605,12 +1878,22 @@ mod linux_capture {
             last_frame_at = Some(now);
 
             // Cache latest NV12 frame and wake any waiting `/api/snapshot` callers immediately.
-            inner
-                .cache
-                .store(stream.width, stream.height, stream.color, nv12.clone(), now);
+            inner.cache.store(
+                stream.format.width,
+                stream.format.height,
+                stream.format.color,
+                nv12.clone(),
+                now,
+            );
 
             let pts_us = inner.started_at.elapsed().as_micros() as u64;
-            match encoder.encode_nv12(&nv12, stream.width, stream.height, pts_us, force_idr) {
+            match encoder.encode_nv12(
+                &nv12,
+                stream.format.width,
+                stream.format.height,
+                pts_us,
+                force_idr,
+            ) {
                 Ok(mut frame) => {
                     if first_frame {
                         frame.flags |= VIDEO_FLAG_CONFIG;
@@ -1735,9 +2018,9 @@ mod linux_capture {
                         let (w, h, _fps) = inner.probe_and_update()?;
                         let mut stream = V4l2MmapStream::open(&inner.video_device, w, h)?;
                         let nv12 = stream.grab_nv12(1000)?;
-                        let actual_w = stream.width;
-                        let actual_h = stream.height;
-                        let actual_color = stream.color;
+                        let actual_w = stream.format.width;
+                        let actual_h = stream.format.height;
+                        let actual_color = stream.format.color;
                         drop(stream);
                         Ok((nv12, actual_w, actual_h, actual_color))
                     },
@@ -1933,6 +2216,19 @@ mod tests {
     }
 
     #[test]
+    fn compact_nv12m_strips_independent_strides_and_rejects_short_planes() {
+        let y = [
+            1, 2, 3, 4, 0, 0, 5, 6, 7, 8, 0, 0, 9, 10, 11, 12, 0, 0, 13, 14, 15, 16, 0, 0,
+        ];
+        let uv = [17, 18, 19, 20, 0, 0, 0, 0, 21, 22, 23, 24, 0, 0, 0, 0];
+        let packed = compact_nv12(&y, Some(&uv), 4, 4, [6, 8]).unwrap();
+        assert_eq!(packed, (1..=24).collect::<Vec<u8>>());
+        assert!(compact_nv12(&y[..20], Some(&uv), 4, 4, [6, 8]).is_err());
+        assert!(compact_nv12(&y, Some(&uv[..10]), 4, 4, [6, 8]).is_err());
+        assert!(compact_nv12(&y, Some(&uv), 4, 4, [6, 2]).is_err());
+    }
+
+    #[test]
     fn compact_nv12_strips_row_padding() {
         let width: u16 = 4;
         let height: u16 = 4;
@@ -1944,7 +2240,7 @@ mod tests {
         for r in 0..2 {
             raw[stride * 4 + r * stride..stride * 4 + r * stride + 4].fill(0x80 + r as u8);
         }
-        let packed = compact_nv12(&raw, width, height, stride).expect("compact nv12");
+        let packed = compact_nv12(&raw, None, width, height, [stride, 0]).expect("compact nv12");
         assert_eq!(packed.len(), 4 * 4 * 3 / 2);
         assert_eq!(&packed[0..4], &[0x10; 4]);
         assert_eq!(&packed[12..16], &[0x13; 4]);

@@ -31,5 +31,7 @@ web/test-results/
 *.verity
 *.squashfs
 *.erofs
+__pycache__/
+*.pyc
 .scratch/
 tmp/

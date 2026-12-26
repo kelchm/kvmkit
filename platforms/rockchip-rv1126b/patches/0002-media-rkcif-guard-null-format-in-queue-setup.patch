@@ -1,0 +1,40 @@
+From: kvmkit contributors
+Subject: [PATCH] media: rockchip: rkcif: guard NULL format in rkcif_queue_setup
+
+SPDX-License-Identifier: GPL-2.0-only
+
+Reject VIDIOC_REQBUFS with -EINVAL when userspace has not configured a
+capture format yet, preventing a NULL pointer dereference on
+stream->cif_fmt_out and division by zero on height == 0 in
+rkcif_queue_setup().
+
+--- a/drivers/media/platform/rockchip/cif/capture.c
++++ b/drivers/media/platform/rockchip/cif/capture.c
+@@ -6263,6 +6263,13 @@
+ 	cif_fmt = stream->cif_fmt_out;
+ 	in_fmt = stream->cif_fmt_in;
+ 
++	if (!cif_fmt || !in_fmt) {
++		v4l2_err(&dev->v4l2_dev,
++			 "%s: format not configured before queue setup\n",
++			 __func__);
++		return -EINVAL;
++	}
++
+ 	*num_planes = cif_fmt->mplanes;
+ 
+ 	if (stream->crop_enable)
+@@ -6274,6 +6281,13 @@
+ 	if (is_extended && extend_line->is_extended) {
+ 		height = extend_line->pixm.height;
+ 		pixm = &extend_line->pixm;
++	}
++
++	if (!height) {
++		v4l2_err(&dev->v4l2_dev,
++			 "%s: zero frame height before queue setup\n",
++			 __func__);
++		return -EINVAL;
+ 	}
+ 
+ 	for (i = 0; i < cif_fmt->mplanes; i++) {

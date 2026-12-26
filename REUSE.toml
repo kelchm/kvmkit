@@ -5,18 +5,14 @@ path = "**"
 SPDX-FileCopyrightText = "2026 Matthew Kelch"
 SPDX-License-Identifier = "MIT"
 
-# When Linux kernel patches or device trees are added, add the matching
-# LICENSES/GPL-2.0-only.txt and LICENSES/GPL-2.0-or-later.txt texts and
-# uncomment the override blocks below:
-#
-# [[annotations]]
-# path = "platforms/*/patches/**"
-# precedence = "override"
-# SPDX-FileCopyrightText = "2026 Matthew Kelch"
-# SPDX-License-Identifier = "GPL-2.0-only"
-#
-# [[annotations]]
-# path = "boards/*/dts/**"
-# precedence = "override"
-# SPDX-FileCopyrightText = "2026 Matthew Kelch"
-# SPDX-License-Identifier = "GPL-2.0-or-later OR MIT"
+[[annotations]]
+path = "platforms/*/patches/**"
+precedence = "override"
+SPDX-FileCopyrightText = "2026 Matthew Kelch"
+SPDX-License-Identifier = "GPL-2.0-only"
+
+[[annotations]]
+path = "boards/*/dts/**"
+precedence = "override"
+SPDX-FileCopyrightText = "2026 Matthew Kelch"
+SPDX-License-Identifier = "GPL-2.0-or-later OR MIT"

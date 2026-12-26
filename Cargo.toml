@@ -1,6 +1,7 @@
 [workspace]
 resolver = "2"
 members = [
+    "boards/gl-rm1pe/bootctl",
     "daemon/crates/kvmkit-core",
     "daemon/crates/kvmkitd",
     "daemon/crates/kvmkitctl",
@@ -37,6 +38,7 @@ rcgen = "0.14.12"
 rust-embed = { version = "8.14.0", features = ["interpolate-folder-path"] }
 rustls = { version = "0.23.49", default-features = false, features = ["ring", "std", "tls12"] }
 rustls-pki-types = { version = "1.14.0", features = ["std"] }
+ruzstd = "0.9.1"
 serde = { version = "1.0.230", features = ["derive"] }
 serde_json = "1.0.157"
 sha1 = "0.10.6"

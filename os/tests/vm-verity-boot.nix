@@ -110,6 +110,9 @@ let
           mockMode = true;
         };
 
+        # Prevent agetty vhangup() on ttyAMA0 from sending SIGHUP to the VM test harness.
+        systemd.services."serial-getty@ttyAMA0".enable = false;
+
         systemd.services.kvmkit-vm-verify = {
           description = "Run end-to-end kvmkit appliance boot verification checks";
           wantedBy = [ "multi-user.target" ];
@@ -473,6 +476,41 @@ let
     '';
   };
 
+  vm-same-rootfs-fallback = runQemuVm {
+    name = "kvmkit-vm-same-rootfs-fallback";
+    timeoutSecs = 180;
+    prepareDisks = ''
+      # Copy the identical verified rootfs into Slot A (0..512 MiB) so BOTH Slot A and Slot B
+      # contain matching dm-verity superblocks and top root hash blocks, then flip 1 byte at
+      # byte 0 of Slot A's data area (simulating power loss after the top hash block landed
+      # before the rest of Slot A finished). init.sh must detect the ambiguous dual match,
+      # run userspace veritysetup verify without panicking, skip torn Slot A, and boot Slot B.
+      dd if=${appliance.rootfsImage}/rootfs.verity.img \
+         of=rootfs.img \
+         bs=1048576 seek=0 conv=notrunc status=none
+      orig_hex=$(dd if=rootfs.img bs=1 skip=0 count=1 2>/dev/null | od -An -tx1 | tr -d ' \n')
+      flipped_val=$(( 0x$orig_hex ^ 0xff ))
+      printf "\\$(printf '%03o' "$flipped_val")" \
+        | dd of=rootfs.img bs=1 seek=0 count=1 conv=notrunc status=none
+    '';
+    checkSerialLog = ''
+      # shellcheck disable=SC1091
+      . ${appliance.rootfsImage}/verity.env
+
+      if ! grep -q '^VM_VERIFY_PASS$' "$out/serial.log"; then
+        echo "ERROR: vm-same-rootfs-fallback failed (qemu_rc=$qemu_rc)! Non-blank serial log tail:" >&2
+        grep -v '^[[:space:]]*$' "$out/serial.log" | tail -n 120 >&2 || true
+        exit 1
+      fi
+
+      if ! grep -qx "OBSERVED_ROOTHASH=$ROOT_HASH" "$out/serial.log"; then
+        echo "ERROR: observed verity-roothash did not match expected $ROOT_HASH" >&2
+        grep -v '^[[:space:]]*$' "$out/serial.log" | tail -n 60 >&2 || true
+        exit 1
+      fi
+    '';
+  };
+
   vm-persist-degraded = runQemuVm {
     name = "kvmkit-vm-persist-degraded";
     timeoutSecs = 180;
@@ -726,5 +764,5 @@ let
     '';
 in
 {
-  inherit vm-verity-boot vm-verity-corruption vm-persist-degraded rugix-bundle-check appliance;
+  inherit vm-verity-boot vm-verity-corruption vm-same-rootfs-fallback vm-persist-degraded rugix-bundle-check appliance;
 }
