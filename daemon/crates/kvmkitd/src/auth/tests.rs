@@ -453,13 +453,14 @@ fn both_auth_sources_reject_symlinks_and_unsafe_modes() {
         } else {
             cfg.auth_file.clone()
         };
+        let root = CancellationToken::new();
         symlink(&real, &path).unwrap();
-        assert!(files::load(&cfg, None).is_err());
+        assert!(files::load(&cfg, None, &root).is_err());
         fs::remove_file(&path).unwrap();
         fs::write(&path, "{}").unwrap();
         for mode in [0o600, 0o644, 0o660, 0o740, 0o650, 0o4640, 0o1440] {
             fs::set_permissions(&path, fs::Permissions::from_mode(mode)).unwrap();
-            assert!(files::load(&cfg, None).is_err());
+            assert!(files::load(&cfg, None, &root).is_err());
         }
         fs::remove_file(path).unwrap();
     }

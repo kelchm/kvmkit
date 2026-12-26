@@ -44,6 +44,51 @@ fn ephemeral_p256_is_in_memory_and_expiry_is_from_leaf() {
             .unix_timestamp(),
         unix
     );
+    let span_secs =
+        parsed.validity().not_after.timestamp() - parsed.validity().not_before.timestamp();
+    assert!(
+        span_secs <= 365 * 86_400,
+        "fallback cert span should be <= 365 days, got {span_secs}s"
+    );
+}
+
+#[test]
+fn expired_fallback_regenerates_atomically_on_startup_but_not_on_reload() {
+    use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
+    let (_dir, cfg) = fixture();
+    fs::create_dir_all(&cfg.fallback_dir).unwrap();
+    let path = cfg.fallback_dir.join("fallback.pem");
+
+    let mut params = rcgen::CertificateParams::new(vec!["localhost".into()]).unwrap();
+    params.not_before = rcgen::date_time_ymd(2000, 1, 1);
+    params.not_after = rcgen::date_time_ymd(2001, 1, 1);
+    let expired_key = rcgen::KeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256).unwrap();
+    let expired_pem = format!(
+        "{}{}",
+        params.self_signed(&expired_key).unwrap().pem(),
+        expired_key.serialize_pem()
+    );
+    OpenOptions::new()
+        .mode(0o600)
+        .create_new(true)
+        .write(true)
+        .open(&path)
+        .unwrap()
+        .write_all(expired_pem.as_bytes())
+        .unwrap();
+
+    // Startup atomically rotates an expired valid fallback identity.
+    let manager = TlsManager::load_or_generate(cfg.clone(), false).unwrap();
+    assert_eq!(fs::metadata(&path).unwrap().mode() & 0o7777, 0o600);
+    assert_ne!(fs::read_to_string(&path).unwrap(), expired_pem);
+    assert!(manager.cert_expiry_unix().unwrap() > OffsetDateTime::now_utc().unix_timestamp());
+
+    // Reload never auto-regenerates even if fallback.pem on disk is expired.
+    let active = manager.current.load_full();
+    fs::write(&path, &expired_pem).unwrap();
+    assert!(manager.reload().is_err());
+    assert!(Arc::ptr_eq(&active, &manager.current.load_full()));
+    assert_eq!(fs::read_to_string(&path).unwrap(), expired_pem);
 }
 
 #[test]

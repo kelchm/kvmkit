@@ -100,6 +100,7 @@ impl HidSink for MockHidSink {
 pub struct MockGadgetManager {
     image: Mutex<Option<PathBuf>>,
     fail_attach: AtomicBool,
+    fail_reconnect: AtomicBool,
 }
 
 impl MockGadgetManager {
@@ -111,6 +112,9 @@ impl MockGadgetManager {
     }
     pub fn set_fail_on_attach(&self, value: bool) {
         self.fail_attach.store(value, Relaxed);
+    }
+    pub fn set_fail_on_reconnect(&self, value: bool) {
+        self.fail_reconnect.store(value, Relaxed);
     }
 }
 
@@ -130,6 +134,10 @@ impl GadgetManager for MockGadgetManager {
         Ok(())
     }
     async fn soft_reconnect(&self) -> Result<(), HardwareError> {
+        if self.fail_reconnect.load(Relaxed) {
+            *self.image.lock().unwrap() = None;
+            return Err(HardwareError::Io("mock UDC reconnect failed".into()));
+        }
         Ok(())
     }
     fn usb_class(&self) -> String {

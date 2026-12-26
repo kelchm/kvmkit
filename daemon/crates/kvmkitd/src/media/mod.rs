@@ -326,6 +326,27 @@ impl MediaManager {
         Ok(self.list_status().await)
     }
 
+    /// Re-enumerate the USB gadget while keeping media attachment state synchronized.
+    ///
+    /// If USB re-enumeration fails and rolls back to pure HID, clears the tracked
+    /// attachment so the detached image is never left reported as attached or blocked
+    /// from re-attachment/deletion.
+    pub async fn reconnect_usb(&self) -> Result<()> {
+        let mut attached = self.attached.clone().lock_owned().await;
+        let hid = self.hid.clone();
+        tokio::spawn(async move {
+            let result = hid.reconnect_usb().await;
+            if let Err(ref err) = result
+                && !matches!(err, HardwareError::Conflict(_))
+            {
+                *attached = None;
+            }
+            result
+        })
+        .await
+        .map_err(|_| HardwareError::Io("USB reconnect interrupted".into()))?
+    }
+
     pub async fn delete(&self, name: &str) -> Result<MediaStatus> {
         let path = self.path(name)?;
         {
@@ -577,5 +598,36 @@ mod tests {
         assert!(media.attach("sample.iso").await.is_err());
         assert!(media.delete("sample.iso").await.is_err());
         assert!(media.upload_bytes("sample.iso", body()).await.is_err());
+    }
+
+    #[tokio::test]
+    async fn failed_reconnect_rollback_clears_attached_media_state() {
+        let (_temp, media, gadget) = setup();
+        media.upload_bytes("one.iso", body()).await.unwrap();
+        media.upload_bytes("two.iso", body()).await.unwrap();
+        media.attach("one.iso").await.unwrap();
+        assert_eq!(
+            media.list_status().await.attached_image.as_deref(),
+            Some("one.iso")
+        );
+
+        // Successful reconnect preserves attached media.
+        media.reconnect_usb().await.unwrap();
+        assert_eq!(
+            media.list_status().await.attached_image.as_deref(),
+            Some("one.iso")
+        );
+
+        // Failed reconnect rolls back storage; MediaManager must clear tracked state
+        // so subsequent attach/delete are not permanently blocked.
+        gadget.set_fail_on_reconnect(true);
+        assert!(media.reconnect_usb().await.is_err());
+        assert_eq!(media.list_status().await.attached_image, None);
+        assert!(gadget.attached_path().is_none());
+
+        gadget.set_fail_on_reconnect(false);
+        let st = media.attach("two.iso").await.unwrap();
+        assert_eq!(st.attached_image.as_deref(), Some("two.iso"));
+        media.delete("one.iso").await.unwrap();
     }
 }

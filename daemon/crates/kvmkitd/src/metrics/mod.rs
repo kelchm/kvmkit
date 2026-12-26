@@ -79,7 +79,7 @@ pub struct MetricsSnapshot {
     /// `true` when USB gadget UDC is configured (or running in mock mode), `false` otherwise.
     pub usb_udc_configured: bool,
     pub hid_write_stalls_total: u64,
-    pub os_slot: OsSlot,
+    pub os_slot: Option<OsSlot>,
     pub os_committed: bool,
     pub verity_errors_total: u64,
     pub tls_cert_expiry_seconds: i64,
@@ -99,7 +99,7 @@ impl Default for MetricsSnapshot {
             viewers_webrtc: 0,
             usb_udc_configured: false,
             hid_write_stalls_total: 0,
-            os_slot: OsSlot::A,
+            os_slot: None,
             os_committed: false,
             verity_errors_total: 0,
             tls_cert_expiry_seconds: 0,
@@ -183,10 +183,10 @@ pub fn render_metrics(snap: &MetricsSnapshot) -> String {
     let os_slot = Family::<SlotLabels, Gauge<i64>>::default();
     os_slot
         .get_or_create(&SlotLabels { slot: OsSlot::A })
-        .set(i64::from(snap.os_slot == OsSlot::A));
+        .set(i64::from(snap.os_slot == Some(OsSlot::A)));
     os_slot
         .get_or_create(&SlotLabels { slot: OsSlot::B })
-        .set(i64::from(snap.os_slot == OsSlot::B));
+        .set(i64::from(snap.os_slot == Some(OsSlot::B)));
     registry.register("kvmkit_os_slot", "Active immutable OS slot", os_slot);
 
     let os_committed = Gauge::<i64>::default();
@@ -289,7 +289,7 @@ mod tests {
             viewers_webrtc: 1,
             usb_udc_configured: true,
             hid_write_stalls_total: 7,
-            os_slot: OsSlot::B,
+            os_slot: Some(OsSlot::B),
             os_committed: true,
             verity_errors_total: 0,
             tls_cert_expiry_seconds: 86_400,
@@ -350,6 +350,13 @@ mod tests {
         .collect();
 
         assert_eq!(sample_names, expected);
+    }
+
+    #[test]
+    fn unknown_os_slot_renders_zero_for_both_slots() {
+        let text = render_metrics(&MetricsSnapshot::default());
+        assert!(text.contains("kvmkit_os_slot{slot=\"a\"} 0\n"));
+        assert!(text.contains("kvmkit_os_slot{slot=\"b\"} 0\n"));
     }
 
     #[tokio::test]

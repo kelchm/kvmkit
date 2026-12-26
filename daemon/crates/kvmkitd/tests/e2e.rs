@@ -499,3 +499,53 @@ async fn https_http2_browser_login_and_metrics_tls_remaining_seconds() {
 
     server.shutdown().await;
 }
+
+#[tokio::test]
+async fn ws_key_combo_respects_principal_revocation_and_shutdown_cancels_tokens() {
+    use kvmkitd::transport::ControlBridge;
+
+    let tmp = tempfile::tempdir().unwrap();
+    let cfg = test_config(tmp.path(), true);
+    let server = kvmkitd::start_server(cfg, Some("revocation-pass".to_string()))
+        .await
+        .expect("start mock server");
+
+    let (_cookie, ident) = server
+        .state
+        .auth
+        .login("127.0.0.1".parse().unwrap(), "revocation-pass", None)
+        .await
+        .expect("login");
+
+    // Pre-cancel the principal and verify ControlBridge::send_key_combo rejects it cleanly.
+    server.state.auth.revoke_principal(&ident.principal);
+    assert!(ident.cancel.is_cancelled());
+    let err = server
+        .state
+        .send_key_combo(
+            &ident.principal.to_string(),
+            &[
+                "ControlLeft".to_string(),
+                "AltLeft".to_string(),
+                "Delete".to_string(),
+            ],
+            ident.cancel.clone(),
+        )
+        .await
+        .unwrap_err();
+    assert!(matches!(
+        err,
+        kvmkit_core::traits::HardwareError::Conflict(_)
+    ));
+
+    // Fresh session token is a direct child of server shutdown (zero link_cancel tasks).
+    let (_cookie2, ident2) = server
+        .state
+        .auth
+        .login("127.0.0.1".parse().unwrap(), "revocation-pass", None)
+        .await
+        .expect("login 2");
+    assert!(!ident2.cancel.is_cancelled());
+    server.shutdown().await;
+    assert!(ident2.cancel.is_cancelled());
+}

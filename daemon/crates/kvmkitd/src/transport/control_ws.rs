@@ -51,6 +51,7 @@ pub trait ControlBridge: Send + Sync + 'static {
         &self,
         principal_id: &str,
         keys: &[String],
+        cancel: CancellationToken,
     ) -> Result<(), HardwareError>;
     async fn send_mouse_abs(
         &self,
@@ -484,7 +485,10 @@ where
             true
         }
         ControlClientMsg::KeyCombo { keys } => {
-            if let Err(e) = bridge.send_key_combo(principal_id, &keys).await {
+            if let Err(e) = bridge
+                .send_key_combo(principal_id, &keys, cancel.clone())
+                .await
+            {
                 return send_json(
                     ws_tx,
                     &ControlServerMsg::Error {
@@ -727,7 +731,11 @@ mod tests {
             &self,
             _principal_id: &str,
             _keys: &[String],
+            cancel: CancellationToken,
         ) -> Result<(), HardwareError> {
+            if cancel.is_cancelled() {
+                return Err(HardwareError::Conflict("principal revoked".to_string()));
+            }
             Ok(())
         }
 

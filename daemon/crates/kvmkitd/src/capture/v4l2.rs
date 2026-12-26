@@ -495,6 +495,197 @@ pub(crate) fn encode_nv12_h264_ipcm(
     Ok(Bytes::from(out))
 }
 
+/// Maximum target byte size for software `I_PCM` fallback frames so every encoded frame fits
+/// comfortably inside `transport::video_ws::VIDEO_RING_MAX_BYTES` (2 MiB).
+const SOFTWARE_IPCM_MAX_FRAME_BYTES: usize = 1_500_000;
+
+/// Downscale tightly packed NV12 by the smallest integer factor so its `I_PCM` Annex-B payload
+/// stays well below `VIDEO_RING_MAX_BYTES` (2 MiB). For example, `1920x1080` scales by 2x to `960x540`.
+pub(crate) fn downscale_nv12_for_ipcm<'a>(
+    nv12: &'a [u8],
+    width: u16,
+    height: u16,
+) -> Result<(std::borrow::Cow<'a, [u8]>, u16, u16), HardwareError> {
+    let w = usize::from(width);
+    let h = usize::from(height);
+    if w == 0 || h == 0 || !w.is_multiple_of(2) || !h.is_multiple_of(2) {
+        return Err(HardwareError::InvalidArgument(format!(
+            "NV12 dimensions must be positive even integers, got {w}x{h}"
+        )));
+    }
+    let expected = w * h * 3 / 2;
+    if nv12.len() < expected {
+        return Err(HardwareError::InvalidArgument(format!(
+            "NV12 buffer too small: got {}, need {expected}",
+            nv12.len()
+        )));
+    }
+
+    let estimate = |cw: usize, ch: usize| cw.div_ceil(16) * ch.div_ceil(16) * 386 + 256;
+    if estimate(w, h) <= SOFTWARE_IPCM_MAX_FRAME_BYTES {
+        return Ok((std::borrow::Cow::Borrowed(nv12), width, height));
+    }
+
+    let mut scale = 2usize;
+    let (out_w, out_h) = loop {
+        let cw = ((w / scale) & !1).max(2);
+        let ch = ((h / scale) & !1).max(2);
+        if estimate(cw, ch) <= SOFTWARE_IPCM_MAX_FRAME_BYTES || (cw == 2 && ch == 2) {
+            break (cw, ch);
+        }
+        scale += 1;
+    };
+
+    let mut out = vec![0u8; out_w * out_h * 3 / 2];
+    for dy in 0..out_h {
+        let sy = (dy * scale).min(h - 1);
+        let src_row = sy * w;
+        let dst_row = dy * out_w;
+        for dx in 0..out_w {
+            let sx = (dx * scale).min(w - 1);
+            out[dst_row + dx] = nv12[src_row + sx];
+        }
+    }
+
+    let src_uv = w * h;
+    let dst_uv = out_w * out_h;
+    let src_uv_h = h / 2;
+    let src_uv_pairs = w / 2;
+    let dst_uv_h = out_h / 2;
+    let dst_uv_pairs = out_w / 2;
+    for cy in 0..dst_uv_h {
+        let sy = (cy * scale).min(src_uv_h - 1);
+        let src_row = src_uv + sy * w;
+        let dst_row = dst_uv + cy * out_w;
+        for cx in 0..dst_uv_pairs {
+            let sx = (cx * scale).min(src_uv_pairs - 1);
+            out[dst_row + cx * 2] = nv12[src_row + sx * 2];
+            out[dst_row + cx * 2 + 1] = nv12[src_row + sx * 2 + 1];
+        }
+    }
+
+    Ok((std::borrow::Cow::Owned(out), out_w as u16, out_h as u16))
+}
+
+/// Only fall back from `VIDIOC_QUERY_DV_TIMINGS` to `VIDIOC_G_DV_TIMINGS` when the driver
+/// does not support querying timings (`ENOTTY`/`EOPNOTSUPP`/`EINVAL`). Signal-loss errors
+/// such as `ENOLINK`, `ENOLCK`, `ENODATA`, or `ERANGE` must NEVER fall back to stale timings.
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+pub(crate) fn should_fallback_to_get_dv_timings(errno: i32) -> bool {
+    matches!(errno, libc::ENOTTY | libc::EOPNOTSUPP | libc::EINVAL)
+}
+
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+struct CachedNv12Frame {
+    width: u16,
+    height: u16,
+    captured_at: std::time::Instant,
+    nv12: Vec<u8>,
+}
+
+/// Thread-safe NV12 frame cache with condition-variable wakeup so `snapshot_png()` never
+/// deadlocks on `device_lock` while a live V4L2 viewer stream is active.
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+struct SnapshotCache {
+    frame: std::sync::Mutex<Option<CachedNv12Frame>>,
+    ready: std::sync::Condvar,
+}
+
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+impl SnapshotCache {
+    fn new() -> Self {
+        Self {
+            frame: std::sync::Mutex::new(None),
+            ready: std::sync::Condvar::new(),
+        }
+    }
+
+    fn get_fresh(&self, max_age: std::time::Duration) -> Option<(Vec<u8>, u16, u16)> {
+        let cache = self.frame.lock().expect("v4l2 cache lock poisoned");
+        cache
+            .as_ref()
+            .filter(|f| f.captured_at.elapsed() <= max_age)
+            .map(|f| (f.nv12.clone(), f.width, f.height))
+    }
+
+    fn store(&self, width: u16, height: u16, nv12: Vec<u8>, captured_at: std::time::Instant) {
+        *self.frame.lock().expect("v4l2 cache lock poisoned") = Some(CachedNv12Frame {
+            width,
+            height,
+            captured_at,
+            nv12,
+        });
+        self.ready.notify_all();
+    }
+
+    fn clear_and_notify(&self) {
+        *self.frame.lock().expect("v4l2 cache lock poisoned") = None;
+        self.ready.notify_all();
+    }
+
+    fn notify_all(&self) {
+        self.ready.notify_all();
+    }
+
+    fn acquire_or_wait<F>(
+        &self,
+        device_lock: &std::sync::Mutex<()>,
+        max_age: std::time::Duration,
+        wait_timeout: std::time::Duration,
+        has_signal: impl Fn() -> bool,
+        capture_idle: F,
+    ) -> Result<(Vec<u8>, u16, u16), HardwareError>
+    where
+        F: FnOnce() -> Result<(Vec<u8>, u16, u16), HardwareError>,
+    {
+        if has_signal()
+            && let Some(fresh) = self.get_fresh(max_age)
+        {
+            return Ok(fresh);
+        }
+
+        let deadline = std::time::Instant::now() + wait_timeout;
+        let mut capture_fn = Some(capture_idle);
+
+        loop {
+            match device_lock.try_lock() {
+                Ok(_guard) => {
+                    if has_signal()
+                        && let Some(fresh) = self.get_fresh(max_age)
+                    {
+                        return Ok(fresh);
+                    }
+                    let (nv12, w, h) = capture_fn.take().expect("capture_idle called once")()?;
+                    self.store(w, h, nv12.clone(), std::time::Instant::now());
+                    return Ok((nv12, w, h));
+                }
+                Err(std::sync::TryLockError::WouldBlock) => {
+                    let guard = self.frame.lock().expect("v4l2 cache lock poisoned");
+                    if !has_signal() {
+                        return Err(HardwareError::NoSignal);
+                    }
+                    if let Some(fresh) = guard
+                        .as_ref()
+                        .filter(|f| f.captured_at.elapsed() <= max_age)
+                        .map(|f| (f.nv12.clone(), f.width, f.height))
+                    {
+                        return Ok(fresh);
+                    }
+                    let remaining = deadline.saturating_duration_since(std::time::Instant::now());
+                    if remaining.is_zero() {
+                        return Err(HardwareError::NoSignal);
+                    }
+                    let step = remaining.min(std::time::Duration::from_millis(50));
+                    let _ = self.ready.wait_timeout(guard, step);
+                }
+                Err(std::sync::TryLockError::Poisoned(_)) => {
+                    panic!("v4l2 device lock poisoned");
+                }
+            }
+        }
+    }
+}
+
 /// Pure-Rust fallback H.264 `I_PCM` encoder used on generic Linux when `--features rkmpp` is disabled.
 #[derive(Default)]
 pub(crate) struct SoftwareIpcmEncoder {
@@ -514,13 +705,14 @@ impl VideoEncoder for SoftwareIpcmEncoder {
         pts_us: u64,
         _force_idr: bool,
     ) -> Result<BinaryVideoFrame, HardwareError> {
-        let payload = encode_nv12_h264_ipcm(nv12, width, height, self.frame_idx)?;
+        let (scaled, out_w, out_h) = downscale_nv12_for_ipcm(nv12, width, height)?;
+        let payload = encode_nv12_h264_ipcm(&scaled, out_w, out_h, self.frame_idx)?;
         self.frame_idx = self.frame_idx.wrapping_add(1);
         Ok(BinaryVideoFrame {
             flags: VIDEO_FLAG_KEYFRAME | VIDEO_FLAG_CONFIG,
             pts_us,
-            width,
-            height,
+            width: out_w,
+            height: out_h,
             payload,
         })
     }
@@ -701,8 +893,8 @@ mod linux_capture {
     use tracing::warn;
 
     use super::{
-        SoftwareIpcmEncoder, V4l2DvTimings, V4l2State, build_edid_preset, compact_nv12,
-        extract_dv_timings, nv12_to_png,
+        SnapshotCache, SoftwareIpcmEncoder, V4l2DvTimings, V4l2State, build_edid_preset,
+        compact_nv12, extract_dv_timings, nv12_to_png, should_fallback_to_get_dv_timings,
     };
     #[cfg(feature = "rkmpp")]
     use crate::capture::rkmpp::RkmppEncoder;
@@ -715,6 +907,7 @@ mod linux_capture {
     const IDLE_POLL_INTERVAL: Duration = Duration::from_millis(250);
     const STREAM_TIMINGS_REPROBE_INTERVAL: Duration = Duration::from_millis(500);
     const SNAPSHOT_CACHE_MAX_AGE: Duration = Duration::from_secs(2);
+    const SNAPSHOT_WAIT_TIMEOUT: Duration = Duration::from_millis(2500);
     const MMAP_BUFFER_COUNT: u32 = 2;
 
     const fn ioc(dir: u32, ty: u8, nr: u8, size: usize) -> libc::c_ulong {
@@ -879,6 +1072,10 @@ mod linux_capture {
         let mut timings: V4l2DvTimings = unsafe { std::mem::zeroed() };
         let rc = unsafe { ioctl_retry(file.as_raw_fd(), VIDIOC_QUERY_DV_TIMINGS, &mut timings) };
         if rc != 0 {
+            let errno = std::io::Error::last_os_error().raw_os_error().unwrap_or(0);
+            if !should_fallback_to_get_dv_timings(errno) {
+                return Err(HardwareError::NoSignal);
+            }
             let rc2 = unsafe { ioctl_retry(file.as_raw_fd(), VIDIOC_G_DV_TIMINGS, &mut timings) };
             if rc2 != 0 {
                 return Err(HardwareError::NoSignal);
@@ -1122,18 +1319,11 @@ mod linux_capture {
         }
     }
 
-    struct CachedNv12Frame {
-        width: u16,
-        height: u16,
-        captured_at: Instant,
-        nv12: Vec<u8>,
-    }
-
     struct V4l2Inner {
         video_device: PathBuf,
         subdev_device: Option<PathBuf>,
         state: Mutex<V4l2State>,
-        cached_frame: Mutex<Option<CachedNv12Frame>>,
+        cache: SnapshotCache,
         device_lock: Mutex<()>,
         video_tx: broadcast::Sender<BinaryVideoFrame>,
         events_tx: broadcast::Sender<CaptureEvent>,
@@ -1153,12 +1343,25 @@ mod linux_capture {
                 st.apply_probe(probe.as_ref().copied().map_err(|_| HardwareError::NoSignal))
             };
             if matches!(event, Some(CaptureEvent::SignalLost)) {
-                *self.cached_frame.lock().expect("v4l2 cache lock poisoned") = None;
+                self.cache.clear_and_notify();
             }
             if let Some(ev) = event {
                 let _ = self.events_tx.send(ev);
             }
             probe
+        }
+    }
+
+    /// Releases `device_lock` first, then wakes any waiting snapshot callers.
+    struct StreamDeviceGuard<'a> {
+        guard: Option<std::sync::MutexGuard<'a, ()>>,
+        cache: &'a SnapshotCache,
+    }
+
+    impl Drop for StreamDeviceGuard<'_> {
+        fn drop(&mut self) {
+            self.guard.take();
+            self.cache.notify_all();
         }
     }
 
@@ -1185,7 +1388,10 @@ mod linux_capture {
     }
 
     fn stream_while_subscribed(inner: &V4l2Inner, cancel: &CancellationToken) {
-        let _guard = inner.device_lock.lock().expect("v4l2 device lock poisoned");
+        let _guard = StreamDeviceGuard {
+            guard: Some(inner.device_lock.lock().expect("v4l2 device lock poisoned")),
+            cache: &inner.cache,
+        };
 
         let (width, height, fps, mut applied_bitrate_cap) = {
             let st = inner.state.lock().expect("v4l2 state lock poisoned");
@@ -1264,13 +1470,10 @@ mod linux_capture {
             }
             last_frame_at = Some(now);
 
-            // Cache latest NV12 frame for instant `/api/snapshot` while streaming.
-            *inner.cached_frame.lock().expect("v4l2 cache lock poisoned") = Some(CachedNv12Frame {
-                width: stream.width,
-                height: stream.height,
-                captured_at: now,
-                nv12: nv12.clone(),
-            });
+            // Cache latest NV12 frame and wake any waiting `/api/snapshot` callers immediately.
+            inner
+                .cache
+                .store(stream.width, stream.height, nv12.clone(), now);
 
             let pts_us = inner.started_at.elapsed().as_micros() as u64;
             match encoder.encode_nv12(&nv12, stream.width, stream.height, pts_us, force_idr) {
@@ -1337,7 +1540,7 @@ mod linux_capture {
                 video_device: hw.video_device.clone(),
                 subdev_device: hw.subdev_device.clone(),
                 state: Mutex::new(V4l2State::default()),
-                cached_frame: Mutex::new(None),
+                cache: SnapshotCache::new(),
                 device_lock: Mutex::new(()),
                 video_tx,
                 events_tx,
@@ -1389,52 +1592,22 @@ mod linux_capture {
         async fn snapshot_png(&self) -> Result<Bytes, HardwareError> {
             let inner = Arc::clone(&self.inner);
             tokio::task::spawn_blocking(move || {
-                // Fast path: encode from a recently cached NV12 frame while actively streaming.
-                let cached = {
-                    let st = inner.state.lock().expect("v4l2 state lock poisoned");
-                    if st.signal {
-                        let cache = inner.cached_frame.lock().expect("v4l2 cache lock poisoned");
-                        cache
-                            .as_ref()
-                            .filter(|f| f.captured_at.elapsed() <= SNAPSHOT_CACHE_MAX_AGE)
-                            .map(|f| (f.nv12.clone(), f.width, f.height))
-                    } else {
-                        None
-                    }
-                };
-                if let Some((nv12, w, h)) = cached {
-                    return nv12_to_png(&nv12, w, h);
-                }
-
-                // Idle path: serialize device access, verify DV timings, grab ONE real NV12 MMAP
-                // frame, close `/dev/videoN` cleanly via RAII Drop, and encode NV12 -> RGB -> PNG.
-                let _guard = inner.device_lock.lock().expect("v4l2 device lock poisoned");
-                if let Some((nv12, w, h)) = {
-                    let cache = inner.cached_frame.lock().expect("v4l2 cache lock poisoned");
-                    cache
-                        .as_ref()
-                        .filter(|f| f.captured_at.elapsed() <= SNAPSHOT_CACHE_MAX_AGE)
-                        .map(|f| (f.nv12.clone(), f.width, f.height))
-                } {
-                    return nv12_to_png(&nv12, w, h);
-                }
-
-                let (w, h, _fps) = inner.probe_and_update()?;
-                let mut stream = V4l2MmapStream::open(&inner.video_device, w, h)?;
-                let nv12 = stream.grab_nv12(1000)?;
-                let actual_w = stream.width;
-                let actual_h = stream.height;
-                drop(stream);
-
-                *inner.cached_frame.lock().expect("v4l2 cache lock poisoned") =
-                    Some(CachedNv12Frame {
-                        width: actual_w,
-                        height: actual_h,
-                        captured_at: Instant::now(),
-                        nv12: nv12.clone(),
-                    });
-
-                nv12_to_png(&nv12, actual_w, actual_h)
+                let (nv12, w, h) = inner.cache.acquire_or_wait(
+                    &inner.device_lock,
+                    SNAPSHOT_CACHE_MAX_AGE,
+                    SNAPSHOT_WAIT_TIMEOUT,
+                    || inner.state.lock().expect("v4l2 state lock poisoned").signal,
+                    || {
+                        let (w, h, _fps) = inner.probe_and_update()?;
+                        let mut stream = V4l2MmapStream::open(&inner.video_device, w, h)?;
+                        let nv12 = stream.grab_nv12(1000)?;
+                        let actual_w = stream.width;
+                        let actual_h = stream.height;
+                        drop(stream);
+                        Ok((nv12, actual_w, actual_h))
+                    },
+                )?;
+                nv12_to_png(&nv12, w, h)
             })
             .await
             .map_err(|e| HardwareError::Io(format!("v4l2 snapshot task failed: {e}")))?
@@ -1698,6 +1871,119 @@ mod tests {
             Some(CaptureEvent::SignalLost)
         );
         assert_eq!(st.apply_probe(Err(HardwareError::NoSignal)), None);
+    }
+
+    #[test]
+    fn software_ipcm_encoder_downscales_1080p_below_video_ring_limit() {
+        let mut enc = SoftwareIpcmEncoder::default();
+        let nv12 = vec![128u8; 1920 * 1080 * 3 / 2];
+        let frame = enc
+            .encode_nv12(&nv12, 1920, 1080, 42_000, true)
+            .expect("ipcm encode 1080p");
+        assert!(frame.is_keyframe());
+        assert_eq!((frame.width, frame.height), (960, 540));
+        assert!(
+            frame.payload.len() < crate::transport::video_ws::VIDEO_RING_MAX_BYTES,
+            "software fallback 1080p frame {} must fit within 2 MiB video ring",
+            frame.payload.len()
+        );
+        assert_eq!(&frame.payload[0..5], &[0x00, 0x00, 0x00, 0x01, 0x67]);
+    }
+
+    #[test]
+    fn query_dv_timings_never_falls_back_on_signal_loss_errnos() {
+        assert!(!should_fallback_to_get_dv_timings(libc::ENOLINK));
+        assert!(!should_fallback_to_get_dv_timings(libc::ENOLCK));
+        assert!(!should_fallback_to_get_dv_timings(libc::ERANGE));
+        assert!(!should_fallback_to_get_dv_timings(libc::EIO));
+        assert!(should_fallback_to_get_dv_timings(libc::ENOTTY));
+        assert!(should_fallback_to_get_dv_timings(libc::EOPNOTSUPP));
+        assert!(should_fallback_to_get_dv_timings(libc::EINVAL));
+    }
+
+    #[test]
+    fn snapshot_cache_wakes_during_active_stream_without_deadlocking_device_lock() {
+        use std::sync::{
+            Arc, Mutex,
+            atomic::{AtomicBool, Ordering},
+        };
+        use std::time::{Duration, Instant};
+
+        let cache = Arc::new(SnapshotCache::new());
+        let device_lock = Arc::new(Mutex::new(()));
+        let signal = Arc::new(AtomicBool::new(true));
+        let stream_done = Arc::new(AtomicBool::new(false));
+
+        // Hold `device_lock` to simulate an active streaming session and publish a frame
+        // shortly after the snapshot caller begins waiting.
+        let c_bg = Arc::clone(&cache);
+        let l_bg = Arc::clone(&device_lock);
+        let done_bg = Arc::clone(&stream_done);
+        let streamer = std::thread::spawn(move || {
+            let _guard = l_bg.lock().unwrap();
+            std::thread::sleep(Duration::from_millis(30));
+            c_bg.store(4, 4, vec![200u8; 4 * 4 * 3 / 2], Instant::now());
+            // Keep holding device_lock until snapshot completes to prove zero deadlock.
+            while !done_bg.load(Ordering::Acquire) {
+                std::thread::sleep(Duration::from_millis(5));
+            }
+        });
+
+        // Wait until the simulated streamer has acquired `device_lock`.
+        while device_lock.try_lock().is_ok() {
+            std::thread::yield_now();
+        }
+
+        let start = Instant::now();
+        let (nv12, w, h) = cache
+            .acquire_or_wait(
+                &device_lock,
+                Duration::from_secs(2),
+                Duration::from_secs(2),
+                || signal.load(Ordering::Acquire),
+                || panic!("idle capture must not run while streaming holds device_lock"),
+            )
+            .expect("snapshot should wake on cached frame");
+        assert_eq!((w, h), (4, 4));
+        assert_eq!(nv12.len(), 24);
+        assert!(start.elapsed() < Duration::from_secs(1));
+
+        stream_done.store(true, Ordering::Release);
+        streamer.join().unwrap();
+
+        // Also verify immediate NoSignal wake when signal drops while streaming holds lock.
+        let cache2 = Arc::new(SnapshotCache::new());
+        let lock2 = Arc::new(Mutex::new(()));
+        let sig2 = Arc::new(AtomicBool::new(true));
+        let stop2 = Arc::new(AtomicBool::new(false));
+        let c2 = Arc::clone(&cache2);
+        let l2 = Arc::clone(&lock2);
+        let s2 = Arc::clone(&sig2);
+        let st2 = Arc::clone(&stop2);
+        let streamer2 = std::thread::spawn(move || {
+            let _guard = l2.lock().unwrap();
+            std::thread::sleep(Duration::from_millis(25));
+            s2.store(false, Ordering::Release);
+            c2.clear_and_notify();
+            while !st2.load(Ordering::Acquire) {
+                std::thread::sleep(Duration::from_millis(5));
+            }
+        });
+        while lock2.try_lock().is_ok() {
+            std::thread::yield_now();
+        }
+        let err = cache2
+            .acquire_or_wait(
+                &lock2,
+                Duration::from_secs(2),
+                Duration::from_secs(2),
+                || sig2.load(Ordering::Acquire),
+                || panic!("idle capture must not run"),
+            )
+            .unwrap_err();
+        assert!(matches!(err, HardwareError::NoSignal));
+        stop2.store(true, Ordering::Release);
+        streamer2.join().unwrap();
     }
 
     #[test]

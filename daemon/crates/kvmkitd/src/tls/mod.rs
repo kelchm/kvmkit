@@ -111,14 +111,19 @@ fn generate() -> Result<(String, Zeroizing<String>)> {
     ])?;
     let now = OffsetDateTime::now_utc();
     params.not_before = now - time::Duration::days(1);
-    params.not_after = now + time::Duration::days(365);
+    params.not_after = now + time::Duration::days(364);
     Ok((
         params.self_signed(&key)?.pem(),
         Zeroizing::new(key.serialize_pem()),
     ))
 }
 
-fn initialize_fallback(dir: &Path, path: &Path) -> Result<()> {
+enum ParseError {
+    Expired,
+    Invalid(anyhow::Error),
+}
+
+fn initialize_fallback(dir: &Path, path: &Path, rotate_if_expired: bool) -> Result<()> {
     use std::os::{
         fd::AsRawFd,
         unix::fs::{DirBuilderExt, OpenOptionsExt},
@@ -127,15 +132,27 @@ fn initialize_fallback(dir: &Path, path: &Path) -> Result<()> {
         .mode(0o700)
         .recursive(true)
         .create(dir)?;
-    // Serialize concurrent first starts so a later rename cannot replace an
-    // identity that another process has already begun serving.
+    // Serialize concurrent starts so a later rename cannot replace a valid
+    // identity that another process has already created or rotated.
     let parent = File::open(dir)?;
     // SAFETY: parent holds a live descriptor until return, releasing the lock on close.
     if unsafe { libc::flock(parent.as_raw_fd(), libc::LOCK_EX) } != 0 {
         return Err(std::io::Error::last_os_error().into());
     }
     match fs::symlink_metadata(path) {
-        Ok(_) => return Ok(()),
+        Ok(_) => {
+            if !rotate_if_expired {
+                return Ok(());
+            }
+            // Re-check inside the lock: if a concurrent process already rotated it,
+            // keep its valid identity; if corrupt/non-expired-invalid, fail closed.
+            let existing = read_key(path, true)?;
+            match parse_detailed(&existing, &existing) {
+                Ok(_) => return Ok(()),
+                Err(ParseError::Expired) => (),
+                Err(ParseError::Invalid(err)) => return Err(err),
+            }
+        }
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => (),
         Err(e) => return Err(e.into()),
     }
@@ -169,10 +186,19 @@ fn load_files(cfg: &TlsConfig, initialize: bool) -> Result<CertifiedKey> {
         (None, None) => {
             let path = cfg.fallback_dir.join("fallback.pem");
             if initialize && !path.try_exists()? {
-                initialize_fallback(&cfg.fallback_dir, &path)?;
+                initialize_fallback(&cfg.fallback_dir, &path, false)?;
             }
             let pem = read_key(&path, true)?;
-            parse(&pem, &pem)
+            match parse_detailed(&pem, &pem) {
+                Ok(certified) => Ok(certified),
+                Err(ParseError::Expired) if initialize => {
+                    initialize_fallback(&cfg.fallback_dir, &path, true)?;
+                    let rotated = read_key(&path, true)?;
+                    parse(&rotated, &rotated)
+                }
+                Err(ParseError::Expired) => bail!("invalid certificate data or validity period"),
+                Err(ParseError::Invalid(err)) => Err(err),
+            }
         }
         _ => bail!("TLS certificate and key must be configured together"),
     }
@@ -212,25 +238,43 @@ fn read_key(path: &Path, enforce: bool) -> Result<Zeroizing<String>> {
 }
 
 fn parse(chain: &str, key: &str) -> Result<CertifiedKey> {
+    match parse_detailed(chain, key) {
+        Ok(certified) => Ok(certified),
+        Err(ParseError::Expired) => bail!("invalid certificate data or validity period"),
+        Err(ParseError::Invalid(err)) => Err(err),
+    }
+}
+
+fn parse_detailed(chain: &str, key: &str) -> std::result::Result<CertifiedKey, ParseError> {
     let certs = CertificateDer::pem_slice_iter(chain.as_bytes())
         .collect::<Result<Vec<_>, _>>()
-        .map_err(|_| anyhow!("invalid certificate PEM"))?;
-    ensure!(!certs.is_empty(), "empty certificate chain");
+        .map_err(|_| ParseError::Invalid(anyhow!("invalid certificate PEM")))?;
+    if certs.is_empty() {
+        return Err(ParseError::Invalid(anyhow!("empty certificate chain")));
+    }
+    let mut any_expired = false;
     for cert in &certs {
         let (rest, parsed) = x509_parser::parse_x509_certificate(cert)
-            .map_err(|_| anyhow!("invalid X.509 certificate"))?;
-        ensure!(
-            rest.is_empty() && parsed.validity().is_valid(),
-            "invalid certificate data or validity period"
-        );
+            .map_err(|_| ParseError::Invalid(anyhow!("invalid X.509 certificate")))?;
+        if !rest.is_empty() {
+            return Err(ParseError::Invalid(anyhow!("invalid certificate data")));
+        }
+        if !parsed.validity().is_valid() {
+            any_expired = true;
+        }
     }
     let mut keys = PrivateKeyDer::pem_slice_iter(key.as_bytes());
     let private = keys
         .next()
         .and_then(Result::ok)
-        .context("invalid TLS private key PEM")?;
-    ensure!(keys.next().is_none(), "expected a single TLS key");
+        .ok_or_else(|| ParseError::Invalid(anyhow!("invalid TLS private key PEM")))?;
+    if keys.next().is_some() {
+        return Err(ParseError::Invalid(anyhow!("expected a single TLS key")));
+    }
     let certified = CertifiedKey::from_der(certs, private, &provider())
-        .map_err(|_| anyhow!("invalid TLS key or certificate mismatch"))?;
+        .map_err(|_| ParseError::Invalid(anyhow!("invalid TLS key or certificate mismatch")))?;
+    if any_expired {
+        return Err(ParseError::Expired);
+    }
     Ok(certified)
 }

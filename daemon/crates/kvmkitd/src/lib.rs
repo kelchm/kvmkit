@@ -56,7 +56,7 @@ impl RunningServer {
     /// run bounded 500 ms neutral release, and drain server tasks.
     pub async fn shutdown(self) {
         self.shutdown.cancel();
-        self.state.auth.revoke_all_sessions();
+        self.state.auth.cancel_all();
         self.state
             .hid
             .shutdown_bounded(Duration::from_millis(500))
@@ -117,9 +117,16 @@ pub async fn start_server_with_clock(
     };
     let ipc_listener = bind_ipc_listener(&ipc_cfg).context("bind local IPC listener")?;
 
+    let shutdown = CancellationToken::new();
+
     let auth = Arc::new(
-        AuthManager::new(config.auth.clone(), mock_password, Arc::clone(&clock))
-            .map_err(|e| anyhow::anyhow!("initialize auth manager: {e}"))?,
+        AuthManager::new_with_shutdown(
+            config.auth.clone(),
+            mock_password,
+            Arc::clone(&clock),
+            shutdown.clone(),
+        )
+        .map_err(|e| anyhow::anyhow!("initialize auth manager: {e}"))?,
     );
 
     let tls = if config.insecure_http {
@@ -157,7 +164,6 @@ pub async fn start_server_with_clock(
         .context("bind WebRTC UDP mux socket")?;
     let webrtc_udp_addr = webrtc.local_udp_addr();
 
-    let shutdown = CancellationToken::new();
     let state = AppState::new(
         config.clone(),
         clock,
@@ -266,7 +272,10 @@ async fn serve_connection<I>(
     tokio::pin!(conn);
     tokio::select! {
         biased;
-        _ = shutdown.cancelled() => conn.as_mut().graceful_shutdown(),
+        _ = shutdown.cancelled() => {
+            conn.as_mut().graceful_shutdown();
+            let _ = tokio::time::timeout(Duration::from_millis(250), conn.as_mut()).await;
+        }
         res = conn.as_mut() => {
             if let Err(e) = res {
                 tracing::debug!("connection error from {peer_addr}: {e}");

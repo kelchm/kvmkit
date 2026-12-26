@@ -210,6 +210,7 @@ pub struct AuthManager {
     cfg: Arc<AuthConfig>,
     mock_hash: Option<ZeroizingString>,
     clock: Arc<dyn Clock>,
+    root_cancel: CancellationToken,
     state: Arc<Mutex<State>>,
     revocations: broadcast::Sender<PrincipalId>,
     admission: Arc<Semaphore>,
@@ -222,17 +223,28 @@ impl AuthManager {
         mock_password: Option<String>,
         clock: Arc<dyn Clock>,
     ) -> Result<Self, AuthError> {
+        Self::new_with_shutdown(cfg, mock_password, clock, CancellationToken::new())
+    }
+
+    pub fn new_with_shutdown(
+        cfg: AuthConfig,
+        mock_password: Option<String>,
+        clock: Arc<dyn Clock>,
+        shutdown: CancellationToken,
+    ) -> Result<Self, AuthError> {
         if cfg.max_sessions == 0 || cfg.session_idle_secs == 0 || cfg.session_max_age_secs == 0 {
             return Err(AuthError::ConfigInvalid(
                 "session limits must be positive".into(),
             ));
         }
+        let root_cancel = shutdown.child_token();
         let manager = Self {
             cfg: Arc::new(cfg),
             mock_hash: mock_password
                 .map(|pw| hash_password(&Zeroizing::new(pw)).map(ZeroizingString))
                 .transpose()?,
             clock,
+            root_cancel: root_cancel.clone(),
             state: Arc::new(Mutex::new(State::default())),
             revocations: broadcast::channel(256).0,
             admission: Arc::new(Semaphore::new(5)),
@@ -249,13 +261,29 @@ impl AuthManager {
                 let mut timer = tokio::time::interval(Duration::from_secs(1));
                 timer.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
                 loop {
-                    timer.tick().await;
-                    let Some(state) = state.upgrade() else { break };
-                    state.lock().unwrap().sweep(&cfg, clock.as_ref(), &tx);
+                    tokio::select! {
+                        biased;
+                        _ = root_cancel.cancelled() => break,
+                        _ = timer.tick() => {
+                            let Some(state) = state.upgrade() else { break };
+                            state.lock().unwrap().sweep(&cfg, clock.as_ref(), &tx);
+                        }
+                    }
                 }
             });
         }
         Ok(manager)
+    }
+
+    /// Cancel every active session and API token principal immediately (used on daemon shutdown).
+    pub fn cancel_all(&self) {
+        self.root_cancel.cancel();
+        let mut state = self.state.lock().unwrap();
+        state.clear_sessions(&self.revocations);
+        for (id, token) in &state.creds.tokens {
+            let _ = self.revocations.send(PrincipalId::Token(id.clone()));
+            token.cancel.cancel();
+        }
     }
 
     pub fn reload_from_disk(
@@ -264,14 +292,15 @@ impl AuthManager {
         revoke_token_id: Option<&str>,
     ) -> Result<(), AuthError> {
         let mut state = self.state.lock().unwrap();
-        let loaded = files::load(&self.cfg, self.mock_hash.as_ref()).and_then(|creds| {
-            if creds.seed.is_some() {
-                state.last_step = state
-                    .last_step
-                    .max(files::read_step(&self.cfg.totp_state_file)?);
-            }
-            Ok(creds)
-        });
+        let loaded =
+            files::load(&self.cfg, self.mock_hash.as_ref(), &self.root_cancel).and_then(|creds| {
+                if creds.seed.is_some() {
+                    state.last_step = state
+                        .last_step
+                        .max(files::read_step(&self.cfg.totp_state_file)?);
+                }
+                Ok(creds)
+            });
         // Losing the authoritative file must also invalidate existing transports.
         let creds = match loaded {
             Ok(creds) => creds,
@@ -374,7 +403,7 @@ impl AuthManager {
         let identity = AuthIdentity {
             principal: cookie_id(&cookie),
             scope: AuthScope::Admin,
-            cancel: CancellationToken::new(),
+            cancel: self.root_cancel.child_token(),
         };
         state.sweep(&self.cfg, self.clock.as_ref(), &self.revocations);
         if state.sessions.len() == self.cfg.max_sessions {

@@ -706,10 +706,13 @@ impl HidEngine {
             UsbAction::Detach => self.gadget.detach_image().await,
             UsbAction::Reconnect => self.gadget.soft_reconnect().await,
         };
-        // GadgetManager rolls back failed attaches itself. Also undo a
-        // successful attach if its new HID endpoints never become usable.
+        // GadgetManager rolls back failed attaches and reconnects itself. Also undo
+        // storage attachment if the new HID endpoints never become usable after bind.
         let reopened = self.sink.reopen_handles(REOPEN_TIMEOUT).await;
-        if result.is_ok() && reopened.is_err() && matches!(action, UsbAction::Attach(_)) {
+        if result.is_ok()
+            && reopened.is_err()
+            && matches!(action, UsbAction::Attach(_) | UsbAction::Reconnect)
+        {
             let rollback = self.gadget.detach_image().await;
             let retry = self.sink.reopen_handles(REOPEN_TIMEOUT).await;
             self.state().pending_neutral = retry.is_err();

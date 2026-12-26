@@ -94,26 +94,6 @@ fn spawn_status_forwarder<T: Clone + Send + 'static>(
     });
 }
 
-/// Produce a token cancelled when either the principal or server shutdown cancels.
-fn link_cancel(principal: &CancellationToken, shutdown: &CancellationToken) -> CancellationToken {
-    let combined = CancellationToken::new();
-    if principal.is_cancelled() || shutdown.is_cancelled() {
-        combined.cancel();
-        return combined;
-    }
-    let p = principal.clone();
-    let s = shutdown.clone();
-    let c = combined.clone();
-    tokio::spawn(async move {
-        tokio::select! {
-            _ = p.cancelled() => c.cancel(),
-            _ = s.cancelled() => c.cancel(),
-            _ = c.cancelled() => {}
-        }
-    });
-    combined
-}
-
 impl AppState {
     #[allow(clippy::too_many_arguments)]
     pub fn new(
@@ -175,13 +155,17 @@ impl AppState {
         // Enforce unified principal revocation -> HID neutral release; fail closed on broadcast lag.
         {
             let hid = Arc::clone(&state.hid);
+            let auth = Arc::clone(&state.auth);
             let mut rx = state.auth.subscribe_revocations();
             let rev_shutdown = shutdown;
             tokio::spawn(async move {
                 loop {
                     tokio::select! {
                         biased;
-                        _ = rev_shutdown.cancelled() => break,
+                        _ = rev_shutdown.cancelled() => {
+                            auth.cancel_all();
+                            break;
+                        }
                         res = rx.recv() => match res {
                             Ok(principal) => {
                                 let _ = hid.release_for_principal(&principal.to_string()).await;
@@ -271,10 +255,10 @@ impl AppState {
         let video = self.capture.status();
         let hid = self.hid.status();
         let os = self.read_os_status();
-        let os_slot = if os.active_slot.eq_ignore_ascii_case("b") {
-            OsSlot::B
-        } else {
-            OsSlot::A
+        let os_slot = match os.active_slot.as_str() {
+            "A" => Some(OsSlot::A),
+            "B" => Some(OsSlot::B),
+            _ => None,
         };
         let now_unix = self
             .clock
@@ -458,9 +442,10 @@ impl ControlBridge for AppState {
         &self,
         principal_id: &str,
         keys: &[String],
+        cancel: CancellationToken,
     ) -> Result<(), HardwareError> {
         self.hid
-            .send_key_combo_with_cancel(principal_id, keys, self.shutdown.clone())
+            .send_key_combo_with_cancel(principal_id, keys, cancel)
             .await
     }
 
@@ -616,15 +601,19 @@ impl IpcHandler for AppState {
                 }
                 Err(e) => ipc_hw_err(e),
             },
-            IpcRequest::UsbReconnect => match self.hid.reconnect_usb().await {
+            IpcRequest::UsbReconnect => match self.media.reconnect_usb().await {
                 Ok(()) => {
                     self.record_audit("CLI re-enumerated USB gadget");
+                    let _ = self.status_tx.send(());
                     IpcResponse::Ok {
                         message: Some("USB re-enumerated".to_string()),
                         data: None,
                     }
                 }
-                Err(e) => ipc_hw_err(e),
+                Err(e) => {
+                    let _ = self.status_tx.send(());
+                    ipc_hw_err(e)
+                }
             },
             IpcRequest::AuthReload {
                 revoke_all_sessions,
@@ -1257,10 +1246,9 @@ async fn handle_switch_port(
         Err(resp) => return resp,
     };
 
-    let cancel = link_cancel(&ident.cancel, &state.shutdown);
     match state
         .switch
-        .request_port_with_cancel(port, &ident.principal.to_string(), cancel)
+        .request_port_with_cancel(port, &ident.principal.to_string(), ident.cancel.clone())
         .await
     {
         Ok(switch_state) => {
@@ -1325,10 +1313,13 @@ async fn handle_hid_key(
         Ok(v) => v,
         Err(resp) => return resp,
     };
-    let cancel = link_cancel(&ident.cancel, &state.shutdown);
     match state
         .hid
-        .send_key_combo_with_cancel(&ident.principal.to_string(), &body.keys, cancel)
+        .send_key_combo_with_cancel(
+            &ident.principal.to_string(),
+            &body.keys,
+            ident.cancel.clone(),
+        )
         .await
     {
         Ok(()) => StatusCode::NO_CONTENT.into_response(),
@@ -1365,14 +1356,13 @@ async fn handle_hid_paste(
         Err(resp) => return resp,
     };
     let char_count = body.text.chars().count();
-    let cancel = link_cancel(&ident.cancel, &state.shutdown);
     match state
         .hid
         .start_paste_with_cancel(
             &ident.principal.to_string(),
             body.text,
             body.delay_ms,
-            cancel,
+            ident.cancel.clone(),
         )
         .await
     {
@@ -1412,14 +1402,13 @@ async fn handle_hid_hold(
         Ok(v) => v,
         Err(resp) => return resp,
     };
-    let cancel = link_cancel(&ident.cancel, &state.shutdown);
     match state
         .hid
         .start_bios_hold_with_cancel(
             &ident.principal.to_string(),
             body.key.clone(),
             body.duration_secs,
-            cancel,
+            ident.cancel.clone(),
         )
         .await
     {
@@ -1603,12 +1592,16 @@ async fn handle_usb_reconnect(
     ) {
         return resp;
     }
-    match state.hid.reconnect_usb().await {
+    match state.media.reconnect_usb().await {
         Ok(()) => {
             state.record_audit("USB gadget re-enumerated");
+            let _ = state.status_tx.send(());
             StatusCode::NO_CONTENT.into_response()
         }
-        Err(err) => map_hw_error(err),
+        Err(err) => {
+            let _ = state.status_tx.send(());
+            map_hw_error(err)
+        }
     }
 }
 
@@ -1653,11 +1646,10 @@ async fn handle_media_upload(
         Ok(v) => v,
         Err(resp) => return resp,
     };
-    let cancel = link_cancel(&ident.cancel, &state.shutdown);
     let stream = body.into_data_stream();
     match state
         .media
-        .upload_bytes_with_cancel(&query.name, stream, cancel)
+        .upload_bytes_with_cancel(&query.name, stream, ident.cancel.clone())
         .await
     {
         Ok(info) => {
@@ -1782,12 +1774,11 @@ async fn handle_webrtc_offer(
         Err(resp) => return resp,
     };
 
-    let cancel = link_cancel(&ident.cancel, &state.shutdown);
     match state
         .webrtc
         .handle_offer(
             ident.principal.to_string(),
-            cancel,
+            ident.cancel.clone(),
             body.sdp,
             Arc::clone(&state.capture),
             Arc::clone(&state.audio),
@@ -1851,7 +1842,7 @@ async fn handle_ws_video(
 
     let capture = Arc::clone(&state.capture);
     let status_tx = state.status_tx.clone();
-    let cancel = link_cancel(&ident.cancel, &state.shutdown);
+    let cancel = ident.cancel.clone();
     let _ = status_tx.send(());
     ws.on_upgrade(move |socket| async move {
         serve_video_ws(socket, permit, cancel, capture).await;
@@ -1892,7 +1883,7 @@ async fn handle_ws_control(
     };
 
     let principal_id = ident.principal.to_string();
-    let cancel = link_cancel(&ident.cancel, &state.shutdown);
+    let cancel = ident.cancel.clone();
     let bridge: Arc<dyn ControlBridge> = state.clone();
     ws.on_upgrade(move |socket| async move {
         serve_control_ws(socket, permit, principal_id, cancel, bridge).await;

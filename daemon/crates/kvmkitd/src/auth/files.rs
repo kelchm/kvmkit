@@ -123,6 +123,7 @@ fn read_fields(path: &Path, enforce: bool) -> Result<Option<Fields>, AuthError> 
 pub(super) fn load(
     cfg: &AuthConfig,
     mock_hash: Option<&ZeroizingString>,
+    root_cancel: &tokio_util::sync::CancellationToken,
 ) -> Result<Credentials, AuthError> {
     let declarative = match &cfg.declarative_path {
         Some(path) => read_fields(path, cfg.enforce_file_permissions)?
@@ -180,7 +181,7 @@ pub(super) fn load(
             digest,
             scope: entry.scope,
             expires: entry.expires_unix,
-            cancel: Default::default(),
+            cancel: root_cancel.child_token(),
         };
         if creds.tokens.insert(entry.id, token).is_some() {
             return Err(invalid("duplicate token ID"));

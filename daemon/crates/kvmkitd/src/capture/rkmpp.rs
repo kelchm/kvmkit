@@ -11,6 +11,28 @@ pub const MIN_BITRATE_KBPS: u32 = 100;
 /// Maximum allowed encoder bitrate in kbps (100 Mbps; `bitrate_kbps * 1000` fits safely in `i32`).
 pub const MAX_BITRATE_KBPS: u32 = 100_000;
 
+/// Verified upstream Rockchip MPP (`inc/rk_mpi_cmd.h`, `inc/mpp_buffer.h`, `inc/mpp_meta.h`) ABI constants.
+#[cfg_attr(not(all(target_os = "linux", feature = "rkmpp")), allow(dead_code))]
+pub(crate) const MPP_CTX_ENC: i32 = 1;
+#[cfg_attr(not(all(target_os = "linux", feature = "rkmpp")), allow(dead_code))]
+pub(crate) const MPP_VIDEO_CODING_AVC: i32 = 7;
+#[cfg_attr(not(all(target_os = "linux", feature = "rkmpp")), allow(dead_code))]
+pub(crate) const MPP_FMT_YUV420SP: i32 = 0; // NV12
+#[cfg_attr(not(all(target_os = "linux", feature = "rkmpp")), allow(dead_code))]
+pub(crate) const MPP_ENC_SET_CFG: i32 = 0x0032_0001;
+#[cfg_attr(not(all(target_os = "linux", feature = "rkmpp")), allow(dead_code))]
+pub(crate) const MPP_ENC_GET_CFG: i32 = 0x0032_0002;
+#[cfg_attr(not(all(target_os = "linux", feature = "rkmpp")), allow(dead_code))]
+pub(crate) const MPP_ENC_SET_IDR_FRAME: i32 = 0x0032_0009;
+#[cfg_attr(not(all(target_os = "linux", feature = "rkmpp")), allow(dead_code))]
+pub(crate) const MPP_ENC_GET_HDR_SYNC: i32 = 0x0032_000d;
+/// `MppBufferType::MPP_BUFFER_TYPE_EXT_DMA = 2` (`0=NORMAL`, `1=ION`, `2=EXT_DMA`, `3=DRM`).
+#[cfg_attr(not(all(target_os = "linux", feature = "rkmpp")), allow(dead_code))]
+pub(crate) const MPP_BUFFER_TYPE_EXT_DMA: i32 = 2;
+/// `MppMetaKey::KEY_OUTPUT_INTRA = FOURCC_META('o', 'i', 'd', 'r')`.
+#[cfg_attr(not(all(target_os = "linux", feature = "rkmpp")), allow(dead_code))]
+pub(crate) const KEY_OUTPUT_INTRA: u32 = u32::from_be_bytes(*b"oidr");
+
 /// Clamp an encoder bitrate to `100..=100_000` kbps so `bps = bitrate_kbps * 1000` never overflows `i32`.
 #[cfg_attr(not(all(target_os = "linux", feature = "rkmpp")), allow(dead_code))]
 pub(crate) fn clamp_bitrate_kbps(bitrate_kbps: u32) -> u32 {
@@ -94,23 +116,19 @@ mod imp {
     use kvmkit_core::protocol::{BinaryVideoFrame, VIDEO_FLAG_CONFIG, VIDEO_FLAG_KEYFRAME};
     use kvmkit_core::traits::{HardwareError, VideoEncoder};
 
-    use super::{clamp_bitrate_kbps, nv12_aligned_layout, pack_nv12_for_mpp};
+    use super::{
+        KEY_OUTPUT_INTRA, MPP_BUFFER_TYPE_EXT_DMA, MPP_CTX_ENC, MPP_ENC_GET_CFG,
+        MPP_ENC_GET_HDR_SYNC, MPP_ENC_SET_CFG, MPP_ENC_SET_IDR_FRAME, MPP_FMT_YUV420SP,
+        MPP_VIDEO_CODING_AVC, clamp_bitrate_kbps, nv12_aligned_layout, pack_nv12_for_mpp,
+    };
 
     pub type MppCtx = *mut c_void;
     pub type MppFrame = *mut c_void;
     pub type MppPacket = *mut c_void;
+    pub type MppMeta = *mut c_void;
     pub type MppBuffer = *mut c_void;
     pub type MppEncCfg = *mut c_void;
 
-    const MPP_CTX_ENC: c_int = 1;
-    const MPP_VIDEO_CODING_AVC: c_int = 7;
-    const MPP_FMT_YUV420SP: c_int = 0; // NV12
-    const MPP_ENC_SET_CFG: c_int = 0x0032_0001;
-    const MPP_ENC_GET_CFG: c_int = 0x0032_0002;
-    const MPP_ENC_SET_IDR_FRAME: c_int = 0x0032_000b;
-    const MPP_ENC_GET_HDR_SYNC: c_int = 0x0032_000c;
-    // MppBufferType::MPP_BUFFER_TYPE_EXT_DMA = 2 (0 = NORMAL, 1 = ION, 2 = EXT_DMA, 3 = DRM).
-    const MPP_BUFFER_TYPE_EXT_DMA: c_int = 2;
     /// Backing buffer size for synchronous SPS/PPS retrieval via `MPP_ENC_GET_HDR_SYNC`.
     const HDR_SYNC_BUF_BYTES: usize = 4096;
 
@@ -142,6 +160,7 @@ mod imp {
         pub enqueue: Option<unsafe extern "C" fn(MppCtx, c_int, *mut c_void) -> c_int>,
         pub reset: Option<unsafe extern "C" fn(MppCtx) -> c_int>,
         pub control: Option<unsafe extern "C" fn(MppCtx, c_int, *mut c_void) -> c_int>,
+        pub reserv: [u32; 16],
     }
 
     #[link(name = "rockchip_mpp")]
@@ -162,11 +181,12 @@ mod imp {
 
         fn mpp_packet_init(pkt: *mut MppPacket, data: *mut c_void, size: usize) -> c_int;
         fn mpp_packet_deinit(pkt: *mut MppPacket) -> c_int;
-        fn mpp_packet_get_data(pkt: MppPacket) -> *mut c_void;
         fn mpp_packet_get_pos(pkt: MppPacket) -> *mut c_void;
         fn mpp_packet_get_length(pkt: MppPacket) -> usize;
         fn mpp_packet_set_length(pkt: MppPacket, size: usize);
-        fn mpp_packet_is_intra(pkt: MppPacket) -> c_int;
+        fn mpp_packet_has_meta(pkt: MppPacket) -> i32;
+        fn mpp_packet_get_meta(pkt: MppPacket) -> MppMeta;
+        fn mpp_meta_get_s32(meta: MppMeta, key: u32, val: *mut i32) -> c_int;
 
         fn mpp_buffer_get_with_tag(
             group: *mut c_void,
@@ -182,7 +202,10 @@ mod imp {
             tag: *const libc::c_char,
             caller: *const libc::c_char,
         ) -> c_int;
-        fn mpp_buffer_get_ptr(buf: MppBuffer) -> *mut c_void;
+        fn mpp_buffer_get_ptr_with_caller(
+            buf: MppBuffer,
+            caller: *const libc::c_char,
+        ) -> *mut c_void;
         fn mpp_buffer_put_with_caller(buf: MppBuffer, caller: *const libc::c_char) -> c_int;
 
         fn mpp_enc_cfg_init(cfg: *mut MppEncCfg) -> c_int;
@@ -428,7 +451,14 @@ mod imp {
                     ));
                 }
 
-                let is_intra = mpp_packet_is_intra(packet) != 0 || force_idr;
+                let mut meta_intra: i32 = 0;
+                if mpp_packet_has_meta(packet) != 0 {
+                    let meta = mpp_packet_get_meta(packet);
+                    if !meta.is_null() {
+                        let _ = mpp_meta_get_s32(meta, KEY_OUTPUT_INTRA, &mut meta_intra);
+                    }
+                }
+                let is_intra = meta_intra != 0 || force_idr;
                 let mut out = Vec::new();
                 if is_intra {
                     // Allocate a backing buffer and wrap it in a proper `MppPacket` handle,
@@ -456,7 +486,7 @@ mod imp {
                     }
                 }
 
-                let dptr = mpp_packet_get_data(packet).cast::<u8>();
+                let dptr = mpp_packet_get_pos(packet).cast::<u8>();
                 let dlen = mpp_packet_get_length(packet);
                 if !dptr.is_null() && dlen > 0 {
                     out.extend_from_slice(std::slice::from_raw_parts(dptr, dlen));
@@ -529,10 +559,10 @@ mod imp {
             }
 
             let pack_res = unsafe {
-                let dst = mpp_buffer_get_ptr(buf).cast::<u8>();
+                let dst = mpp_buffer_get_ptr_with_caller(buf, tag.as_ptr()).cast::<u8>();
                 if dst.is_null() {
                     Err(HardwareError::Io(
-                        "mpp_buffer_get_ptr returned null".to_string(),
+                        "mpp_buffer_get_ptr_with_caller returned null".to_string(),
                     ))
                 } else {
                     let dst_slice = std::slice::from_raw_parts_mut(dst, aligned_size);
@@ -733,5 +763,18 @@ mod tests {
         assert_eq!(clamp_bitrate_kbps(10), MIN_BITRATE_KBPS);
         assert_eq!(clamp_bitrate_kbps(u32::MAX), MAX_BITRATE_KBPS);
         assert!(i32::try_from(clamp_bitrate_kbps(u32::MAX) * 1000).is_ok());
+    }
+
+    #[test]
+    fn upstream_mpp_abi_constants_match_headers() {
+        assert_eq!(MPP_CTX_ENC, 1);
+        assert_eq!(MPP_VIDEO_CODING_AVC, 7);
+        assert_eq!(MPP_FMT_YUV420SP, 0);
+        assert_eq!(MPP_ENC_SET_CFG, 0x0032_0001);
+        assert_eq!(MPP_ENC_GET_CFG, 0x0032_0002);
+        assert_eq!(MPP_ENC_SET_IDR_FRAME, 0x0032_0009);
+        assert_eq!(MPP_ENC_GET_HDR_SYNC, 0x0032_000d);
+        assert_eq!(MPP_BUFFER_TYPE_EXT_DMA, 2);
+        assert_eq!(KEY_OUTPUT_INTRA, u32::from_be_bytes(*b"oidr"));
     }
 }
