@@ -33,7 +33,11 @@ export function stageInput(stage: HTMLElement, state: () => StageState) {
       e.clientX < r.left || e.clientX > r.right || e.clientY < r.top || e.clientY > r.bottom
     if (outside && !(activeDrag && (e.type === 'pointerup' || (e.type === 'pointermove' && e.buttons !== 0))))
       return
-    if (e.type === 'pointerdown' && pointerId !== undefined) activeDrags.add(pointerId)
+    if (pointerId !== undefined) {
+      if (e.type === 'pointerdown' || (e.type === 'pointermove' && e.buttons !== 0))
+        activeDrags.add(pointerId)
+      else if (e.type === 'pointermove' && e.buttons === 0) activeDrags.delete(pointerId)
+    }
     s.control.pointer(mouseMessage(e, r, s.relative, wheel))
   }
   stage.addEventListener(
