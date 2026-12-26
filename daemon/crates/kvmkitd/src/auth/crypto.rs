@@ -77,6 +77,9 @@ impl Password {
     }
 
     pub fn verify(&self, password: &str) -> Result<bool, AuthError> {
+        if password.is_empty() {
+            return Ok(false);
+        }
         let mut candidate = Zeroizing::new([0; 32]);
         kdf()
             .hash_password_into(password.as_bytes(), &self.salt, &mut *candidate)
@@ -138,4 +141,17 @@ pub(super) fn verify_step(seed: &[u8], code: &str, unix_secs: i64) -> Option<u64
         }
     }
     matched
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn empty_password_is_rejected_even_with_a_matching_digest() {
+        let salt = [1; 16];
+        let mut digest = [0; 32];
+        kdf().hash_password_into(b"", &salt, &mut digest).unwrap();
+        assert!(!Password { salt, digest }.verify("").unwrap());
+    }
 }

@@ -7,11 +7,17 @@
 //! `kvmkitd` is running and reachable over `--socket`, immediately notifies it to reload
 //! credentials and revoke invalidated sessions/tokens.
 
+use std::cell::UnsafeCell;
 use std::fs::{File, OpenOptions};
 use std::io::{self, BufRead, Read, Write};
+use std::mem::MaybeUninit;
 use std::os::fd::AsRawFd;
 use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
+use std::sync::{
+    Mutex, MutexGuard,
+    atomic::{AtomicBool, AtomicI32, Ordering},
+};
 
 use anyhow::{Context, Result, bail};
 use argon2::password_hash::SaltString;
@@ -29,7 +35,7 @@ use rand::rngs::OsRng;
 use sha2::{Digest, Sha256};
 use time::OffsetDateTime;
 use time::format_description::well_known::Rfc3339;
-use zeroize::Zeroizing;
+use zeroize::{Zeroize, Zeroizing};
 
 use crate::client::{NotifyOutcome, notify_daemon_optional};
 
@@ -286,6 +292,7 @@ pub fn hash_password_argon2id(password: &str) -> Result<String> {
 /// Update the Argon2id password hash in `auth_file` atomically.
 pub fn set_password_in_file(auth_file: &Path, password: &str) -> Result<()> {
     let hash = hash_password_argon2id(password)?;
+    let _lock = AuthFileLock::acquire(auth_file)?;
     let mut auth = load_auth_file_or_default(auth_file)?;
     auth.version = 1;
     auth.password_hash = Some(hash);
@@ -310,6 +317,7 @@ pub fn init_totp_in_file(
     OsRng.fill_bytes(raw_secret.as_mut());
     let base32_secret = Zeroizing::new(encode_rfc4648_base32_nopad(raw_secret.as_ref()));
 
+    let _lock = AuthFileLock::acquire(auth_file)?;
     let mut auth = load_auth_file_or_default(auth_file)?;
     auth.version = 1;
     auth.totp_secret_base32 = Some(ZeroizingString(base32_secret.as_str().to_string()));
@@ -326,6 +334,7 @@ pub fn init_totp_in_file(
 
 /// Clear the stored TOTP secret in `auth_file` atomically.
 pub fn disable_totp_in_file(auth_file: &Path) -> Result<()> {
+    let _lock = AuthFileLock::acquire(auth_file)?;
     let mut auth = load_auth_file_required(auth_file)?;
     auth.version = 1;
     auth.totp_secret_base32 = None;
@@ -354,6 +363,7 @@ pub fn create_token_in_file(
         bail!("token label must be at most 128 bytes");
     }
 
+    let _lock = AuthFileLock::acquire(auth_file)?;
     let mut auth = load_auth_file_or_default(auth_file)?;
     auth.version = 1;
 
@@ -420,6 +430,7 @@ pub fn list_tokens_in_file(auth_file: &Path) -> Result<Vec<ApiTokenRecord>> {
 
 /// Remove a token by ID from `auth_file` atomically.
 pub fn revoke_token_in_file(auth_file: &Path, id: &str) -> Result<()> {
+    let _lock = AuthFileLock::acquire(auth_file)?;
     let mut auth = load_auth_file_required(auth_file)?;
     let before = auth.tokens.len();
     auth.tokens.retain(|t| t.id != id);
@@ -427,6 +438,76 @@ pub fn revoke_token_in_file(auth_file: &Path, id: &str) -> Result<()> {
         bail!("API token '{id}' not found");
     }
     write_auth_file_atomic(auth_file, &auth)
+}
+
+fn lock_file_path(auth_file: &Path) -> PathBuf {
+    let parent = match auth_file.parent() {
+        Some(p) if !p.as_os_str().is_empty() => p,
+        _ => Path::new("."),
+    };
+    let file_name = auth_file
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("auth.json");
+    parent.join(format!(".{file_name}.lock"))
+}
+
+struct AuthFileLock {
+    file: File,
+}
+
+impl AuthFileLock {
+    fn acquire(auth_file: &Path) -> Result<Self> {
+        let parent = match auth_file.parent() {
+            Some(p) if !p.as_os_str().is_empty() => p,
+            _ => Path::new("."),
+        };
+        std::fs::create_dir_all(parent)
+            .with_context(|| format!("failed to create directory {}", parent.display()))?;
+
+        let lock_path = lock_file_path(auth_file);
+        let file = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .mode(0o600)
+            .custom_flags(libc::O_NOFOLLOW)
+            .open(&lock_path)
+            .with_context(|| format!("failed to open auth lock file {}", lock_path.display()))?;
+        if !file.metadata()?.is_file() {
+            bail!(
+                "auth lock path {} is not a regular file",
+                lock_path.display()
+            );
+        }
+        if unsafe { libc::fchmod(file.as_raw_fd(), 0o600) } != 0 {
+            return Err(io::Error::last_os_error()).with_context(|| {
+                format!(
+                    "failed to chmod 0600 on auth lock file {}",
+                    lock_path.display()
+                )
+            });
+        }
+        loop {
+            let rc = unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX) };
+            if rc == 0 {
+                break;
+            }
+            let err = io::Error::last_os_error();
+            if err.raw_os_error() == Some(libc::EINTR) {
+                continue;
+            }
+            return Err(err)
+                .with_context(|| format!("failed to acquire flock on {}", lock_path.display()));
+        }
+        Ok(Self { file })
+    }
+}
+
+impl Drop for AuthFileLock {
+    fn drop(&mut self) {
+        let _ = unsafe { libc::flock(self.file.as_raw_fd(), libc::LOCK_UN) };
+    }
 }
 
 /// Load `auth_file` if it exists, or return a fresh v1 `AuthFile` if `NotFound`.
@@ -615,29 +696,128 @@ fn lookup_group_gid(name: &str) -> Option<libc::gid_t> {
     }
 }
 
+struct SavedTermiosSlot(UnsafeCell<MaybeUninit<libc::termios>>);
+
+// SAFETY: Access outside signal handlers is serialized by `ECHO_SLOT_LOCK`, and publication
+// to the async-signal-safe handler is fenced via `SAVED_TTY_VALID` acquire/release ordering.
+unsafe impl Sync for SavedTermiosSlot {}
+
+static ECHO_SLOT_LOCK: Mutex<()> = Mutex::new(());
+static SAVED_TTY_VALID: AtomicBool = AtomicBool::new(false);
+static SAVED_TTY_FD: AtomicI32 = AtomicI32::new(-1);
+static SAVED_TTY_TERMIOS: SavedTermiosSlot =
+    SavedTermiosSlot(UnsafeCell::new(MaybeUninit::uninit()));
+
+/// Async-signal-safe core invoked by `restore_tty_signal_handler`.
+fn restore_saved_termios_from_signal() -> bool {
+    if !SAVED_TTY_VALID.swap(false, Ordering::AcqRel) {
+        return false;
+    }
+    let fd = SAVED_TTY_FD.load(Ordering::Relaxed);
+    if fd < 0 {
+        return false;
+    }
+    // SAFETY: `SAVED_TTY_VALID` release/acquire guarantees `SAVED_TTY_TERMIOS` is initialized
+    // and remains immutable until `TermiosEchoGuard::drop` restores prior signal handlers.
+    // `tcsetattr` is POSIX async-signal-safe.
+    unsafe {
+        let ptr = (*SAVED_TTY_TERMIOS.0.get()).as_ptr();
+        libc::tcsetattr(fd, libc::TCSANOW, ptr) == 0
+    }
+}
+
+extern "C" fn restore_tty_signal_handler(sig: libc::c_int) {
+    let _ = restore_saved_termios_from_signal();
+    // SAFETY: `sigemptyset`, `sigaction`, and `raise` are POSIX async-signal-safe.
+    unsafe {
+        let mut dfl: libc::sigaction = std::mem::zeroed();
+        dfl.sa_sigaction = libc::SIG_DFL;
+        libc::sigemptyset(&mut dfl.sa_mask);
+        dfl.sa_flags = 0;
+        let _ = libc::sigaction(sig, &dfl, std::ptr::null_mut());
+        let _ = libc::raise(sig);
+    }
+}
+
 struct TermiosEchoGuard {
     fd: libc::c_int,
     orig: libc::termios,
+    prev_sigint: libc::sigaction,
+    prev_sigterm: libc::sigaction,
+    _slot_lock: MutexGuard<'static, ()>,
 }
 
 impl TermiosEchoGuard {
     fn disable_echo(fd: libc::c_int) -> io::Result<Self> {
-        let mut orig = std::mem::MaybeUninit::<libc::termios>::zeroed();
+        let slot_lock = ECHO_SLOT_LOCK
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+
+        let mut orig = MaybeUninit::<libc::termios>::zeroed();
         if unsafe { libc::tcgetattr(fd, orig.as_mut_ptr()) } != 0 {
             return Err(io::Error::last_os_error());
         }
         let orig = unsafe { orig.assume_init() };
+
+        // Publish saved fd + termios before installing the signal handlers.
+        unsafe {
+            (*SAVED_TTY_TERMIOS.0.get()).write(orig);
+        }
+        SAVED_TTY_FD.store(fd, Ordering::Relaxed);
+        SAVED_TTY_VALID.store(true, Ordering::Release);
+
+        let mut sa: libc::sigaction = unsafe { std::mem::zeroed() };
+        sa.sa_sigaction = restore_tty_signal_handler as *const () as usize;
+        unsafe {
+            libc::sigemptyset(&mut sa.sa_mask);
+        }
+        sa.sa_flags = 0;
+
+        let mut prev_sigint: libc::sigaction = unsafe { std::mem::zeroed() };
+        if unsafe { libc::sigaction(libc::SIGINT, &sa, &mut prev_sigint) } != 0 {
+            let err = io::Error::last_os_error();
+            SAVED_TTY_VALID.store(false, Ordering::Release);
+            SAVED_TTY_FD.store(-1, Ordering::Relaxed);
+            return Err(err);
+        }
+
+        let mut prev_sigterm: libc::sigaction = unsafe { std::mem::zeroed() };
+        if unsafe { libc::sigaction(libc::SIGTERM, &sa, &mut prev_sigterm) } != 0 {
+            let err = io::Error::last_os_error();
+            let _ = unsafe { libc::sigaction(libc::SIGINT, &prev_sigint, std::ptr::null_mut()) };
+            SAVED_TTY_VALID.store(false, Ordering::Release);
+            SAVED_TTY_FD.store(-1, Ordering::Relaxed);
+            return Err(err);
+        }
+
         let mut modified = orig;
         modified.c_lflag &= !libc::ECHO;
         if unsafe { libc::tcsetattr(fd, libc::TCSANOW, &modified) } != 0 {
-            return Err(io::Error::last_os_error());
+            let err = io::Error::last_os_error();
+            let _ = unsafe { libc::sigaction(libc::SIGTERM, &prev_sigterm, std::ptr::null_mut()) };
+            let _ = unsafe { libc::sigaction(libc::SIGINT, &prev_sigint, std::ptr::null_mut()) };
+            SAVED_TTY_VALID.store(false, Ordering::Release);
+            SAVED_TTY_FD.store(-1, Ordering::Relaxed);
+            return Err(err);
         }
-        Ok(Self { fd, orig })
+
+        Ok(Self {
+            fd,
+            orig,
+            prev_sigint,
+            prev_sigterm,
+            _slot_lock: slot_lock,
+        })
     }
 }
 
 impl Drop for TermiosEchoGuard {
     fn drop(&mut self) {
+        // Restore prior signal handlers first so our handler cannot fire after clearing the slot.
+        let _ = unsafe { libc::sigaction(libc::SIGTERM, &self.prev_sigterm, std::ptr::null_mut()) };
+        let _ = unsafe { libc::sigaction(libc::SIGINT, &self.prev_sigint, std::ptr::null_mut()) };
+        SAVED_TTY_VALID.store(false, Ordering::Release);
+        SAVED_TTY_FD.store(-1, Ordering::Relaxed);
         let _ = unsafe { libc::tcsetattr(self.fd, libc::TCSANOW, &self.orig) };
     }
 }
@@ -683,8 +863,11 @@ fn read_password_from_reader<R: BufRead>(reader: R) -> Result<Zeroizing<String>>
             raw.pop();
         }
     }
-    let text = String::from_utf8(std::mem::take(&mut *raw))
-        .map_err(|_| anyhow::anyhow!("password is not valid UTF-8"))?;
+    let text = String::from_utf8(std::mem::take(&mut *raw)).map_err(|err| {
+        let mut bytes = err.into_bytes();
+        bytes.zeroize();
+        anyhow::anyhow!("password is not valid UTF-8")
+    })?;
     let text = Zeroizing::new(text);
     if text.is_empty() {
         bail!("password must not be empty");
@@ -805,12 +988,20 @@ mod tests {
                 .is_err()
         );
 
-        // No stray temp files remain in the directory.
-        let entries: Vec<_> = std::fs::read_dir(dir.path())
+        // No stray temp files remain in the directory (only auth.json and its flock file).
+        let mut entries: Vec<_> = std::fs::read_dir(dir.path())
             .expect("read dir")
-            .map(|e| e.expect("entry").file_name())
+            .map(|e| e.expect("entry").file_name().to_string_lossy().into_owned())
             .collect();
-        assert_eq!(entries.len(), 1);
+        entries.sort();
+        assert_eq!(entries, vec![".auth.json.lock", "auth.json"]);
+
+        let lock_mode = std::fs::metadata(dir.path().join(".auth.json.lock"))
+            .expect("lock metadata")
+            .permissions()
+            .mode()
+            & 0o7777;
+        assert_eq!(lock_mode, 0o600);
     }
 
     #[test]
@@ -903,5 +1094,120 @@ mod tests {
 
         assert!(load_auth_file_or_default(&link).is_err());
         assert!(set_password_in_file(&link, "test-pass").is_err());
+    }
+
+    #[test]
+    fn concurrent_token_creations_are_serialized_by_flock_without_lost_updates() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let auth_path = dir.path().join("auth.json");
+
+        let mut handles = Vec::new();
+        for idx in 0..6 {
+            let p = auth_path.clone();
+            handles.push(std::thread::spawn(move || {
+                create_token_in_file(&p, &format!("worker-{idx}"), AuthScope::Readonly, Some(7))
+                    .expect("concurrent create_token")
+                    .record
+                    .id
+            }));
+        }
+
+        let mut expected_ids: Vec<String> = handles
+            .into_iter()
+            .map(|h| h.join().expect("thread join"))
+            .collect();
+        expected_ids.sort();
+
+        let mut stored_ids: Vec<String> = list_tokens_in_file(&auth_path)
+            .expect("list tokens")
+            .into_iter()
+            .map(|t| t.id)
+            .collect();
+        stored_ids.sort();
+
+        assert_eq!(stored_ids, expected_ids);
+    }
+
+    #[test]
+    fn termios_echo_guard_installs_signal_handlers_and_restores_echo() {
+        use std::os::fd::{FromRawFd, OwnedFd};
+
+        // Open a POSIX pseudo-terminal pair without touching the user's real TTY.
+        let master_raw = unsafe { libc::posix_openpt(libc::O_RDWR | libc::O_NOCTTY) };
+        if master_raw < 0 {
+            return;
+        }
+        let master = unsafe { OwnedFd::from_raw_fd(master_raw) };
+        assert_eq!(unsafe { libc::grantpt(master.as_raw_fd()) }, 0);
+        assert_eq!(unsafe { libc::unlockpt(master.as_raw_fd()) }, 0);
+        let slave_name_ptr = unsafe { libc::ptsname(master.as_raw_fd()) };
+        assert!(!slave_name_ptr.is_null());
+        let slave_raw = unsafe { libc::open(slave_name_ptr, libc::O_RDWR | libc::O_NOCTTY) };
+        assert!(slave_raw >= 0);
+        let slave = unsafe { OwnedFd::from_raw_fd(slave_raw) };
+
+        let get_echo = |fd: libc::c_int| -> bool {
+            let mut t = MaybeUninit::<libc::termios>::zeroed();
+            assert_eq!(unsafe { libc::tcgetattr(fd, t.as_mut_ptr()) }, 0);
+            let t = unsafe { t.assume_init() };
+            (t.c_lflag & libc::ECHO) != 0
+        };
+
+        // Ensure ECHO starts enabled on the PTY slave.
+        {
+            let mut t = MaybeUninit::<libc::termios>::zeroed();
+            assert_eq!(
+                unsafe { libc::tcgetattr(slave.as_raw_fd(), t.as_mut_ptr()) },
+                0
+            );
+            let mut t = unsafe { t.assume_init() };
+            t.c_lflag |= libc::ECHO;
+            assert_eq!(
+                unsafe { libc::tcsetattr(slave.as_raw_fd(), libc::TCSANOW, &t) },
+                0
+            );
+        }
+        assert!(get_echo(slave.as_raw_fd()));
+
+        let mut before_sigint: libc::sigaction = unsafe { std::mem::zeroed() };
+        assert_eq!(
+            unsafe { libc::sigaction(libc::SIGINT, std::ptr::null(), &mut before_sigint) },
+            0
+        );
+
+        {
+            let _guard = TermiosEchoGuard::disable_echo(slave.as_raw_fd()).expect("disable echo");
+            assert!(!get_echo(slave.as_raw_fd()));
+
+            // Verify SIGINT and SIGTERM handlers point to our async-signal-safe restorer.
+            let expected_fn = restore_tty_signal_handler as *const () as usize;
+            let mut cur_int: libc::sigaction = unsafe { std::mem::zeroed() };
+            let mut cur_term: libc::sigaction = unsafe { std::mem::zeroed() };
+            assert_eq!(
+                unsafe { libc::sigaction(libc::SIGINT, std::ptr::null(), &mut cur_int) },
+                0
+            );
+            assert_eq!(
+                unsafe { libc::sigaction(libc::SIGTERM, std::ptr::null(), &mut cur_term) },
+                0
+            );
+            assert_eq!(cur_int.sa_sigaction, expected_fn);
+            assert_eq!(cur_term.sa_sigaction, expected_fn);
+
+            // Simulate the async-signal-safe restoration path directly without terminating the test runner.
+            assert!(restore_saved_termios_from_signal());
+            assert!(get_echo(slave.as_raw_fd()));
+            // Second call is an idempotent no-op.
+            assert!(!restore_saved_termios_from_signal());
+        }
+
+        // After guard drop, previous SIGINT handler is restored and ECHO remains enabled.
+        let mut after_sigint: libc::sigaction = unsafe { std::mem::zeroed() };
+        assert_eq!(
+            unsafe { libc::sigaction(libc::SIGINT, std::ptr::null(), &mut after_sigint) },
+            0
+        );
+        assert_eq!(after_sigint.sa_sigaction, before_sigint.sa_sigaction);
+        assert!(get_echo(slave.as_raw_fd()));
     }
 }

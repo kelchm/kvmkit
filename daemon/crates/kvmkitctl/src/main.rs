@@ -340,16 +340,39 @@ fn read_bounded_utf8<R: Read>(reader: R) -> Result<Zeroizing<String>> {
     if raw.is_empty() {
         bail!("input text is empty");
     }
-    let text = String::from_utf8(std::mem::take(&mut *raw))
-        .map_err(|_| anyhow::anyhow!("input text is not valid UTF-8"))?;
+    let text = String::from_utf8(std::mem::take(&mut *raw)).map_err(|err| {
+        let mut bytes = err.into_bytes();
+        bytes.zeroize();
+        anyhow::anyhow!("input text is not valid UTF-8")
+    })?;
     Ok(Zeroizing::new(text))
 }
 
 fn write_snapshot_bytes(output: Option<&Path>, png_bytes: &[u8]) -> Result<()> {
     match output {
         Some(path) => {
-            std::fs::write(path, png_bytes)
+            let mut opts = std::fs::OpenOptions::new();
+            opts.write(true).create(true).truncate(true);
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::OpenOptionsExt;
+                opts.mode(0o600);
+            }
+            let mut file = opts
+                .open(path)
+                .with_context(|| format!("failed to open snapshot output {}", path.display()))?;
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                file.set_permissions(std::fs::Permissions::from_mode(0o600))
+                    .with_context(|| {
+                        format!("failed to set 0600 permissions on {}", path.display())
+                    })?;
+            }
+            file.write_all(png_bytes)
                 .with_context(|| format!("failed to write snapshot to {}", path.display()))?;
+            file.flush()
+                .with_context(|| format!("failed to flush snapshot to {}", path.display()))?;
             eprintln!("Wrote {} bytes to {}.", png_bytes.len(), path.display());
             Ok(())
         }
@@ -503,6 +526,26 @@ mod tests {
         let over = vec![b'a'; MAX_TYPE_TEXT_BYTES + 1];
         assert!(read_bounded_utf8(io::Cursor::new(over)).is_err());
         assert!(read_bounded_utf8(io::Cursor::new(Vec::<u8>::new())).is_err());
+        assert!(read_bounded_utf8(io::Cursor::new(vec![0xff, 0xfe, 0xfd])).is_err());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn write_snapshot_bytes_creates_0600_file() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("snap.png");
+        let payload = b"\x89PNG\r\n\x1a\nsecret-screen";
+        write_snapshot_bytes(Some(&path), payload).expect("write snapshot");
+
+        let mode = std::fs::metadata(&path)
+            .expect("metadata")
+            .permissions()
+            .mode()
+            & 0o7777;
+        assert_eq!(mode, 0o600);
+        assert_eq!(std::fs::read(&path).expect("read"), payload);
     }
 
     #[tokio::test]

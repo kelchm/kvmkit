@@ -47,7 +47,11 @@ impl MockHidSink {
         self.closed.load(Relaxed)
     }
 
-    fn record(&self, report: Report) -> Result<(), HardwareError> {
+    fn record(&self, report: Report, timeout: Duration) -> Result<(), HardwareError> {
+        if timeout.is_zero() {
+            self.stalls.fetch_add(1, Relaxed);
+            return Err(HardwareError::HidTimeout);
+        }
         if self.handles_closed() || self.disconnected.load(Relaxed) {
             return Err(HardwareError::HidDisconnected);
         }
@@ -66,14 +70,26 @@ impl MockHidSink {
 
 #[async_trait]
 impl HidSink for MockHidSink {
-    async fn write_keyboard(&self, report: [u8; 8], _: Duration) -> Result<(), HardwareError> {
-        self.record(Report::Keyboard(report))
+    async fn write_keyboard(
+        &self,
+        report: [u8; 8],
+        timeout: Duration,
+    ) -> Result<(), HardwareError> {
+        self.record(Report::Keyboard(report), timeout)
     }
-    async fn write_abs_mouse(&self, report: [u8; 6], _: Duration) -> Result<(), HardwareError> {
-        self.record(Report::Absolute(report))
+    async fn write_abs_mouse(
+        &self,
+        report: [u8; 6],
+        timeout: Duration,
+    ) -> Result<(), HardwareError> {
+        self.record(Report::Absolute(report), timeout)
     }
-    async fn write_rel_mouse(&self, report: [u8; 4], _: Duration) -> Result<(), HardwareError> {
-        self.record(Report::Relative(report))
+    async fn write_rel_mouse(
+        &self,
+        report: [u8; 4],
+        timeout: Duration,
+    ) -> Result<(), HardwareError> {
+        self.record(Report::Relative(report), timeout)
     }
     async fn close_handles(&self) -> Result<(), HardwareError> {
         self.closed.store(true, Relaxed);

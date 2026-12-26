@@ -51,6 +51,7 @@ pub const SESSION_COOKIE_NAME: &str = "kvmkit_session";
 pub const CSRF_HEADER_NAME: &str = "x-kvmkit-request";
 const MAX_AUDIT_ENTRIES: usize = 50;
 const MAX_JSON_BODY_BYTES: usize = 128 * 1024;
+const MAX_PASTE_DELAY_MS: u64 = 10_000;
 
 /// Strict zero-external-origin Content Security Policy.
 pub const STRICT_CSP: &str = "default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self' blob: data:; connect-src 'self'; worker-src 'self'; media-src 'self' blob:; frame-ancestors 'none'; base-uri 'none'; form-action 'self'; object-src 'none'";
@@ -244,17 +245,17 @@ impl AppState {
             switch: self.switch.state(),
             hid: self.hid.status(),
             media,
-            os: self.read_os_status(),
+            os: self.read_os_status().await,
             viewers_direct: self.limiter.viewers_direct(),
             viewers_webrtc: self.limiter.viewers_webrtc(),
             audit_log,
         }
     }
 
-    pub fn metrics_snapshot(&self) -> MetricsSnapshot {
+    pub async fn metrics_snapshot(&self) -> MetricsSnapshot {
         let video = self.capture.status();
         let hid = self.hid.status();
-        let os = self.read_os_status();
+        let os = self.read_os_status().await;
         let os_slot = match os.active_slot.as_str() {
             "A" => Some(OsSlot::A),
             "B" => Some(OsSlot::B),
@@ -283,7 +284,7 @@ impl AppState {
             hid_write_stalls_total: hid.write_stalls_total,
             os_slot,
             os_committed: os.committed,
-            verity_errors_total: 0,
+            verity_errors_total: u64::from(os.dm_verity == "corrupted"),
             tls_cert_expiry_seconds: tls_remaining_secs,
             host_mem_used_bytes: os.mem_used_mib * 1024 * 1024,
             host_mem_total_bytes: os.mem_total_mib * 1024 * 1024,
@@ -294,65 +295,39 @@ impl AppState {
         }
     }
 
-    fn read_os_status(&self) -> OsStatus {
-        let active_slot = std::fs::read_to_string(self.config.boot_state_dir.join("active-slot"))
-            .ok()
-            .map(|s| s.trim().to_ascii_uppercase())
-            .filter(|s| s == "A" || s == "B")
-            .unwrap_or_else(|| {
-                if self.config.mock_mode {
-                    "A".to_string()
-                } else {
-                    "unknown".to_string()
-                }
-            });
+    async fn read_os_status(&self) -> OsStatus {
+        let boot_state_dir = self.config.boot_state_dir.clone();
+        let mock_mode = self.config.mock_mode;
+        let tls_expiry_rfc3339 = self.tls.as_ref().and_then(|t| t.cert_expiry_rfc3339());
+        let tls_fallback = tls_expiry_rfc3339.clone();
 
-        let committed = std::fs::read_to_string(self.config.boot_state_dir.join("committed"))
-            .ok()
-            .map(|s| matches!(s.trim(), "1" | "true" | "yes"))
-            .unwrap_or(self.config.mock_mode);
-
-        let verity_active = self.config.boot_state_dir.join("verity-roothash").is_file();
-
-        let (mem_used_mib, mem_total_mib) =
-            read_meminfo_mib().unwrap_or(if self.config.mock_mode {
-                (184, 987)
+        tokio::task::spawn_blocking(move || {
+            read_os_status_blocking(&boot_state_dir, mock_mode, tls_expiry_rfc3339)
+        })
+        .await
+        .unwrap_or_else(|_| OsStatus {
+            build_id: env!("CARGO_PKG_VERSION").to_string(),
+            kernel_release: if mock_mode {
+                "mock".to_string()
             } else {
-                (0, 0)
-            });
-        let soc_temp_mc = read_soc_temp_mc().or(if self.config.mock_mode {
-            Some(48_200)
-        } else {
-            None
-        });
-        let (build_id, kernel_release) = read_os_release().unwrap_or_else(|| {
-            (
-                env!("CARGO_PKG_VERSION").to_string(),
-                if self.config.mock_mode {
-                    "mock".to_string()
-                } else {
-                    "unknown".to_string()
-                },
-            )
-        });
-
-        OsStatus {
-            build_id,
-            kernel_release,
-            active_slot,
-            committed,
-            dm_verity: if verity_active {
-                "verified".to_string()
-            } else if self.config.mock_mode {
+                "unknown".to_string()
+            },
+            active_slot: if mock_mode {
+                "A".to_string()
+            } else {
+                "unknown".to_string()
+            },
+            committed: mock_mode,
+            dm_verity: if mock_mode {
                 "mock".to_string()
             } else {
                 "unverified".to_string()
             },
-            soc_temp_mc,
-            mem_used_mib,
-            mem_total_mib,
-            tls_expiry_rfc3339: self.tls.as_ref().and_then(|t| t.cert_expiry_rfc3339()),
-        }
+            soc_temp_mc: None,
+            mem_used_mib: 0,
+            mem_total_mib: 0,
+            tls_expiry_rfc3339: tls_fallback,
+        })
     }
 
     fn listener_scheme(&self) -> &'static str {
@@ -361,6 +336,63 @@ impl AppState {
         } else {
             "https"
         }
+    }
+}
+
+fn read_os_status_blocking(
+    boot_state_dir: &std::path::Path,
+    mock_mode: bool,
+    tls_expiry_rfc3339: Option<String>,
+) -> OsStatus {
+    let active_slot = std::fs::read_to_string(boot_state_dir.join("active-slot"))
+        .ok()
+        .map(|s| s.trim().to_ascii_uppercase())
+        .filter(|s| s == "A" || s == "B")
+        .unwrap_or_else(|| {
+            if mock_mode {
+                "A".to_string()
+            } else {
+                "unknown".to_string()
+            }
+        });
+
+    let committed = std::fs::read_to_string(boot_state_dir.join("committed"))
+        .ok()
+        .map(|s| matches!(s.trim(), "1" | "true" | "yes"))
+        .unwrap_or(mock_mode);
+
+    let verity_active = boot_state_dir.join("verity-roothash").is_file();
+
+    let (mem_used_mib, mem_total_mib) =
+        read_meminfo_mib().unwrap_or(if mock_mode { (184, 987) } else { (0, 0) });
+    let soc_temp_mc = read_soc_temp_mc().or(if mock_mode { Some(48_200) } else { None });
+    let (build_id, kernel_release) = read_os_release().unwrap_or_else(|| {
+        (
+            env!("CARGO_PKG_VERSION").to_string(),
+            if mock_mode {
+                "mock".to_string()
+            } else {
+                "unknown".to_string()
+            },
+        )
+    });
+
+    OsStatus {
+        build_id,
+        kernel_release,
+        active_slot,
+        committed,
+        dm_verity: if verity_active {
+            "verified".to_string()
+        } else if mock_mode {
+            "mock".to_string()
+        } else {
+            "unverified".to_string()
+        },
+        soc_temp_mc,
+        mem_used_mib,
+        mem_total_mib,
+        tls_expiry_rfc3339,
     }
 }
 
@@ -548,16 +580,19 @@ impl IpcHandler for AppState {
                 }
                 Err(e) => ipc_hw_err(e),
             },
-            IpcRequest::CancelJob => match self.hid.cancel_job().await {
-                Ok(()) => {
-                    self.record_audit("CLI cancelled active HID job");
-                    IpcResponse::Ok {
-                        message: Some("Job cancelled".to_string()),
-                        data: None,
+            IpcRequest::CancelJob => {
+                self.switch.cancel_active();
+                match self.hid.cancel_job().await {
+                    Ok(()) => {
+                        self.record_audit("CLI cancelled active HID job");
+                        IpcResponse::Ok {
+                            message: Some("Job cancelled".to_string()),
+                            data: None,
+                        }
                     }
+                    Err(e) => ipc_hw_err(e),
                 }
-                Err(e) => ipc_hw_err(e),
-            },
+            }
             IpcRequest::ReleaseAll => match self.hid.release_all().await {
                 Ok(()) => {
                     self.record_audit("CLI released all HID keys");
@@ -1355,6 +1390,13 @@ async fn handle_hid_paste(
         Ok(v) => v,
         Err(resp) => return resp,
     };
+    if body.delay_ms > MAX_PASTE_DELAY_MS {
+        return json_error(
+            StatusCode::BAD_REQUEST,
+            "invalid_argument",
+            format!("delay_ms must be <= {MAX_PASTE_DELAY_MS}"),
+        );
+    }
     let char_count = body.text.chars().count();
     match state
         .hid
@@ -1441,6 +1483,7 @@ async fn handle_hid_cancel_job(
         Ok(v) => v,
         Err(resp) => return resp,
     };
+    state.switch.cancel_active();
     match state.hid.cancel_job().await {
         Ok(()) => {
             state.record_audit(format!(
@@ -1952,5 +1995,58 @@ mod tests {
             HeaderValue::from_static("same-origin"),
         );
         assert!(check_browser_csrf(&h, &uri, "https").is_ok());
+    }
+
+    #[tokio::test]
+    async fn post_hid_paste_rejects_excessive_delay_ms() {
+        use tower::ServiceExt;
+
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let mut cfg = DaemonConfig {
+            mock_mode: true,
+            insecure_http: true,
+            listen_addr: "127.0.0.1:0".parse().unwrap(),
+            metrics_listen_addr: None,
+            webrtc_udp_port: 0,
+            state_dir: tmp.path().join("state"),
+            ipc_socket_path: None,
+            ..DaemonConfig::default()
+        };
+        cfg.auth.enforce_file_permissions = false;
+        cfg.auth.auth_file = tmp.path().join("auth.json");
+        cfg.auth.totp_state_file = tmp.path().join("state/totp-state.json");
+        cfg.media.directory = tmp.path().join("media");
+        std::fs::create_dir_all(&cfg.media.directory).unwrap();
+        std::fs::create_dir_all(&cfg.state_dir).unwrap();
+
+        let server = crate::start_server(cfg, Some("test-pass".to_string()))
+            .await
+            .expect("start server");
+        let (cookie, _ident) = server
+            .state
+            .auth
+            .login("127.0.0.1".parse().unwrap(), "test-pass", None)
+            .await
+            .expect("login");
+
+        let app = build_router(Arc::clone(&server.state));
+        let req = Request::builder()
+            .method(Method::POST)
+            .uri("/api/hid/paste")
+            .header(HOST, "127.0.0.1:8080")
+            .header(ORIGIN, "http://127.0.0.1:8080")
+            .header(CSRF_HEADER_NAME, "1")
+            .header(COOKIE, format!("{SESSION_COOKIE_NAME}={cookie}"))
+            .header(CONTENT_TYPE, "application/json")
+            .body(Body::from(r#"{"text":"hi","delay_ms":10001}"#))
+            .unwrap();
+        let resp = app.oneshot(req).await.unwrap();
+        assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
+
+        // Verify async metrics_snapshot completes cleanly via spawn_blocking.
+        let snap = server.state.metrics_snapshot().await;
+        assert_eq!(snap.verity_errors_total, 0);
+
+        server.shutdown().await;
     }
 }

@@ -18,8 +18,13 @@ pub struct SwitchCoordinator {
     cfg: SwitchConfig,
     hid: Arc<HidEngine>,
     capture: Arc<dyn CaptureSource>,
-    state: Mutex<SwitchState>,
+    current: Mutex<Current>,
     changes: broadcast::Sender<()>,
+}
+
+struct Current {
+    state: SwitchState,
+    active: Option<CancellationToken>,
 }
 
 impl SwitchCoordinator {
@@ -37,14 +42,24 @@ impl SwitchCoordinator {
             cfg,
             hid,
             capture,
-            state: Mutex::new(state),
+            current: Mutex::new(Current {
+                state,
+                active: None,
+            }),
             changes: broadcast::channel(16).0,
         }
     }
 
     pub fn state(&self) -> SwitchState {
-        self.state.lock().unwrap().clone()
+        self.current.lock().unwrap().state.clone()
     }
+
+    pub fn cancel_active(&self) {
+        if let Some(cancel) = &self.current.lock().unwrap().active {
+            cancel.cancel();
+        }
+    }
+
     pub fn ports(&self) -> &[SwitchPortConfig] {
         &self.cfg.ports
     }
@@ -53,7 +68,11 @@ impl SwitchCoordinator {
     }
 
     fn publish(&self, state: SwitchState) {
-        *self.state.lock().unwrap() = state;
+        let mut current = self.current.lock().unwrap();
+        if state.pending_port.is_none() {
+            current.active = None;
+        }
+        current.state = state;
         let _ = self.changes.send(());
     }
 
@@ -83,11 +102,14 @@ impl SwitchCoordinator {
             .iter()
             .find(|p| p.port == port && port != 0)
             .ok_or_else(|| HardwareError::InvalidArgument("unknown switch port".into()))?;
+        let cancel = principal_cancel.child_token();
         let mut pending = {
-            let mut state = self.state.lock().unwrap();
-            if state.pending_port.is_some() {
+            let mut current = self.current.lock().unwrap();
+            if current.active.is_some() {
                 return Err(HardwareError::Conflict("port switch in progress".into()));
             }
+            current.active = Some(cancel.clone());
+            let state = &mut current.state;
             let before = state.clone();
             state.pending_port = Some(port);
             state.evidence = SwitchEvidence::Sending;
@@ -109,7 +131,7 @@ impl SwitchCoordinator {
                 &keys,
                 Duration::from_millis(self.cfg.key_hold_ms),
                 Duration::from_millis(self.cfg.inter_key_ms),
-                principal_cancel.clone(),
+                cancel.clone(),
             )
             .await?;
 
@@ -126,12 +148,20 @@ impl SwitchCoordinator {
             ..state.clone()
         });
 
-        self.capture.notify_port_switch(port).await?;
+        // Dropping the request during simulated HDMI blanking must not
+        // interrupt the transition before the capture source relocks.
+        let capture = self.capture.clone();
+        let transition = tokio::spawn(async move { capture.notify_port_switch(port).await });
+        tokio::select! {
+            biased;
+            _ = cancel.cancelled() => return Err(HardwareError::Conflict("switch cancelled".into())),
+            result = transition => result.map_err(|_| HardwareError::Io("capture transition interrupted".into()))??,
+        }
         let (evidence, detail) = observe(
             events,
             before,
             Duration::from_millis(self.cfg.observe_timeout_ms),
-            principal_cancel,
+            cancel,
         )
         .await?;
         state.evidence = evidence;
@@ -162,7 +192,7 @@ async fn observe(
     mut events: broadcast::Receiver<CaptureEvent>,
     before: VideoStatus,
     timeout: Duration,
-    principal_cancel: CancellationToken,
+    cancel: CancellationToken,
 ) -> Result<(SwitchEvidence, &'static str), HardwareError> {
     use SwitchEvidence::*;
     let mut lost = false;
@@ -170,7 +200,7 @@ async fn observe(
     loop {
         let event = tokio::select! {
             biased;
-            _ = principal_cancel.cancelled() => return Err(HardwareError::Conflict("principal revoked".into())),
+            _ = cancel.cancelled() => return Err(HardwareError::Conflict("switch cancelled".into())),
             _ = tokio::time::sleep_until(deadline) => {
                 return Ok(if lost || !before.signal { (Timeout, "No HDMI signal") }
                     else { (NoTransitionObserved, "No HDMI transition observed") });
@@ -243,10 +273,10 @@ mod tests {
         assert!(changes.len() >= 3);
         changes.try_recv().unwrap();
         let reports = sink.reports();
-        assert_eq!(reports[3], Report::Keyboard([1, 0, 0, 0, 0, 0, 0, 0]));
-        assert_eq!(reports[4], Report::Keyboard([0; 8]));
-        assert_eq!(reports[5], reports[3]);
-        assert_eq!(reports[7], Report::Keyboard([0, 0, 33, 0, 0, 0, 0, 0]));
+        assert_eq!(reports[2], Report::Keyboard([1, 0, 0, 0, 0, 0, 0, 0]));
+        assert_eq!(reports[3], Report::Keyboard([0; 8]));
+        assert_eq!(reports[4], reports[2]);
+        assert_eq!(reports[6], Report::Keyboard([0, 0, 33, 0, 0, 0, 0, 0]));
         assert_eq!(
             switch.request_port(2, "one").await.unwrap().evidence,
             SwitchEvidence::VideoChanged
@@ -357,6 +387,58 @@ mod tests {
         assert_eq!(state.pending_port, None);
         assert_eq!(state.last_requested_port, Some(1));
         assert_eq!(state.evidence, SwitchEvidence::Idle);
+    }
+
+    #[tokio::test]
+    async fn cancellation_stops_observation_without_revoking_the_principal() {
+        let (mut switch, _) = setup();
+        switch.cfg.observe_timeout_ms = 60_000;
+        let principal = CancellationToken::new();
+        let mut changes = switch.subscribe_changes();
+        let mut request =
+            std::pin::pin!(switch.request_port_with_cancel(1, "one", principal.clone()));
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while switch.state().evidence != SwitchEvidence::WatchingVideo {
+                tokio::select! {
+                    result = &mut request => panic!("observation ended early: {result:?}"),
+                    _ = changes.recv() => (),
+                }
+            }
+            switch.cancel_active();
+            assert!(matches!(request.await, Err(HardwareError::Conflict(_))));
+        })
+        .await
+        .expect("switch ignored cancellation");
+        assert!(!principal.is_cancelled());
+        assert_eq!(switch.state().pending_port, None);
+        assert_eq!(switch.state().last_requested_port, Some(1));
+        switch
+            .request_port_with_cancel(2, "one", principal)
+            .await
+            .unwrap();
+    }
+
+    #[tokio::test]
+    async fn dropping_request_during_blanking_still_restores_signal() {
+        let (switch, _) = setup();
+        let mut events = switch.capture.subscribe_events();
+        tokio::time::timeout(Duration::from_secs(2), async {
+            {
+                let mut request = std::pin::pin!(switch.request_port(2, "one"));
+                tokio::select! {
+                    result = &mut request => panic!("transition ended early: {result:?}"),
+                    event = events.recv() => assert!(matches!(event, Ok(CaptureEvent::SignalLost))),
+                }
+            }
+            assert_eq!(switch.state().pending_port, None);
+            assert!(matches!(
+                events.recv().await,
+                Ok(CaptureEvent::SignalLocked { .. })
+            ));
+            assert!(switch.capture.status().signal);
+        })
+        .await
+        .expect("capture did not relock after the request was dropped");
     }
 
     #[tokio::test]

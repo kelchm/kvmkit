@@ -155,30 +155,38 @@ impl LinuxHidSink {
         report: [u8; N],
         timeout: Duration,
     ) -> Result<()> {
-        let sink = self.clone();
         let deadline = Instant::now() + timeout.min(REPORT_TIMEOUT);
-        // Transfer ownership of the descriptor lock to the worker before
-        // scheduling it. Dropping a queued write must not let a newer neutral
-        // overtake it and then leave the old key asserted.
-        let mut devices = sink.devices.clone().lock_owned().await;
-        tokio::task::spawn_blocking(move || {
-            // One missing endpoint must not suppress releases on the others.
-            let device = match &mut devices[index] {
-                Some(device) => device,
-                slot => slot.insert(Device::open(&sink.paths[index]).map_err(io_error)?),
-            };
-            let result = device.send(&report, deadline);
-            match result {
-                Err(HardwareError::HidTimeout) => {
-                    sink.stalls.fetch_add(1, Relaxed);
+        // Cover both lock contention and the blocking pool queue with the
+        // same deadline as the syscall. Count each timed-out report once.
+        let result = tokio::time::timeout_at(deadline.into(), async {
+            let mut devices = self.devices.clone().lock_owned().await;
+            let paths = self.paths.clone();
+            // The worker keeps the lock if the caller times out or drops.
+            // A newer neutral must never overtake an outstanding key press.
+            tokio::task::spawn_blocking(move || {
+                if Instant::now() >= deadline {
+                    return Err(HardwareError::HidTimeout);
                 }
-                Err(HardwareError::HidDisconnected) => devices[index] = None,
-                _ => (),
-            }
-            result
+                // One missing endpoint must not suppress releases on the others.
+                let device = match &mut devices[index] {
+                    Some(device) => device,
+                    slot => slot.insert(Device::open(&paths[index]).map_err(io_error)?),
+                };
+                let result = device.send(&report, deadline);
+                if matches!(result, Err(HardwareError::HidDisconnected)) {
+                    devices[index] = None;
+                }
+                result
+            })
+            .await
+            .map_err(|_| HardwareError::Io("HID writer interrupted".into()))?
         })
         .await
-        .map_err(|_| HardwareError::Io("HID writer interrupted".into()))?
+        .unwrap_or(Err(HardwareError::HidTimeout));
+        if matches!(result, Err(HardwareError::HidTimeout)) {
+            self.stalls.fetch_add(1, Relaxed);
+        }
+        result
     }
 }
 
@@ -200,11 +208,14 @@ impl HidSink for LinuxHidSink {
     }
 
     async fn reopen_handles(&self, timeout: Duration) -> Result<()> {
-        let start = Instant::now();
+        let deadline = Instant::now() + timeout;
         loop {
             match self.open() {
                 Ok(devices) => {
-                    *self.devices.lock().await = devices.map(Some);
+                    let mut handles = tokio::time::timeout_at(deadline.into(), self.devices.lock())
+                        .await
+                        .map_err(|_| HardwareError::HidTimeout)?;
+                    *handles = devices.map(Some);
                     return Ok(());
                 }
                 Err(err)
@@ -219,7 +230,7 @@ impl HidSink for LinuxHidSink {
                         )
                     ) =>
                 {
-                    let left = timeout.saturating_sub(start.elapsed());
+                    let left = deadline.saturating_duration_since(Instant::now());
                     if left.is_zero() {
                         return Err(io_error(err));
                     }
@@ -287,6 +298,14 @@ mod tests {
         for path in sink.paths.iter() {
             fs::write(path, []).unwrap();
         }
+        let lock = sink.devices.lock().await;
+        assert!(matches!(
+            tokio::time::timeout(Duration::from_secs(1), sink.reopen_handles(Duration::ZERO))
+                .await
+                .expect("reopen ignored lock deadline"),
+            Err(HardwareError::HidTimeout)
+        ));
+        drop(lock);
         sink.reopen_handles(REPORT_TIMEOUT).await.unwrap();
         sink.write_keyboard([5; 8], REPORT_TIMEOUT).await.unwrap();
         sink.write_abs_mouse([6; 6], REPORT_TIMEOUT).await.unwrap();
@@ -315,11 +334,22 @@ mod tests {
         };
         fs::write(&cfg.hid_keyboard, [1; 8]).unwrap();
         fs::write(&cfg.hid_rel_mouse, [1; 4]).unwrap();
+        fs::write(&cfg.hid_abs_mouse, []).unwrap();
+        let sink = Arc::new(LinuxHidSink::new(&cfg));
         let engine = crate::hid::HidEngine::new(
-            Arc::new(LinuxHidSink::new(&cfg)),
+            sink.clone(),
             Arc::new(crate::hid::mock::MockGadgetManager::new()),
             Arc::new(kvmkit_core::traits::SystemClock),
         );
+        let generation = engine.acquire_capture("one", 1).await.unwrap();
+        engine
+            .send_mouse_abs(1, generation, 10, 20, 1, 0)
+            .await
+            .unwrap();
+        sink.close_handles().await.unwrap();
+        fs::remove_file(&cfg.hid_abs_mouse).unwrap();
+        fs::write(&cfg.hid_keyboard, [1; 8]).unwrap();
+        fs::write(&cfg.hid_rel_mouse, [1; 4]).unwrap();
         assert!(matches!(
             engine.release_all().await,
             Err(HardwareError::HidDisconnected)
@@ -327,9 +357,51 @@ mod tests {
         assert!(engine.status().pending_neutral);
         assert_eq!(fs::read(cfg.hid_keyboard).unwrap(), [0; 8]);
         assert_eq!(fs::read(cfg.hid_rel_mouse).unwrap(), [0; 4]);
-        fs::write(cfg.hid_abs_mouse, [1; 6]).unwrap();
+        fs::write(&cfg.hid_abs_mouse, [1; 6]).unwrap();
         engine.acquire_capture("one", 1).await.unwrap();
+        assert_eq!(fs::read(cfg.hid_abs_mouse).unwrap(), [0, 10, 0, 20, 0, 0]);
         assert!(!engine.status().pending_neutral);
+    }
+
+    #[test]
+    fn report_deadline_covers_blocking_queue_and_device_lock() {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .max_blocking_threads(1)
+            .enable_time()
+            .build()
+            .unwrap();
+        runtime.block_on(async {
+            let temp = tempfile::tempdir().unwrap();
+            let cfg = HardwareConfig {
+                hid_keyboard: temp.path().join("keyboard"),
+                gadget_root: temp.path().into(),
+                ..Default::default()
+            };
+            fs::write(&cfg.hid_keyboard, []).unwrap();
+            let sink = LinuxHidSink::new(&cfg);
+            let (resume, wait) = std::sync::mpsc::channel();
+            let blocker = tokio::task::spawn_blocking(move || {
+                wait.recv_timeout(Duration::from_secs(3)).unwrap();
+            });
+            tokio::time::timeout(Duration::from_secs(1), async {
+                // The first write queues behind the blocker and retains the
+                // descriptor lock. The second expires waiting for that lock.
+                for _ in 0..2 {
+                    assert!(matches!(
+                        sink.write_keyboard([1; 8], Duration::from_millis(10)).await,
+                        Err(HardwareError::HidTimeout)
+                    ));
+                    assert!(sink.devices.try_lock().is_err());
+                }
+            })
+            .await
+            .expect("HID writer exceeded its deadline");
+            resume.send(()).unwrap();
+            blocker.await.unwrap();
+            sink.close_handles().await.unwrap();
+            assert!(fs::read(cfg.hid_keyboard).unwrap().is_empty());
+            assert_eq!(sink.write_stalls(), 2);
+        });
     }
 
     #[test]

@@ -18,6 +18,11 @@ pub const ABS_MOUSE_NEUTRAL: [u8; 6] = [0; 6];
 /// Neutral all-zero 4-byte relative mouse report.
 pub const REL_MOUSE_NEUTRAL: [u8; 4] = [0; 4];
 
+/// Release tablet buttons without moving the pointer.
+pub fn abs_mouse_neutral_at(x: u16, y: u16) -> [u8; 6] {
+    encode_abs_mouse(x, y, 0, 0)
+}
+
 /// Encode a 6-byte absolute USB mouse report (`buttons, x_le16, y_le16, wheel`).
 pub fn encode_abs_mouse(x: u16, y: u16, buttons: u8, wheel: i8) -> [u8; 6] {
     let x = x.min(32767);
@@ -252,6 +257,11 @@ mod tests {
 
     #[test]
     fn encodes_abs_and_rel_mouse_reports() {
+        assert_eq!(
+            abs_mouse_neutral_at(0x1234, 0x5678),
+            [0, 0x34, 0x12, 0x78, 0x56, 0]
+        );
+        assert_eq!(abs_mouse_neutral_at(0, 0), ABS_MOUSE_NEUTRAL);
         assert_eq!(
             encode_abs_mouse(32767, 16384, 1, -1),
             [1, 0xff, 0x7f, 0x00, 0x40, 0xff]

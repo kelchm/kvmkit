@@ -94,7 +94,16 @@ impl BitWriter {
     }
 }
 
+/// Normalize a 4:2:0 video dimension to an even integer >= 2 so SPS frame cropping
+/// (`crop_right / 2`, `crop_bottom / 2`) never truncates an odd pixel.
+#[inline]
+fn normalize_even_dim(dim: u16) -> u16 {
+    (dim & !1).max(2)
+}
+
 fn encode_sps(width: u16, height: u16, out: &mut Vec<u8>) {
+    let width = normalize_even_dim(width);
+    let height = normalize_even_dim(height);
     let mb_w = (width as u32).div_ceil(16);
     let mb_h = (height as u32).div_ceil(16);
     let mut w = BitWriter::new(32);
@@ -125,6 +134,8 @@ fn encode_sps(width: u16, height: u16, out: &mut Vec<u8>) {
     // frame_cropping_flag
     let crop_right = (mb_w * 16) - width as u32;
     let crop_bottom = (mb_h * 16) - height as u32;
+    debug_assert_eq!(crop_right % 2, 0);
+    debug_assert_eq!(crop_bottom % 2, 0);
     if crop_right > 0 || crop_bottom > 0 {
         w.write_bit(1);
         w.write_ue(0);
@@ -212,8 +223,8 @@ pub fn mock_port_palette(port: u8) -> ([u8; 3], [u8; 3], [u8; 3]) {
 /// Encode a synthetic test-card RGB buffer as a valid H.264 Annex-B IDR access unit
 /// (SPS + PPS + `I_PCM` IDR slice).
 pub fn encode_test_frame_h264(width: u16, height: u16, port: u8, frame_idx: u32) -> Bytes {
-    let width = width.max(16);
-    let height = height.max(16);
+    let width = normalize_even_dim(width);
+    let height = normalize_even_dim(height);
     let mb_w = (width as usize).div_ceil(16);
     let mb_h = (height as usize).div_ceil(16);
     let (bg, accent, fg) = mock_port_palette(port);
@@ -295,6 +306,8 @@ pub fn encode_test_snapshot_png(
     port: u8,
     frame_idx: u32,
 ) -> Result<Bytes, String> {
+    let width = normalize_even_dim(width);
+    let height = normalize_even_dim(height);
     let w = width as usize;
     let h = height as usize;
     let mb_w = w.div_ceil(16);
@@ -361,6 +374,33 @@ mod tests {
     fn generates_valid_png_snapshot() {
         let data = encode_test_snapshot_png(320, 180, 3, 2).expect("png encode");
         assert_eq!(&data[0..8], b"\x89PNG\r\n\x1a\n");
+    }
+
+    #[test]
+    fn normalizes_odd_and_tiny_dimensions_to_even_minimum_two() {
+        assert_eq!(normalize_even_dim(0), 2);
+        assert_eq!(normalize_even_dim(1), 2);
+        assert_eq!(normalize_even_dim(2), 2);
+        assert_eq!(normalize_even_dim(3), 2);
+        assert_eq!(normalize_even_dim(321), 320);
+        assert_eq!(normalize_even_dim(181), 180);
+
+        // Odd dimensions must produce the exact same SPS/PPS/IDR bitstream as their normalized even dimensions.
+        assert_eq!(
+            encode_test_frame_h264(321, 181, 2, 5),
+            encode_test_frame_h264(320, 180, 2, 5)
+        );
+        assert_eq!(
+            encode_test_frame_h264(0, 1, 1, 0),
+            encode_test_frame_h264(2, 2, 1, 0)
+        );
+
+        let mut sps_odd = Vec::new();
+        let mut sps_even = Vec::new();
+        encode_sps(17, 19, &mut sps_odd);
+        encode_sps(16, 18, &mut sps_even);
+        assert_eq!(sps_odd, sps_even);
+        assert_eq!(&sps_odd[0..5], &[0x00, 0x00, 0x00, 0x01, 0x67]);
     }
 
     #[test]

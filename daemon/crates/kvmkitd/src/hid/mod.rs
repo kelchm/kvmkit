@@ -3,7 +3,7 @@
 //! authorizes I/O. Job timers never hold it, and every wake rechecks ownership.
 #[cfg(target_os = "linux")]
 pub mod linux_gadget;
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", test))]
 pub mod linux_hidg;
 pub mod mock;
 
@@ -15,7 +15,7 @@ use std::{
 
 use kvmkit_core::{
     hid_keymap::{
-        ABS_MOUSE_NEUTRAL, KEYBOARD_NEUTRAL, REL_MOUSE_NEUTRAL, ascii_char_to_hid,
+        KEYBOARD_NEUTRAL, REL_MOUSE_NEUTRAL, abs_mouse_neutral_at, ascii_char_to_hid,
         build_keyboard_report, dom_code_to_hid_usage, encode_abs_mouse, encode_rel_mouse,
         modifier_bit, modifier_names,
     },
@@ -44,6 +44,7 @@ struct State {
     owner_gen: u64,
     lease: Option<(String, u64)>,
     keyboard: Keyboard,
+    last_abs_pos: Option<(u16, u16)>,
     pending_neutral: bool,
     shutting_down: bool,
     last_paste: Option<PasteOutcome>,
@@ -238,18 +239,19 @@ impl HidEngine {
         Ok(gate)
     }
 
-    // Always attempt all three endpoints, even when one is disconnected.
+    // Attempt every applicable endpoint, even when another is disconnected.
     // Mark pending before awaiting so an interrupted release also fails closed.
     async fn neutral(&self) -> Result<()> {
         self.neutral_with_timeout(REPORT_TIMEOUT).await
     }
 
     async fn neutral_with_timeout(&self, per_report: Duration) -> Result<()> {
-        {
+        let last_abs_pos = {
             let mut state = self.state();
             state.keyboard = Keyboard::default();
             state.pending_neutral = true;
-        }
+            state.last_abs_pos
+        };
         let deadline = self.clock.now_monotonic() + per_report * 3;
         let remaining =
             || per_report.min(deadline.saturating_duration_since(self.clock.now_monotonic()));
@@ -257,10 +259,20 @@ impl HidEngine {
             .sink
             .write_keyboard(KEYBOARD_NEUTRAL, remaining())
             .await;
-        let absolute = self
-            .sink
-            .write_abs_mouse(ABS_MOUSE_NEUTRAL, remaining())
-            .await;
+        // There is no position-independent tablet release. Once released,
+        // avoid replaying stale coordinates after relative mouse movement.
+        let absolute = if let Some((x, y)) = last_abs_pos {
+            let result = self
+                .sink
+                .write_abs_mouse(abs_mouse_neutral_at(x, y), remaining())
+                .await;
+            if result.is_ok() {
+                self.state().last_abs_pos = None;
+            }
+            result
+        } else {
+            Ok(())
+        };
         let relative = self
             .sink
             .write_rel_mouse(REL_MOUSE_NEUTRAL, remaining())
@@ -420,6 +432,8 @@ impl HidEngine {
         wheel: i8,
     ) -> Result<()> {
         let _gate = self.interactive(conn_id, generation).await?;
+        // A queued write may still reach the host if the caller drops the future.
+        self.state().last_abs_pos = Some((x, y));
         self.written(
             self.sink
                 .write_abs_mouse(encode_abs_mouse(x, y, buttons, wheel), REPORT_TIMEOUT)
@@ -543,6 +557,11 @@ impl HidEngine {
         principal_cancel: CancellationToken,
     ) -> Result<()> {
         self.state().ensure_running()?;
+        if delay_ms > 10_000 {
+            return Err(HardwareError::InvalidArgument(
+                "paste delay_ms must be <= 10000".into(),
+            ));
+        }
         if text.len() > 16 * 1024 || text.is_empty() {
             return Err(HardwareError::InvalidArgument(
                 "paste requires 1–16384 bytes".into(),
@@ -612,7 +631,11 @@ impl HidEngine {
             )
             .await?;
         tokio::spawn(async move {
-            job.hold(report, Duration::from_secs(duration_secs)).await;
+            if let Err(error) = job.hold(report, Duration::from_secs(duration_secs)).await
+                && !matches!(error, HardwareError::Conflict(_))
+            {
+                tracing::warn!(%error, "BIOS hold failed");
+            }
         });
         Ok(())
     }
@@ -671,7 +694,7 @@ impl HidEngine {
         let recovery = matches!(action, UsbAction::Reconnect | UsbAction::Detach);
         let gate = match self.enter(recovery).await {
             Ok(gate) => gate,
-            Err(err) => return (Err(err), false),
+            Err(err) => return (Err(err), !self.gadget.storage_attached()),
         };
         let taken = match self.take_over().await {
             Err(
@@ -682,7 +705,7 @@ impl HidEngine {
             result => result,
         };
         if let Err(err) = taken {
-            return (Err(err), false);
+            return (Err(err), !self.gadget.storage_attached());
         }
         let job = match self.register(
             None,
@@ -692,7 +715,7 @@ impl HidEngine {
             CancellationToken::new(),
         ) {
             Ok(job) => job,
-            Err(err) => return (Err(err), false),
+            Err(err) => return (Err(err), !self.gadget.storage_attached()),
         };
         // Once unbind starts, caller cancellation must never strand the UDC.
         match tokio::spawn(async move {
@@ -708,7 +731,7 @@ impl HidEngine {
             Ok(outcome) => outcome,
             Err(_) => (
                 Err(HardwareError::Io("USB change interrupted".into())),
-                false,
+                !self.gadget.storage_attached(),
             ),
         }
     }
@@ -720,10 +743,10 @@ impl HidEngine {
     /// preserves the attached image and reports `storage_detached = false`.
     async fn change_gadget(&self, action: UsbAction) -> (Result<()>, bool) {
         if let Err(err) = self.state().ensure_running() {
-            return (Err(err), false);
+            return (Err(err), !self.gadget.storage_attached());
         }
         if let Err(err) = self.sink.close_handles().await {
-            return (Err(err), false);
+            return (Err(err), !self.gadget.storage_attached());
         }
         let result = match &action {
             UsbAction::Attach(path) => self.gadget.attach_readonly_image(path).await,
@@ -738,8 +761,12 @@ impl HidEngine {
             && matches!(action, UsbAction::Attach(_) | UsbAction::Reconnect)
         {
             let rollback = self.gadget.detach_image().await;
-            let retry = self.sink.reopen_handles(REOPEN_TIMEOUT).await;
-            self.state().pending_neutral = retry.is_err();
+            if self.sink.reopen_handles(REOPEN_TIMEOUT).await.is_ok() {
+                // neutral records pending_neutral even if a write fails.
+                let _ = self.neutral().await;
+            } else {
+                self.state().pending_neutral = true;
+            }
             let storage_detached = !self.gadget.storage_attached();
             if let Err(err) = rollback {
                 return (Err(err), storage_detached);
@@ -757,10 +784,16 @@ impl HidEngine {
     }
 
     pub async fn attach_media_image(&self, path: &Path) -> Result<()> {
-        self.usb(UsbAction::Attach(path.into())).await.0
+        self.attach_media_image_checked(path).await.0
+    }
+    pub async fn attach_media_image_checked(&self, path: &Path) -> (Result<()>, bool) {
+        self.usb(UsbAction::Attach(path.into())).await
     }
     pub async fn detach_media_image(&self) -> Result<()> {
-        self.usb(UsbAction::Detach).await.0
+        self.detach_media_image_checked().await.0
+    }
+    pub async fn detach_media_image_checked(&self) -> (Result<()>, bool) {
+        self.usb(UsbAction::Detach).await
     }
     pub async fn reconnect_usb(&self) -> Result<()> {
         self.usb(UsbAction::Reconnect).await.0
@@ -875,7 +908,9 @@ impl Running {
         self.finish(result).await
     }
 
-    async fn hold(self, report: [u8; 8], duration: Duration) {
+    async fn hold(self, report: [u8; 8], duration: Duration) -> Result<()> {
+        let mut delivered_any = false;
+        let mut last_err = None;
         let start = self.engine.clock.now_monotonic();
         let elapsed = || {
             self.engine
@@ -890,7 +925,15 @@ impl Running {
                 if self.cancel.is_cancelled() || elapsed() >= duration {
                     break 'cycles;
                 }
-                let _ = self.report(keys).await;
+                match self.report(keys).await {
+                    Ok(()) if keys == report => {
+                        delivered_any = true;
+                        last_err = None;
+                    }
+                    // A release alone cannot recover a missed press.
+                    Ok(()) => (),
+                    Err(error) => last_err = Some(error),
+                }
                 let elapsed = elapsed();
                 let remaining = duration.saturating_sub(elapsed);
                 self.progress(elapsed.as_secs() as u32, Some(remaining.as_millis() as u64));
@@ -903,7 +946,12 @@ impl Running {
                 }
             }
         }
-        let _ = self.finish(Ok(())).await;
+        let result = match last_err {
+            Some(error) => Err(error),
+            None if !delivered_any => Err(HardwareError::HidTimeout),
+            None => Ok(()),
+        };
+        self.finish(result).await
     }
 }
 

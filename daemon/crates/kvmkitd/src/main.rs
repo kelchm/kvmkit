@@ -135,6 +135,7 @@ fn load_config(cli: &Cli) -> Result<(DaemonConfig, Option<String>)> {
         None
     };
 
+    cfg.resolve_state_paths();
     Ok((cfg, mock_password))
 }
 

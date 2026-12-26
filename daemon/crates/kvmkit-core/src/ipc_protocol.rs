@@ -5,6 +5,9 @@ use serde::{Deserialize, Serialize};
 
 use crate::protocol::{MediaStatus, SwitchState, SystemStatus};
 
+/// Hard upper bound for a single newline-delimited JSON `IpcRequest` (64 KiB).
+pub const MAX_IPC_REQUEST_BYTES: usize = 64 * 1024;
+
 /// Request sent from `kvmkitctl` to `kvmkitd` as a single JSON line (max 64 KiB).
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "op", rename_all = "snake_case")]

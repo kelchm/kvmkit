@@ -107,12 +107,27 @@ fn check_detached(attached: &Option<String>, name: &str) -> Result<()> {
 
 impl MediaManager {
     pub fn new(cfg: MediaConfig, hid: Arc<HidEngine>) -> Self {
-        Self {
+        let manager = Self {
             cfg,
             hid,
             attached: Arc::default(),
             upload: Mutex::new(()),
+        };
+        // Only sweep at startup, before this manager can own a live upload.
+        if let Ok(dir) = manager.directory()
+            && let Ok(entries) = fs::read_dir(dir)
+        {
+            for entry in entries.flatten() {
+                let name = entry.file_name();
+                if name.as_bytes().starts_with(b".upload-")
+                    && name.as_bytes().ends_with(b".tmp")
+                    && entry.file_type().is_ok_and(|kind| kind.is_file())
+                {
+                    let _ = fs::remove_file(entry.path());
+                }
+            }
         }
+        manager
     }
 
     fn directory(&self) -> Result<&Path> {
@@ -176,11 +191,12 @@ impl MediaManager {
             .try_lock()
             .map_err(|_| HardwareError::Conflict("upload in progress".into()))?;
         let target = self.path(name)?;
-        {
+        let identity = |meta: fs::Metadata| (meta.dev(), meta.ino());
+        let initial = {
             let attached = self.attached.lock().await;
             check_detached(&attached, name)?;
-            regular(&target)?;
-        }
+            regular(&target)?.map(identity)
+        };
         let dir = &self.cfg.directory;
         let no_space = || HardwareError::Io("insufficient media space".into());
         let budget = free_bytes(dir)?
@@ -223,12 +239,16 @@ impl MediaManager {
         }
         file.flush().await.map_err(io_error)?;
         file.sync_all().await.map_err(io_error)?;
+        let original = file.metadata().await.map_err(io_error)?;
         let attached = self.attached.lock().await;
         check_detached(&attached, name)?;
         self.directory()?;
-        regular(&target)?;
+        if regular(&target)?.map(identity) != initial {
+            return Err(HardwareError::Conflict(
+                "image was deleted or replaced during upload".into(),
+            ));
+        }
         let staged = regular(&staging.0)?.ok_or_else(invalid_file)?;
-        let original = file.metadata().await.map_err(io_error)?;
         if (staged.dev(), staged.ino()) != (original.dev(), original.ino()) {
             return Err(invalid_file());
         }
@@ -301,8 +321,10 @@ impl MediaManager {
         // Keep the lock and commit the result even if the HTTP client leaves
         // during unbind, before the image could otherwise be overwritten.
         tokio::spawn(async move {
-            let result = hid.attach_media_image(&path).await;
-            *attached = result.is_ok().then_some(name);
+            let (result, storage_detached) = hid.attach_media_image_checked(&path).await;
+            if result.is_ok() || !storage_detached {
+                *attached = Some(name);
+            }
             result
         })
         .await
@@ -317,9 +339,11 @@ impl MediaManager {
         let mut attached = self.attached.clone().lock_owned().await;
         let hid = self.hid.clone();
         tokio::spawn(async move {
-            hid.detach_media_image().await?;
-            *attached = None;
-            Ok::<_, HardwareError>(())
+            let (result, storage_detached) = hid.detach_media_image_checked().await;
+            if result.is_ok() || storage_detached {
+                *attached = None;
+            }
+            result
         })
         .await
         .map_err(|_| HardwareError::Io("detach interrupted".into()))??;
@@ -536,6 +560,63 @@ mod tests {
         }
         assert_eq!(fs::read_dir(temp.path()).unwrap().count(), 0);
         media.upload_bytes("one.img", body()).await.unwrap();
+    }
+
+    #[test]
+    fn startup_only_sweeps_regular_staging_files_in_enabled_directory() {
+        let (temp, media, _) = setup();
+        let dir = temp.path();
+        let orphan = dir.join(".upload-abcd.tmp");
+        let image = dir.join("one.iso");
+        let link = dir.join(".upload-link.tmp");
+        let folder = dir.join(".upload-dir.tmp");
+        fs::write(&orphan, b"partial").unwrap();
+        fs::write(&image, b"image").unwrap();
+        symlink(&image, &link).unwrap();
+        fs::create_dir(&folder).unwrap();
+        let mut disabled = media.cfg.clone();
+        disabled.enabled = false;
+        MediaManager::new(disabled, media.hid.clone());
+        assert!(orphan.exists());
+        MediaManager::new(media.cfg, media.hid);
+        assert!(!orphan.exists());
+        assert!(link.is_symlink() && folder.is_dir());
+        assert_eq!(fs::read(image).unwrap(), b"image");
+    }
+
+    #[tokio::test]
+    async fn deletion_or_replacement_during_upload_prevents_publication() {
+        for replace in [false, true] {
+            let (temp, media, _) = setup();
+            let path = temp.path().join("one.img");
+            fs::write(&path, b"old").unwrap();
+            let (tx, mut rx) = tokio::sync::mpsc::channel(1);
+            let stream = stream::poll_fn(|cx| rx.poll_recv(cx));
+            let mut upload = std::pin::pin!(media.upload_bytes("one.img", stream));
+            assert!(futures_util::poll!(upload.as_mut()).is_pending());
+            if replace {
+                let other = temp.path().join("other.img");
+                fs::write(&other, b"replacement").unwrap();
+                fs::rename(other, &path).unwrap();
+            } else {
+                media.delete("one.img").await.unwrap();
+            }
+            tx.send(Ok::<_, &str>(Bytes::from_static(b"new")))
+                .await
+                .unwrap();
+            drop(tx);
+            assert!(matches!(upload.await, Err(HardwareError::Conflict(msg))
+                if msg == "image was deleted or replaced during upload"));
+            assert_eq!(
+                fs::read_dir(temp.path()).unwrap().count(),
+                usize::from(replace)
+            );
+            if replace {
+                assert_eq!(fs::read(path).unwrap(), b"replacement");
+            } else {
+                assert!(!path.exists());
+            }
+        }
     }
 
     #[tokio::test]

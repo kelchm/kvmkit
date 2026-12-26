@@ -127,8 +127,110 @@ pub(crate) fn compact_nv12(
     Ok(out)
 }
 
-/// Convert tightly packed limited-range BT.601 NV12 (`Y` plane + interleaved `UV` plane) to 24-bit RGB.
-pub(crate) fn nv12_to_rgb(nv12: &[u8], width: u16, height: u16) -> Result<Vec<u8>, HardwareError> {
+/// Linux V4L2 `v4l2_colorspace` constants relevant to YCbCr defaults.
+pub(crate) const V4L2_COLORSPACE_REC709: u32 = 3;
+pub(crate) const V4L2_COLORSPACE_JPEG: u32 = 7;
+
+/// Linux V4L2 `v4l2_ycbcr_encoding` constants.
+pub(crate) const V4L2_YCBCR_ENC_DEFAULT: u32 = 0;
+pub(crate) const V4L2_YCBCR_ENC_601: u32 = 1;
+pub(crate) const V4L2_YCBCR_ENC_709: u32 = 2;
+pub(crate) const V4L2_YCBCR_ENC_XV601: u32 = 3;
+pub(crate) const V4L2_YCBCR_ENC_XV709: u32 = 4;
+
+/// Linux V4L2 `v4l2_quantization` constants.
+pub(crate) const V4L2_QUANTIZATION_DEFAULT: u32 = 0;
+pub(crate) const V4L2_QUANTIZATION_FULL_RANGE: u32 = 1;
+pub(crate) const V4L2_QUANTIZATION_LIM_RANGE: u32 = 2;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum YcbcrMatrix {
+    Bt601,
+    Bt709,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum QuantizationRange {
+    Limited,
+    Full,
+}
+
+/// Negotiated V4L2 color space metadata carried alongside captured NV12 frames.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub(crate) struct ColorSpaceInfo {
+    pub(crate) ycbcr_enc: u32,
+    pub(crate) quantization: u32,
+    pub(crate) colorspace: u32,
+}
+
+impl ColorSpaceInfo {
+    pub(crate) const BT601_LIMITED: Self = Self {
+        ycbcr_enc: V4L2_YCBCR_ENC_601,
+        quantization: V4L2_QUANTIZATION_LIM_RANGE,
+        colorspace: 0,
+    };
+
+    pub(crate) const BT709_LIMITED: Self = Self {
+        ycbcr_enc: V4L2_YCBCR_ENC_709,
+        quantization: V4L2_QUANTIZATION_LIM_RANGE,
+        colorspace: V4L2_COLORSPACE_REC709,
+    };
+
+    pub(crate) const BT601_FULL: Self = Self {
+        ycbcr_enc: V4L2_YCBCR_ENC_601,
+        quantization: V4L2_QUANTIZATION_FULL_RANGE,
+        colorspace: 0,
+    };
+
+    pub(crate) const BT709_FULL: Self = Self {
+        ycbcr_enc: V4L2_YCBCR_ENC_709,
+        quantization: V4L2_QUANTIZATION_FULL_RANGE,
+        colorspace: V4L2_COLORSPACE_REC709,
+    };
+
+    /// Resolve effective YCbCr matrix following V4L2 default rules (falling back to
+    /// `colorspace == V4L2_COLORSPACE_REC709` or HD resolution `>= 720p` when `DEFAULT`).
+    pub(crate) fn matrix(self, width: u16, height: u16) -> YcbcrMatrix {
+        match self.ycbcr_enc {
+            V4L2_YCBCR_ENC_709 | V4L2_YCBCR_ENC_XV709 => YcbcrMatrix::Bt709,
+            V4L2_YCBCR_ENC_601 | V4L2_YCBCR_ENC_XV601 => YcbcrMatrix::Bt601,
+            _ => {
+                if self.colorspace == V4L2_COLORSPACE_REC709
+                    || (self.colorspace == 0 && (width >= 1280 || height >= 720))
+                {
+                    YcbcrMatrix::Bt709
+                } else {
+                    YcbcrMatrix::Bt601
+                }
+            }
+        }
+    }
+
+    /// Resolve effective quantization range (V4L2 default for YCbCr is limited range
+    /// except for `V4L2_COLORSPACE_JPEG`).
+    pub(crate) fn range(self) -> QuantizationRange {
+        match self.quantization {
+            V4L2_QUANTIZATION_FULL_RANGE => QuantizationRange::Full,
+            V4L2_QUANTIZATION_LIM_RANGE => QuantizationRange::Limited,
+            _ => {
+                if self.colorspace == V4L2_COLORSPACE_JPEG {
+                    QuantizationRange::Full
+                } else {
+                    QuantizationRange::Limited
+                }
+            }
+        }
+    }
+}
+
+/// Convert tightly packed NV12 (`Y` plane + interleaved `UV` plane) to 24-bit RGB
+/// using the negotiated BT.601/BT.709 matrix and limited/full quantization range.
+pub(crate) fn nv12_to_rgb(
+    nv12: &[u8],
+    width: u16,
+    height: u16,
+    color: ColorSpaceInfo,
+) -> Result<Vec<u8>, HardwareError> {
     let w = usize::from(width);
     let h = usize::from(height);
     if w == 0 || h == 0 || !w.is_multiple_of(2) || !h.is_multiple_of(2) {
@@ -144,6 +246,13 @@ pub(crate) fn nv12_to_rgb(nv12: &[u8], width: u16, height: u16) -> Result<Vec<u8
         )));
     }
 
+    let (y_offset, y_mul, rv, gu, gv, bu) = match (color.matrix(width, height), color.range()) {
+        (YcbcrMatrix::Bt601, QuantizationRange::Limited) => (16, 298, 409, 100, 208, 516),
+        (YcbcrMatrix::Bt709, QuantizationRange::Limited) => (16, 298, 459, 55, 136, 541),
+        (YcbcrMatrix::Bt601, QuantizationRange::Full) => (0, 256, 359, 88, 183, 454),
+        (YcbcrMatrix::Bt709, QuantizationRange::Full) => (0, 256, 403, 48, 120, 475),
+    };
+
     let uv_base = w * h;
     let mut rgb = vec![0u8; w * h * 3];
     for y in 0..h {
@@ -151,14 +260,14 @@ pub(crate) fn nv12_to_rgb(nv12: &[u8], width: u16, height: u16) -> Result<Vec<u8
         let uv_row = uv_base + (y / 2) * w;
         let rgb_row = y * w * 3;
         for x in 0..w {
-            let y_val = i32::from(nv12[y_row + x]) - 16;
+            let y_val = i32::from(nv12[y_row + x]) - y_offset;
             let uv_idx = uv_row + (x & !1);
             let u_val = i32::from(nv12[uv_idx]) - 128;
             let v_val = i32::from(nv12[uv_idx + 1]) - 128;
 
-            let r = ((298 * y_val + 409 * v_val + 128) >> 8).clamp(0, 255) as u8;
-            let g = ((298 * y_val - 100 * u_val - 208 * v_val + 128) >> 8).clamp(0, 255) as u8;
-            let b = ((298 * y_val + 516 * u_val + 128) >> 8).clamp(0, 255) as u8;
+            let r = ((y_mul * y_val + rv * v_val + 128) >> 8).clamp(0, 255) as u8;
+            let g = ((y_mul * y_val - gu * u_val - gv * v_val + 128) >> 8).clamp(0, 255) as u8;
+            let b = ((y_mul * y_val + bu * u_val + 128) >> 8).clamp(0, 255) as u8;
 
             let out_idx = rgb_row + x * 3;
             rgb[out_idx] = r;
@@ -266,8 +375,13 @@ pub(crate) fn encode_rgb_png(rgb: &[u8], width: u16, height: u16) -> Result<Byte
 }
 
 /// Convert tightly packed NV12 directly to an encoded PNG image.
-pub(crate) fn nv12_to_png(nv12: &[u8], width: u16, height: u16) -> Result<Bytes, HardwareError> {
-    let rgb = nv12_to_rgb(nv12, width, height)?;
+pub(crate) fn nv12_to_png(
+    nv12: &[u8],
+    width: u16,
+    height: u16,
+    color: ColorSpaceInfo,
+) -> Result<Bytes, HardwareError> {
+    let rgb = nv12_to_rgb(nv12, width, height, color)?;
     encode_rgb_png(&rgb, width, height)
 }
 
@@ -581,9 +695,12 @@ pub(crate) fn should_fallback_to_get_dv_timings(errno: i32) -> bool {
 struct CachedNv12Frame {
     width: u16,
     height: u16,
+    color: ColorSpaceInfo,
     captured_at: std::time::Instant,
     nv12: Vec<u8>,
 }
+
+type CachedNv12Tuple = (Vec<u8>, u16, u16, ColorSpaceInfo);
 
 /// Thread-safe NV12 frame cache with condition-variable wakeup so `snapshot_png()` never
 /// deadlocks on `device_lock` while a live V4L2 viewer stream is active.
@@ -602,18 +719,26 @@ impl SnapshotCache {
         }
     }
 
-    fn get_fresh(&self, max_age: std::time::Duration) -> Option<(Vec<u8>, u16, u16)> {
+    fn get_fresh(&self, max_age: std::time::Duration) -> Option<CachedNv12Tuple> {
         let cache = self.frame.lock().expect("v4l2 cache lock poisoned");
         cache
             .as_ref()
             .filter(|f| f.captured_at.elapsed() <= max_age)
-            .map(|f| (f.nv12.clone(), f.width, f.height))
+            .map(|f| (f.nv12.clone(), f.width, f.height, f.color))
     }
 
-    fn store(&self, width: u16, height: u16, nv12: Vec<u8>, captured_at: std::time::Instant) {
+    fn store(
+        &self,
+        width: u16,
+        height: u16,
+        color: ColorSpaceInfo,
+        nv12: Vec<u8>,
+        captured_at: std::time::Instant,
+    ) {
         *self.frame.lock().expect("v4l2 cache lock poisoned") = Some(CachedNv12Frame {
             width,
             height,
+            color,
             captured_at,
             nv12,
         });
@@ -636,9 +761,9 @@ impl SnapshotCache {
         wait_timeout: std::time::Duration,
         has_signal: impl Fn() -> bool,
         capture_idle: F,
-    ) -> Result<(Vec<u8>, u16, u16), HardwareError>
+    ) -> Result<CachedNv12Tuple, HardwareError>
     where
-        F: FnOnce() -> Result<(Vec<u8>, u16, u16), HardwareError>,
+        F: FnOnce() -> Result<CachedNv12Tuple, HardwareError>,
     {
         if has_signal()
             && let Some(fresh) = self.get_fresh(max_age)
@@ -657,9 +782,10 @@ impl SnapshotCache {
                     {
                         return Ok(fresh);
                     }
-                    let (nv12, w, h) = capture_fn.take().expect("capture_idle called once")()?;
-                    self.store(w, h, nv12.clone(), std::time::Instant::now());
-                    return Ok((nv12, w, h));
+                    let (nv12, w, h, color) =
+                        capture_fn.take().expect("capture_idle called once")()?;
+                    self.store(w, h, color, nv12.clone(), std::time::Instant::now());
+                    return Ok((nv12, w, h, color));
                 }
                 Err(std::sync::TryLockError::WouldBlock) => {
                     let guard = self.frame.lock().expect("v4l2 cache lock poisoned");
@@ -669,7 +795,7 @@ impl SnapshotCache {
                     if let Some(fresh) = guard
                         .as_ref()
                         .filter(|f| f.captured_at.elapsed() <= max_age)
-                        .map(|f| (f.nv12.clone(), f.width, f.height))
+                        .map(|f| (f.nv12.clone(), f.width, f.height, f.color))
                     {
                         return Ok(fresh);
                     }
@@ -895,8 +1021,9 @@ mod linux_capture {
     use tracing::warn;
 
     use super::{
-        SnapshotCache, SoftwareIpcmEncoder, V4l2DvTimings, V4l2State, build_edid_preset,
-        compact_nv12, extract_dv_timings, nv12_to_png, should_fallback_to_get_dv_timings,
+        ColorSpaceInfo, SnapshotCache, SoftwareIpcmEncoder, V4l2DvTimings, V4l2State,
+        build_edid_preset, compact_nv12, extract_dv_timings, nv12_to_png,
+        should_fallback_to_get_dv_timings,
     };
     #[cfg(feature = "rkmpp")]
     use crate::capture::rkmpp::RkmppEncoder;
@@ -1100,6 +1227,7 @@ mod linux_capture {
         width: u16,
         height: u16,
         bytesperline: usize,
+        color: ColorSpaceInfo,
         buffers: Vec<MmapRegion>,
         streaming: bool,
     }
@@ -1169,6 +1297,11 @@ mod linux_capture {
                 width: pix.width as u16,
                 height: pix.height as u16,
                 bytesperline: (pix.bytesperline as usize).max(pix.width as usize),
+                color: ColorSpaceInfo {
+                    ycbcr_enc: pix.ycbcr_enc,
+                    quantization: pix.quantization,
+                    colorspace: pix.colorspace,
+                },
                 buffers: Vec::new(),
                 streaming: false,
             };
@@ -1475,7 +1608,7 @@ mod linux_capture {
             // Cache latest NV12 frame and wake any waiting `/api/snapshot` callers immediately.
             inner
                 .cache
-                .store(stream.width, stream.height, nv12.clone(), now);
+                .store(stream.width, stream.height, stream.color, nv12.clone(), now);
 
             let pts_us = inner.started_at.elapsed().as_micros() as u64;
             match encoder.encode_nv12(&nv12, stream.width, stream.height, pts_us, force_idr) {
@@ -1594,7 +1727,7 @@ mod linux_capture {
         async fn snapshot_png(&self) -> Result<Bytes, HardwareError> {
             let inner = Arc::clone(&self.inner);
             tokio::task::spawn_blocking(move || {
-                let (nv12, w, h) = inner.cache.acquire_or_wait(
+                let (nv12, w, h, color) = inner.cache.acquire_or_wait(
                     &inner.device_lock,
                     SNAPSHOT_CACHE_MAX_AGE,
                     SNAPSHOT_WAIT_TIMEOUT,
@@ -1605,11 +1738,12 @@ mod linux_capture {
                         let nv12 = stream.grab_nv12(1000)?;
                         let actual_w = stream.width;
                         let actual_h = stream.height;
+                        let actual_color = stream.color;
                         drop(stream);
-                        Ok((nv12, actual_w, actual_h))
+                        Ok((nv12, actual_w, actual_h, actual_color))
                     },
                 )?;
-                nv12_to_png(&nv12, w, h)
+                nv12_to_png(&nv12, w, h, color)
             })
             .await
             .map_err(|e| HardwareError::Io(format!("v4l2 snapshot task failed: {e}")))?
@@ -1650,41 +1784,40 @@ mod linux_capture {
         }
 
         async fn set_edid(&self, mode: &str) -> Result<(), HardwareError> {
+            let Some(subdev) = self.inner.subdev_device.clone() else {
+                return Err(HardwareError::Unsupported(
+                    "no V4L2 subdev configured for EDID".to_string(),
+                ));
+            };
             let mut block = build_edid_preset(mode)?;
-            if let Some(subdev) = self.inner.subdev_device.clone() {
-                let mode_owned = mode.to_string();
-                tokio::task::spawn_blocking(move || {
-                    let file = OpenOptions::new()
-                        .read(true)
-                        .write(true)
-                        .open(&subdev)
-                        .map_err(|e| {
-                            HardwareError::Io(format!(
-                                "open subdev {} failed: {e}",
-                                subdev.display()
-                            ))
-                        })?;
-                    let mut edid = V4l2Edid {
-                        pad: 0,
-                        start_block: 0,
-                        blocks: 1,
-                        reserved: [0; 5],
-                        edid: block.as_mut_ptr(),
-                    };
-                    // SAFETY: `edid.edid` points to a valid 128-byte buffer for `blocks = 1`.
-                    let rc =
-                        unsafe { ioctl_retry(file.as_raw_fd(), VIDIOC_SUBDEV_S_EDID, &mut edid) };
-                    if rc != 0 {
-                        return Err(HardwareError::Io(format!(
-                            "VIDIOC_SUBDEV_S_EDID({mode_owned}) failed: {}",
-                            std::io::Error::last_os_error()
-                        )));
-                    }
-                    Ok(())
-                })
-                .await
-                .map_err(|e| HardwareError::Io(format!("edid worker failed: {e}")))??;
-            }
+            let mode_owned = mode.to_string();
+            tokio::task::spawn_blocking(move || {
+                let file = OpenOptions::new()
+                    .read(true)
+                    .write(true)
+                    .open(&subdev)
+                    .map_err(|e| {
+                        HardwareError::Io(format!("open subdev {} failed: {e}", subdev.display()))
+                    })?;
+                let mut edid = V4l2Edid {
+                    pad: 0,
+                    start_block: 0,
+                    blocks: 1,
+                    reserved: [0; 5],
+                    edid: block.as_mut_ptr(),
+                };
+                // SAFETY: `edid.edid` points to a valid 128-byte buffer for `blocks = 1`.
+                let rc = unsafe { ioctl_retry(file.as_raw_fd(), VIDIOC_SUBDEV_S_EDID, &mut edid) };
+                if rc != 0 {
+                    return Err(HardwareError::Io(format!(
+                        "VIDIOC_SUBDEV_S_EDID({mode_owned}) failed: {}",
+                        std::io::Error::last_os_error()
+                    )));
+                }
+                Ok(())
+            })
+            .await
+            .map_err(|e| HardwareError::Io(format!("edid worker failed: {e}")))??;
 
             let mut st = self.inner.state.lock().expect("v4l2 state lock poisoned");
             st.edid_mode = mode.to_string();
@@ -1748,11 +1881,13 @@ mod tests {
         nv12[..16].fill(235);
         nv12[16..].fill(128);
 
-        let rgb = nv12_to_rgb(&nv12, width, height).expect("nv12 to rgb");
+        let rgb =
+            nv12_to_rgb(&nv12, width, height, ColorSpaceInfo::BT601_LIMITED).expect("nv12 to rgb");
         assert_eq!(rgb.len(), 4 * 4 * 3);
         assert!(rgb.iter().all(|&c| c >= 254));
 
-        let png = nv12_to_png(&nv12, width, height).expect("nv12 to png");
+        let png =
+            nv12_to_png(&nv12, width, height, ColorSpaceInfo::BT601_LIMITED).expect("nv12 to png");
         assert_eq!(&png[0..8], b"\x89PNG\r\n\x1a\n");
 
         // Parse every PNG chunk and verify CRC-32 + IHDR/IDAT/IEND framing.
@@ -1938,7 +2073,13 @@ mod tests {
             let _guard = l_bg.lock().unwrap();
             locked_tx.send(()).unwrap();
             publish_rx.recv().unwrap();
-            c_bg.store(4, 4, vec![200u8; 4 * 4 * 3 / 2], Instant::now());
+            c_bg.store(
+                4,
+                4,
+                ColorSpaceInfo::BT709_LIMITED,
+                vec![200u8; 4 * 4 * 3 / 2],
+                Instant::now(),
+            );
             done_rx.recv().unwrap();
         });
 
@@ -1957,11 +2098,12 @@ mod tests {
         });
 
         publish_tx.send(()).unwrap();
-        let (nv12, w, h) = waiter
+        let (nv12, w, h, color) = waiter
             .join()
             .unwrap()
             .expect("snapshot should wake on cached frame");
         assert_eq!((w, h), (4, 4));
+        assert_eq!(color, ColorSpaceInfo::BT709_LIMITED);
         assert_eq!(nv12.len(), 24);
         done_tx.send(()).unwrap();
         streamer.join().unwrap();
@@ -2019,5 +2161,75 @@ mod tests {
             build_edid_preset("invalid"),
             Err(HardwareError::InvalidArgument(_))
         ));
+    }
+
+    #[test]
+    fn nv12_to_rgb_distinguishes_bt601_vs_bt709_and_full_vs_limited_range() {
+        // Pure green (0, 255, 0) encoded in limited-range BT.709: Y=173, U=42, V=26.
+        let mut green_709 = vec![0u8; 2 * 2 * 3 / 2];
+        green_709[..4].fill(173);
+        green_709[4] = 42;
+        green_709[5] = 26;
+
+        let rgb_709 =
+            nv12_to_rgb(&green_709, 2, 2, ColorSpaceInfo::BT709_LIMITED).expect("bt709 limited");
+        let rgb_601 =
+            nv12_to_rgb(&green_709, 2, 2, ColorSpaceInfo::BT601_LIMITED).expect("bt601 limited");
+
+        // BT.709 decodes its own pure green cleanly (~0, 255, ~1), whereas BT.601 shifts R and B up.
+        assert!(
+            rgb_709[0] <= 2,
+            "expected R near 0 for BT.709, got {}",
+            rgb_709[0]
+        );
+        assert!(
+            rgb_709[1] >= 253,
+            "expected G near 255 for BT.709, got {}",
+            rgb_709[1]
+        );
+        assert!(
+            rgb_709[2] <= 2,
+            "expected B near 0 for BT.709, got {}",
+            rgb_709[2]
+        );
+        assert!(
+            rgb_601[0] >= 18 && rgb_601[2] >= 7,
+            "expected BT.601 coefficients to differ visibly from BT.709: {rgb_601:?}"
+        );
+
+        // Full vs limited range: Y=16, U=128, V=128 is pure black (0,0,0) in limited range
+        // and dark gray (16,16,16) in full range.
+        let mut dark = vec![0u8; 2 * 2 * 3 / 2];
+        dark[..4].fill(16);
+        dark[4] = 128;
+        dark[5] = 128;
+
+        let lim = nv12_to_rgb(&dark, 2, 2, ColorSpaceInfo::BT709_LIMITED).expect("limited");
+        let full = nv12_to_rgb(&dark, 2, 2, ColorSpaceInfo::BT709_FULL).expect("full");
+        assert_eq!(&lim[0..3], &[0, 0, 0]);
+        assert_eq!(&full[0..3], &[16, 16, 16]);
+
+        // Default V4L2 color info resolves HD (>= 720p) to BT.709 limited and SD to BT.601 limited.
+        assert_eq!(
+            ColorSpaceInfo::default().matrix(1920, 1080),
+            YcbcrMatrix::Bt709
+        );
+        assert_eq!(
+            ColorSpaceInfo::default().matrix(640, 480),
+            YcbcrMatrix::Bt601
+        );
+        assert_eq!(
+            ColorSpaceInfo::default().range(),
+            QuantizationRange::Limited
+        );
+        assert_eq!(
+            ColorSpaceInfo {
+                ycbcr_enc: V4L2_YCBCR_ENC_DEFAULT,
+                quantization: V4L2_QUANTIZATION_DEFAULT,
+                colorspace: V4L2_COLORSPACE_JPEG,
+            }
+            .range(),
+            QuantizationRange::Full
+        );
     }
 }

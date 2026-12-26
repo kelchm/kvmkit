@@ -18,7 +18,7 @@ use std::time::Duration;
 
 use anyhow::{Context, Result, bail};
 use async_trait::async_trait;
-use kvmkit_core::ipc_protocol::{IpcRequest, IpcResponse};
+use kvmkit_core::ipc_protocol::{IpcRequest, IpcResponse, MAX_IPC_REQUEST_BYTES};
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::net::{UnixListener, UnixStream};
 use tokio::sync::Semaphore;
@@ -27,11 +27,14 @@ use tokio_util::sync::CancellationToken;
 use tracing::{debug, warn};
 use zeroize::Zeroizing;
 
-/// Hard upper bound for a single newline-delimited JSON `IpcRequest` (64 KiB).
-pub const MAX_IPC_REQUEST_BYTES: usize = 64 * 1024;
-
 /// I/O deadline applied to reading a request and writing a response.
 pub const IPC_IO_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// Combined deadline covering the full per-connection lifecycle (read + handle + write).
+pub const IPC_CONNECTION_TIMEOUT: Duration = Duration::from_secs(30);
+
+/// Backoff after a transient `accept()` error (such as `EMFILE`/`ENFILE`) to avoid hot spinning.
+const ACCEPT_ERROR_BACKOFF: Duration = Duration::from_millis(50);
 
 /// Maximum number of concurrent in-flight IPC client handlers.
 const MAX_CONCURRENT_IPC_CONNS: usize = 16;
@@ -292,17 +295,52 @@ pub async fn serve_ipc(
                 let conn_shutdown = shutdown.clone();
                 tasks.spawn(async move {
                     let _permit = permit;
-                    handle_connection(stream, mock_mode, handler, conn_shutdown).await;
+                    handle_connection_with_timeout(
+                        stream,
+                        mock_mode,
+                        handler,
+                        conn_shutdown,
+                        IPC_CONNECTION_TIMEOUT,
+                    )
+                    .await;
                 });
             }
             Err(err) => {
                 warn!(error = %err, "failed to accept local IPC connection");
+                tokio::select! {
+                    biased;
+                    _ = shutdown.cancelled() => break,
+                    _ = tokio::time::sleep(ACCEPT_ERROR_BACKOFF) => {}
+                }
             }
         }
     }
 
     // Drain active connection tasks cleanly on shutdown.
     while tasks.join_next().await.is_some() {}
+}
+
+async fn handle_connection_with_timeout(
+    stream: UnixStream,
+    mock_mode: bool,
+    handler: Arc<dyn IpcHandler>,
+    shutdown: CancellationToken,
+    conn_timeout: Duration,
+) {
+    let res = tokio::select! {
+        biased;
+        _ = shutdown.cancelled() => return,
+        res = tokio::time::timeout(
+            conn_timeout,
+            handle_connection(stream, mock_mode, handler, shutdown.clone()),
+        ) => res,
+    };
+    if res.is_err() {
+        warn!(
+            timeout_ms = conn_timeout.as_millis() as u64,
+            "local IPC connection exceeded combined lifecycle timeout"
+        );
+    }
 }
 
 async fn handle_connection(
@@ -749,5 +787,53 @@ mod tests {
             .await
             .expect("server shutdown timeout")
             .expect("server join");
+    }
+
+    struct StallingHandler;
+
+    #[async_trait]
+    impl IpcHandler for StallingHandler {
+        async fn handle(&self, _req: IpcRequest) -> IpcResponse {
+            std::future::pending::<IpcResponse>().await
+        }
+    }
+
+    #[tokio::test]
+    async fn combined_connection_timeout_bounds_stalled_handler() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let sock_path = dir.path().join("control.sock");
+        let listener = bind_ipc_listener(&IpcServerConfig {
+            socket_path: Some(sock_path.clone()),
+            mock_mode: true,
+        })
+        .expect("bind")
+        .expect("listener");
+
+        let shutdown = CancellationToken::new();
+        let server_shutdown = shutdown.clone();
+        let server_task = tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.expect("accept");
+            handle_connection_with_timeout(
+                stream,
+                true,
+                Arc::new(StallingHandler),
+                server_shutdown,
+                Duration::from_millis(120),
+            )
+            .await;
+        });
+
+        let mut client = UnixStream::connect(&sock_path).await.expect("connect");
+        client
+            .write_all(b"{\"op\":\"status\"}\n")
+            .await
+            .expect("write");
+        client.flush().await.expect("flush");
+
+        // Handler never returns, yet the combined timeout terminates the connection promptly.
+        tokio::time::timeout(Duration::from_secs(2), server_task)
+            .await
+            .expect("connection should time out promptly")
+            .expect("join");
     }
 }

@@ -65,6 +65,22 @@ impl Default for DaemonConfig {
     }
 }
 
+impl DaemonConfig {
+    /// Relocate default state paths while preserving per-service overrides.
+    pub fn resolve_state_paths(&mut self) {
+        let defaults = Self::default();
+        if self.state_dir == defaults.state_dir {
+            return;
+        }
+        if self.auth.totp_state_file == defaults.auth.totp_state_file {
+            self.auth.totp_state_file = self.state_dir.join("totp-state.json");
+        }
+        if self.tls.fallback_dir == defaults.tls.fallback_dir {
+            self.tls.fallback_dir = self.state_dir.join("tls");
+        }
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct AuthConfig {
@@ -259,5 +275,34 @@ pub fn mock_switch_config() -> SwitchConfig {
         key_hold_ms: 40,
         inter_key_ms: 80,
         observe_timeout_ms: 2000,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn state_directory_relocates_only_default_paths() {
+        let mut cfg = DaemonConfig::default();
+        cfg.resolve_state_paths();
+        assert_eq!(cfg.tls.fallback_dir, TlsConfig::default().fallback_dir);
+        cfg.state_dir = "custom".into();
+        let mut overrides = cfg.clone();
+        cfg.resolve_state_paths();
+        assert_eq!(
+            cfg.auth.totp_state_file,
+            PathBuf::from("custom/totp-state.json")
+        );
+        assert_eq!(cfg.tls.fallback_dir, PathBuf::from("custom/tls"));
+
+        overrides.auth.totp_state_file = "auth/replay.json".into();
+        overrides.tls.fallback_dir = "certs".into();
+        overrides.resolve_state_paths();
+        assert_eq!(
+            overrides.auth.totp_state_file,
+            PathBuf::from("auth/replay.json")
+        );
+        assert_eq!(overrides.tls.fallback_dir, PathBuf::from("certs"));
     }
 }

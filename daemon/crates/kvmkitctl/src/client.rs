@@ -9,16 +9,13 @@ use std::io::ErrorKind;
 use std::path::Path;
 use std::time::Duration;
 
-use kvmkit_core::ipc_protocol::{IpcRequest, IpcResponse};
+use kvmkit_core::ipc_protocol::{IpcRequest, IpcResponse, MAX_IPC_REQUEST_BYTES};
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::net::UnixStream;
 use zeroize::Zeroizing;
 
 /// Default production Unix socket path for `kvmkitd` local IPC.
 pub const DEFAULT_SOCKET_PATH: &str = "/run/kvmkit/control.sock";
-
-/// Hard upper bound for a single outgoing JSON `IpcRequest` line (64 KiB).
-pub const MAX_IPC_REQUEST_BYTES: usize = 64 * 1024;
 
 /// Hard upper bound for a single incoming JSON `IpcResponse` line (16 MiB for PNG snapshots).
 pub const MAX_IPC_RESPONSE_BYTES: usize = 16 * 1024 * 1024;

@@ -136,27 +136,24 @@ struct MockInner {
 
 impl MockInner {
     fn emit_frame_if_locked(&self, force_send: bool) -> Result<bool, HardwareError> {
-        let (signal, width, height, port, frame_idx, flags) = {
+        let (width, height, port, frame_idx, flags) = {
             let mut st = self.state.lock().expect("mock capture lock poisoned");
             if !st.signal {
                 return Ok(false);
+            }
+            if !force_send && self.video_tx.receiver_count() == 0 {
+                return Ok(true);
             }
             st.frame_idx = st.frame_idx.wrapping_add(1);
             let mut flags = VIDEO_FLAG_KEYFRAME;
             if st.pending_config_flag {
                 flags |= VIDEO_FLAG_CONFIG;
-                st.pending_config_flag = false;
+                if self.video_tx.receiver_count() > 0 {
+                    st.pending_config_flag = false;
+                }
             }
-            (st.signal, st.width, st.height, st.port, st.frame_idx, flags)
+            (st.width, st.height, st.port, st.frame_idx, flags)
         };
-
-        if !signal {
-            return Ok(false);
-        }
-
-        if !force_send && self.video_tx.receiver_count() == 0 {
-            return Ok(true);
-        }
 
         let payload = encode_test_frame_h264(width, height, port, frame_idx);
         let pts_us = self.started_at.elapsed().as_micros() as u64;
@@ -167,7 +164,10 @@ impl MockInner {
             height,
             payload,
         };
-        let _ = self.video_tx.send(frame);
+        if self.video_tx.send(frame).is_err() && (flags & VIDEO_FLAG_CONFIG) != 0 {
+            let mut st = self.state.lock().expect("mock capture lock poisoned");
+            st.pending_config_flag = true;
+        }
         Ok(true)
     }
 }
@@ -447,12 +447,16 @@ impl CaptureSource for MockCaptureSource {
     async fn set_simulated_signal(&self, present: bool) -> Result<(), HardwareError> {
         let event = {
             let mut st = self.inner.state.lock().expect("mock capture lock poisoned");
-            st.transition_seq = st.transition_seq.wrapping_add(1);
             if st.signal == present {
                 return Ok(());
             }
+            st.transition_seq = st.transition_seq.wrapping_add(1);
             st.signal = present;
             if present {
+                let (new_w, new_h, new_fps) = resolve_mode(st.port, &st.edid_mode);
+                st.width = new_w;
+                st.height = new_h;
+                st.fps = new_fps;
                 st.pending_config_flag = true;
                 Some(CaptureEvent::SignalLocked {
                     width: st.width,
@@ -616,5 +620,99 @@ mod tests {
         assert_eq!(st.bitrate_cap_kbps, 2500);
         assert_eq!(st.max_fps, 15);
         assert_eq!(st.fps, 15);
+    }
+
+    #[tokio::test]
+    async fn noop_simulated_signal_does_not_abort_in_flight_port_switch() {
+        let src = MockCaptureSource::new(1);
+        let mut erx = src.subscribe_events();
+
+        let switch_src = Arc::clone(&src);
+        let switch_task = tokio::spawn(async move { switch_src.notify_port_switch(2).await });
+
+        let first = tokio::time::timeout(Duration::from_secs(2), erx.recv())
+            .await
+            .expect("signal lost timeout")
+            .expect("signal lost recv");
+        assert_eq!(first, CaptureEvent::SignalLost);
+
+        // No-op call while already blanked must not increment transition_seq or abort the switch.
+        src.set_simulated_signal(false)
+            .await
+            .expect("noop signal false");
+
+        switch_task.await.expect("switch join").expect("switch ok");
+
+        let locked = tokio::time::timeout(Duration::from_secs(2), erx.recv())
+            .await
+            .expect("signal locked timeout")
+            .expect("signal locked recv");
+        assert_eq!(
+            locked,
+            CaptureEvent::SignalLocked {
+                width: 640,
+                height: 480,
+                fps: 60,
+            }
+        );
+        assert!(src.status().signal);
+        assert_eq!((src.status().width, src.status().height), (640, 480));
+    }
+
+    #[tokio::test]
+    async fn restoring_simulated_signal_during_switch_blank_uses_new_port_mode() {
+        let src = MockCaptureSource::new(1);
+        assert_eq!((src.status().width, src.status().height), (640, 360));
+        let mut erx = src.subscribe_events();
+
+        let switch_src = Arc::clone(&src);
+        let switch_task = tokio::spawn(async move { switch_src.notify_port_switch(2).await });
+
+        let first = tokio::time::timeout(Duration::from_secs(2), erx.recv())
+            .await
+            .expect("signal lost timeout")
+            .expect("signal lost recv");
+        assert_eq!(first, CaptureEvent::SignalLost);
+
+        // Restoring signal mid-blank must resolve port 2's dimensions (640x480), not port 1's (640x360).
+        src.set_simulated_signal(true)
+            .await
+            .expect("restore signal mid-blank");
+
+        let locked = tokio::time::timeout(Duration::from_secs(2), erx.recv())
+            .await
+            .expect("signal locked timeout")
+            .expect("signal locked recv");
+        assert_eq!(
+            locked,
+            CaptureEvent::SignalLocked {
+                width: 640,
+                height: 480,
+                fps: 60,
+            }
+        );
+        assert_eq!((src.status().width, src.status().height), (640, 480));
+
+        switch_task.await.expect("switch join").expect("switch ok");
+    }
+
+    #[tokio::test]
+    async fn pending_config_flag_preserved_when_no_video_receivers() {
+        let src = MockCaptureSource::new(1);
+
+        // Emit frames with zero subscribers; pending_config_flag must NOT be consumed.
+        assert!(src.inner.emit_frame_if_locked(false).expect("emit idle"));
+        assert!(src.inner.emit_frame_if_locked(false).expect("emit idle 2"));
+        assert!(src.inner.state.lock().expect("lock").pending_config_flag);
+
+        // Once a receiver subscribes, the first delivered frame carries VIDEO_FLAG_CONFIG.
+        let mut vrx = src.subscribe_video();
+        src.force_idr().await.expect("force idr");
+        let frame = tokio::time::timeout(Duration::from_secs(2), vrx.recv())
+            .await
+            .expect("frame timeout")
+            .expect("frame recv");
+        assert_ne!(frame.flags & VIDEO_FLAG_CONFIG, 0);
+        assert!(!src.inner.state.lock().expect("lock").pending_config_flag);
     }
 }
