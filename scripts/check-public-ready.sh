@@ -1,0 +1,62 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+# Verify public-ready and clean-room boundaries across tracked repository files.
+# Fails if private local paths, private environment patterns, or forbidden
+# GPL/source-available userspace references appear outside permitted directories.
+
+fail=0
+
+check_pattern() {
+  local label="$1"
+  local pattern="$2"
+  shift 2
+  local matches rc=0
+  matches=$(git grep -n -I -E -- "$pattern" "$@" 2>/dev/null) || rc=$?
+  if [ "$rc" -eq 0 ] && [ -n "$matches" ]; then
+    echo "ERROR [$label]: forbidden pattern matched:" >&2
+    printf '%s\n' "$matches" >&2
+    fail=1
+  elif [ "$rc" -gt 1 ]; then
+    echo "ERROR [$label]: git grep failed with exit code $rc" >&2
+    fail=1
+  fi
+}
+
+# Local machine user paths (exclude AGENTS.md and skills that document the rule itself)
+check_pattern "local-user-path" '(/Users/[A-Za-z0-9._-]+|/home/[A-Za-z0-9._-]+|C:\\Users\\[A-Za-z0-9._-]+)' \
+  -- . ':!AGENTS.md' ':!.agents/skills/**' ':!scripts/check-public-ready.sh'
+
+# RFC 1918 10/8 and Tailscale CGNAT literals
+check_pattern "private-ip-10" '\b10\.[0-9]{1,3}\.[0-9]{1,3}\.[0-9]{1,3}\b' \
+  -- . ':!scripts/check-public-ready.sh'
+check_pattern "tailscale-cgnat" '\b100\.(6[4-9]|[7-9][0-9]|1[01][0-9]|12[0-7])\.[0-9]{1,3}\.[0-9]{1,3}\b' \
+  -- . ':!scripts/check-public-ready.sh'
+
+# Private key PEM material accidentally committed
+check_pattern "private-key-pem" '-----BEGIN ([A-Z0-9 ]+ )?PRIVATE KEY-----' \
+  -- . ':!scripts/check-public-ready.sh'
+
+# Prohibited GPL/PolyForm userspace source headers inside MIT directories
+mit_dirs=()
+for d in daemon web os docs scripts; do
+  [ -d "$d" ] && mit_dirs+=("$d/")
+done
+if [ "${#mit_dirs[@]}" -gt 0 ]; then
+  check_pattern "gpl-in-mit-dir" 'SPDX-License-Identifier:[[:space:]]*GPL-' \
+    -- "${mit_dirs[@]}" ':!scripts/check-public-ready.sh'
+  check_pattern "polyform-reference" 'PolyForm-Shield|PolyForm Shield' \
+    -- "${mit_dirs[@]}" ':!scripts/check-public-ready.sh'
+fi
+
+# Verify no Svelte {@html} directive in web/
+if [ -d web/src ]; then
+  check_pattern "svelte-at-html" '\{@html\b' -- web/src/
+fi
+
+if [ "$fail" -ne 0 ]; then
+  echo "Public-ready / clean-room check FAILED." >&2
+  exit 1
+fi
+
+echo "Public-ready / clean-room check passed."
