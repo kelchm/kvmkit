@@ -28,19 +28,22 @@ check_pattern "local-user-path" '(/Users/[A-Za-z0-9._-]+|/home/[A-Za-z0-9._-]+|C
   -- . ':!AGENTS.md' ':!.agents/skills/**' ':!scripts/check-public-ready.sh'
 
 # RFC 1918 private LAN ranges (10/8, 172.16/12, 192.168/16) and Tailscale CGNAT literals.
-# Use portable POSIX ERE boundaries so BSD (macOS) and GNU (Linux) git grep match identically.
-check_pattern "private-ip-10" '(^|[^0-9.])10\.[0-9]{1,3}\.[0-9]{1,3}\.[0-9]{1,3}([^0-9.]|$)' \
+# Use portable POSIX ERE boundaries so BSD (macOS) and GNU (Linux) git grep match identically,
+# including sentence-ending addresses like `10.23.45.67.` while ignoring 5-octet version/OID strings.
+ip_pre='(^|[^0-9.])'
+ip_post='(\.([^0-9]|$)|[^0-9.]|$)'
+check_pattern "private-ip-10" "${ip_pre}10\\.[0-9]{1,3}\\.[0-9]{1,3}\\.[0-9]{1,3}${ip_post}" \
   -- . ':!scripts/check-public-ready.sh'
-check_pattern "private-ip-172-16" '(^|[^0-9.])172\.(1[6-9]|2[0-9]|3[01])\.[0-9]{1,3}\.[0-9]{1,3}([^0-9.]|$)' \
+check_pattern "private-ip-172-16" "${ip_pre}172\\.(1[6-9]|2[0-9]|3[01])\\.[0-9]{1,3}\\.[0-9]{1,3}${ip_post}" \
   -- . ':!scripts/check-public-ready.sh'
-check_pattern "tailscale-cgnat" '(^|[^0-9.])100\.(6[4-9]|[7-9][0-9]|1[01][0-9]|12[0-7])\.[0-9]{1,3}\.[0-9]{1,3}([^0-9.]|$)' \
+check_pattern "tailscale-cgnat" "${ip_pre}100\\.(6[4-9]|[7-9][0-9]|1[01][0-9]|12[0-7])\\.[0-9]{1,3}\\.[0-9]{1,3}${ip_post}" \
   -- . ':!scripts/check-public-ready.sh'
 
 # Check 192.168/16 across the repository while narrowly exempting the documented
 # stock GL.iNet U-Boot HTTP failsafe address (192.168.1.1) in the hardware contract skill.
 matches_192=""
 rc_192=0
-matches_192=$(git grep -n -I -E -- '(^|[^0-9.])192\.168\.[0-9]{1,3}\.[0-9]{1,3}([^0-9.]|$)' \
+matches_192=$(git grep -n -I -E -- "${ip_pre}192\\.168\\.[0-9]{1,3}\\.[0-9]{1,3}${ip_post}" \
   -- . ':!scripts/check-public-ready.sh' 2>/dev/null) || rc_192=$?
 if [ "$rc_192" -gt 1 ]; then
   echo "ERROR [private-ip-192-168]: git grep failed with exit code $rc_192" >&2
