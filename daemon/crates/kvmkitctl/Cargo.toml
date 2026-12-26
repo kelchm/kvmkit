@@ -1,0 +1,25 @@
+[package]
+name = "kvmkitctl"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+publish = false
+
+[dependencies]
+anyhow.workspace = true
+argon2.workspace = true
+base64.workspace = true
+clap.workspace = true
+hex.workspace = true
+kvmkit-core = { path = "../kvmkit-core" }
+libc.workspace = true
+rand.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+time.workspace = true
+tokio.workspace = true
+zeroize.workspace = true
+
+[dev-dependencies]
+tempfile = "3.26.0"

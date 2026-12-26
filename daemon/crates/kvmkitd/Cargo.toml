@@ -1,0 +1,57 @@
+[package]
+name = "kvmkitd"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+publish = false
+
+[features]
+default = []
+# Enable zero-copy Rockchip MPP H.264 FFI bindings (Linux ARM64 targets with librockchip_mpp).
+rkmpp = []
+
+[dependencies]
+anyhow.workspace = true
+arc-swap.workspace = true
+argon2.workspace = true
+async-trait.workspace = true
+axum.workspace = true
+base64.workspace = true
+bytes.workspace = true
+clap.workspace = true
+futures-util.workspace = true
+hex.workspace = true
+hmac.workspace = true
+http.workspace = true
+hyper.workspace = true
+hyper-util.workspace = true
+kvmkit-core = { path = "../kvmkit-core" }
+libc.workspace = true
+mime_guess.workspace = true
+prometheus-client.workspace = true
+rand.workspace = true
+rcgen.workspace = true
+rust-embed.workspace = true
+rustls.workspace = true
+rustls-pki-types.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sha1.workspace = true
+sha2.workspace = true
+str0m.workspace = true
+subtle.workspace = true
+thiserror.workspace = true
+time.workspace = true
+tokio.workspace = true
+tokio-rustls.workspace = true
+tokio-util.workspace = true
+tower.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true
+x509-parser.workspace = true
+zeroize.workspace = true
+
+[dev-dependencies]
+hyper = { version = "1.13.1", features = ["client", "http2"] }
+tempfile = "3.26.0"
