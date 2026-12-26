@@ -93,12 +93,13 @@ export function stageInput(stage: HTMLElement, state: () => StageState) {
     'pointerup',
     (e) => {
       touches.delete(e.pointerId)
+      const s = state()
       if (!start || dragged) {
+        if (activeDrags.has(e.pointerId) && s.captured) pointer(e)
         activeDrags.delete(e.pointerId)
         return
       }
       start = undefined
-      const s = state()
       if (s.captured) pointer(e)
       else if (!startedCaptured && !s.blocked && e.button === 0) s.control.acquire()
       activeDrags.delete(e.pointerId)
