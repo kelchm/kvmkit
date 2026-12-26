@@ -1,0 +1,193 @@
+//! The root service owns descriptors, HID functions and the locked read-only
+//! LUN. Only UDC, the storage link and the backing file are delegated.
+use std::{
+    fs::{self, OpenOptions},
+    io::{self, Write},
+    os::{
+        fd::AsRawFd,
+        unix::fs::{OpenOptionsExt, symlink},
+    },
+    path::{Path, PathBuf},
+    sync::{Arc, Mutex},
+};
+
+use async_trait::async_trait;
+use kvmkit_core::{
+    config::HardwareConfig,
+    traits::{GadgetManager, HardwareError},
+};
+
+use super::Result;
+
+#[derive(Clone)]
+pub struct LinuxGadgetManager {
+    root: PathBuf,
+    udc: Arc<Mutex<Option<String>>>,
+}
+
+enum Change {
+    Attach(PathBuf),
+    Detach,
+    Reconnect,
+}
+
+fn set(path: &Path, value: &str) -> io::Result<()> {
+    OpenOptions::new()
+        .write(true)
+        .truncate(true)
+        .custom_flags(libc::O_NOFOLLOW)
+        .open(path)?
+        .write_all(value.as_bytes())
+}
+
+impl LinuxGadgetManager {
+    pub fn new(cfg: &HardwareConfig) -> Self {
+        Self {
+            root: cfg.gadget_root.clone(),
+            udc: Arc::new(Mutex::new(cfg.udc_name.clone())),
+        }
+    }
+
+    fn apply(&self, change: Change) -> io::Result<()> {
+        let udc = self.root.join("UDC");
+        let function = self.root.join("functions/mass_storage.0");
+        let backing = function.join("lun.0/file");
+        let link = self.root.join("configs/c.1/mass_storage.0");
+        let mut saved = self.udc.lock().unwrap();
+        let current = fs::read_to_string(&udc)?;
+        if !current.trim().is_empty() {
+            *saved = Some(current.trim().into());
+        }
+        let name = saved
+            .as_deref()
+            .filter(|s| !s.trim().is_empty())
+            .ok_or_else(|| io::Error::other("no USB controller configured"))?;
+
+        // Pin the inode for the kernel's second open from configfs. Never let
+        // a rename or symlink swap redirect it after regular-file validation.
+        let image = if let Change::Attach(path) = &change {
+            let file = OpenOptions::new()
+                .read(true)
+                .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+                .open(path)?;
+            if !file.metadata()?.is_file() {
+                return Err(io::Error::other("invalid media file"));
+            }
+            Some(file)
+        } else {
+            None
+        };
+
+        let pure_hid = || {
+            match fs::remove_file(&link) {
+                Ok(()) => (),
+                Err(e) if e.kind() == io::ErrorKind::NotFound => (),
+                Err(e) => return Err(e),
+            }
+            set(&backing, "\n")
+        };
+
+        if !current.trim().is_empty() {
+            set(&udc, "\n")?;
+        }
+        let result = (|| {
+            if !matches!(change, Change::Reconnect) {
+                pure_hid()?;
+            }
+            if let Some(file) = image {
+                set(&backing, &format!("/proc/self/fd/{}\n", file.as_raw_fd()))?;
+                symlink(&function, &link)?;
+            }
+            set(&udc, name)
+        })();
+        if let Err(error) = result {
+            // Failed UDC binds leave the gadget unbound. Always try to
+            // rebind, including when unlinking or clearing the LUN fails.
+            let cleanup = if matches!(change, Change::Reconnect) {
+                Ok(())
+            } else {
+                pure_hid()
+            };
+            let rebind = set(&udc, name);
+            cleanup
+                .and(rebind)
+                .map_err(|_| io::Error::other("USB gadget rollback failed"))?;
+            return Err(error);
+        }
+        Ok(())
+    }
+
+    async fn change(&self, action: Change) -> Result<()> {
+        let manager = self.clone();
+        tokio::task::spawn_blocking(move || manager.apply(action))
+            .await
+            .map_err(|_| HardwareError::Io("USB worker interrupted".into()))?
+            .map_err(|e| HardwareError::Io(e.to_string()))
+    }
+}
+
+#[async_trait]
+impl GadgetManager for LinuxGadgetManager {
+    async fn attach_readonly_image(&self, path: &Path) -> Result<()> {
+        self.change(Change::Attach(path.into())).await
+    }
+    async fn detach_image(&self) -> Result<()> {
+        self.change(Change::Detach).await
+    }
+    async fn soft_reconnect(&self) -> Result<()> {
+        self.change(Change::Reconnect).await
+    }
+    fn usb_class(&self) -> String {
+        "00/00/00".into()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn delegated_nodes_only_and_pinned_backing_file() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path();
+        let lun = root.join("functions/mass_storage.0/lun.0");
+        let link = root.join("configs/c.1/mass_storage.0");
+        fs::create_dir_all(&lun).unwrap();
+        fs::create_dir_all(link.parent().unwrap()).unwrap();
+        fs::write(root.join("UDC"), "controller\n").unwrap();
+        fs::write(lun.join("ro"), "1").unwrap();
+        fs::write(lun.join("file"), "").unwrap();
+        let manager = LinuxGadgetManager::new(&HardwareConfig {
+            gadget_root: root.into(),
+            ..Default::default()
+        });
+        let path = root.join("test.iso");
+        fs::write(&path, "data").unwrap();
+        let bad = root.join("link.iso");
+        symlink(&path, &bad).unwrap();
+        assert!(manager.attach_readonly_image(&bad).await.is_err());
+        assert!(!link.is_symlink());
+        manager.attach_readonly_image(&path).await.unwrap();
+        assert_eq!(
+            fs::read_link(&link).unwrap(),
+            root.join("functions/mass_storage.0")
+        );
+        assert!(
+            fs::read_to_string(lun.join("file"))
+                .unwrap()
+                .starts_with("/proc/self/fd/")
+        );
+        manager.soft_reconnect().await.unwrap();
+        assert!(link.is_symlink());
+        manager.detach_image().await.unwrap();
+        assert!(!link.is_symlink());
+        assert_eq!(fs::read_to_string(lun.join("file")).unwrap(), "\n");
+        assert_eq!(fs::read_to_string(lun.join("ro")).unwrap(), "1");
+        assert_eq!(fs::read_to_string(root.join("UDC")).unwrap(), "controller");
+        // An unavailable link directory fails after setting the backing file.
+        fs::remove_dir(link.parent().unwrap()).unwrap();
+        assert!(manager.attach_readonly_image(&path).await.is_err());
+        assert_eq!(fs::read_to_string(lun.join("file")).unwrap(), "\n");
+        assert_eq!(fs::read_to_string(root.join("UDC")).unwrap(), "controller");
+    }
+}
