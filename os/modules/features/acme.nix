@@ -29,24 +29,24 @@ let
       local tmp_cert tmp_key
       tmp_cert=$(${pkgs.coreutils}/bin/mktemp "$dst_dir/.cert.pem.XXXXXX")
       tmp_key=$(${pkgs.coreutils}/bin/mktemp "$dst_dir/.key.pem.XXXXXX")
-      trap '${pkgs.coreutils}/bin/rm -f "$tmp_cert" "$tmp_key"' RETURN
+      trap '${pkgs.coreutils}/bin/rm -f "$tmp_cert" "$tmp_key"' EXIT
 
       ${pkgs.coreutils}/bin/install -m 0644 -o "$root_user" -g "$owner_group" "$in_cert" "$tmp_cert"
       ${pkgs.coreutils}/bin/install -m 0600 -o "$owner_user" -g "$owner_group" "$in_key" "$tmp_key"
-      if ! verify_pair "$tmp_cert" "$tmp_key"; then
-        return 1
-      fi
+      verify_pair "$tmp_cert" "$tmp_key"
       ${pkgs.coreutils}/bin/sync "$tmp_cert" "$tmp_key"
       ${pkgs.coreutils}/bin/mv -f "$tmp_cert" "$dst_dir/cert.pem"
       ${pkgs.coreutils}/bin/mv -f "$tmp_key" "$dst_dir/key.pem"
       ${pkgs.coreutils}/bin/sync "$dst_dir" || true
-      trap - RETURN
+      trap - EXIT
     }
 
     ${pkgs.coreutils}/bin/install -d -m 0750 -o "$root_user" -g "$owner_group" "$dst_dir"
 
     if [ -r "$src_dir/fullchain.pem" ] && [ -r "$src_dir/key.pem" ] \
-      && install_pair "$src_dir/fullchain.pem" "$src_dir/key.pem"; then
+      && verify_pair "$src_dir/fullchain.pem" "$src_dir/key.pem"; then
+      # Run install_pair outside the `if` condition so `set -e` stays active on all I/O and renames.
+      install_pair "$src_dir/fullchain.pem" "$src_dir/key.pem"
       if [ "$skip_reload" != "1" ] && ${pkgs.systemd}/bin/systemctl is-active --quiet kvmkitd.service; then
         ${pkgs.systemd}/bin/systemctl reload kvmkitd.service
       fi
