@@ -132,6 +132,7 @@ pub(crate) const V4L2_COLORSPACE_REC709: u32 = 3;
 pub(crate) const V4L2_COLORSPACE_JPEG: u32 = 7;
 
 /// Linux V4L2 `v4l2_ycbcr_encoding` constants.
+#[cfg(test)]
 pub(crate) const V4L2_YCBCR_ENC_DEFAULT: u32 = 0;
 pub(crate) const V4L2_YCBCR_ENC_601: u32 = 1;
 pub(crate) const V4L2_YCBCR_ENC_709: u32 = 2;
@@ -139,6 +140,7 @@ pub(crate) const V4L2_YCBCR_ENC_XV601: u32 = 3;
 pub(crate) const V4L2_YCBCR_ENC_XV709: u32 = 4;
 
 /// Linux V4L2 `v4l2_quantization` constants.
+#[cfg(test)]
 pub(crate) const V4L2_QUANTIZATION_DEFAULT: u32 = 0;
 pub(crate) const V4L2_QUANTIZATION_FULL_RANGE: u32 = 1;
 pub(crate) const V4L2_QUANTIZATION_LIM_RANGE: u32 = 2;
@@ -163,6 +165,7 @@ pub(crate) struct ColorSpaceInfo {
     pub(crate) colorspace: u32,
 }
 
+#[cfg(test)]
 impl ColorSpaceInfo {
     pub(crate) const BT601_LIMITED: Self = Self {
         ycbcr_enc: V4L2_YCBCR_ENC_601,
@@ -176,18 +179,14 @@ impl ColorSpaceInfo {
         colorspace: V4L2_COLORSPACE_REC709,
     };
 
-    pub(crate) const BT601_FULL: Self = Self {
-        ycbcr_enc: V4L2_YCBCR_ENC_601,
-        quantization: V4L2_QUANTIZATION_FULL_RANGE,
-        colorspace: 0,
-    };
-
     pub(crate) const BT709_FULL: Self = Self {
         ycbcr_enc: V4L2_YCBCR_ENC_709,
         quantization: V4L2_QUANTIZATION_FULL_RANGE,
         colorspace: V4L2_COLORSPACE_REC709,
     };
+}
 
+impl ColorSpaceInfo {
     /// Resolve effective YCbCr matrix following V4L2 default rules (falling back to
     /// `colorspace == V4L2_COLORSPACE_REC709` or HD resolution `>= 720p` when `DEFAULT`).
     pub(crate) fn matrix(self, width: u16, height: u16) -> YcbcrMatrix {

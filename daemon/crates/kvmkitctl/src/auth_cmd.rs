@@ -813,12 +813,13 @@ impl TermiosEchoGuard {
 
 impl Drop for TermiosEchoGuard {
     fn drop(&mut self) {
-        // Restore prior signal handlers first so our handler cannot fire after clearing the slot.
+        // Restore terminal echo before removing the recovery signal handlers so a SIGINT/SIGTERM
+        // arriving during teardown still leaves echo enabled.
+        let _ = unsafe { libc::tcsetattr(self.fd, libc::TCSANOW, &self.orig) };
         let _ = unsafe { libc::sigaction(libc::SIGTERM, &self.prev_sigterm, std::ptr::null_mut()) };
         let _ = unsafe { libc::sigaction(libc::SIGINT, &self.prev_sigint, std::ptr::null_mut()) };
         SAVED_TTY_VALID.store(false, Ordering::Release);
         SAVED_TTY_FD.store(-1, Ordering::Relaxed);
-        let _ = unsafe { libc::tcsetattr(self.fd, libc::TCSANOW, &self.orig) };
     }
 }
 
