@@ -78,7 +78,9 @@
         <button
           class="primary"
           disabled={pending || blocked || !image}
-          onclick={() => change(() => attachMedia(image.name))}
+          onclick={() => {
+            if (image) void change(() => attachMedia(image.name))
+          }}
         >
           Attach
         </button>
@@ -86,7 +88,8 @@
       <button
         disabled={!image || image.attached || pending}
         onclick={() => {
-          if (confirm('Delete ' + image.name + '?')) void change(() => deleteMedia(image.name))
+          if (image && confirm('Delete ' + image.name + '?'))
+            void change(() => deleteMedia(image.name))
         }}
       >
         Delete

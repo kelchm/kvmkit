@@ -19,7 +19,7 @@ Direct requests hardware acceleration first. A decoder failure requests an IDR a
 
 ### Input and switching
 
-`ControlClient` connects to `/api/ws/control`. A stage click requests capture. The client forwards keys and pointer reports only after a grant, clears capture on a newer owner generation and sends `release_all` on blur, page hide, Shift+Escape or a local port change. Reconnecting starts without a lease. `stageInput` maps absolute coordinates against the displayed image after fit, zoom and pan. A drag without capture pans the image.
+`ControlClient` connects to `/api/ws/control`. A stage click requests capture. The client forwards interactive keys and pointer reports only after a grant, clears capture on a newer owner generation and sends `release_all` on blur, page hide, Shift+Escape or a local port change; one-shot key combos use a separate `key_combo` message without holding a capture lease. Reconnecting starts without a lease. `stageInput` maps absolute coordinates against the displayed image after fit, zoom and pan. A drag without capture pans the image.
 
 The port picker displays the pending or last requested port. `switch-evidence.ts` labels the observed video transition separately. A repeated request with no HDMI transition shows “No transition observed”. While a paste or BIOS hold occupies the HID job slot, port requests are disabled and a floating control shows progress and cancellation.
 

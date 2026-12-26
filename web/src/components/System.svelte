@@ -36,7 +36,7 @@
     {#each status.audit_log as entry}
       <div class="log">
         <time datetime={entry.timestamp_rfc3339} title={entry.timestamp_rfc3339}>
-          {new Date(entry.timestamp_rfc3339).toLocaleTimeString()}
+          {new Date(entry.timestamp_rfc3339).toLocaleString()}
         </time>{entry.event}
       </div>
     {/each}

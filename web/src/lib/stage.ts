@@ -26,8 +26,14 @@ export function stageInput(stage: HTMLElement, state: () => StageState) {
     const s = state(),
       r = rect()
     if (!s.captured || s.blocked || !r.width || !r.height) return
+    const activeDrag =
+      e.type === 'pointermove' &&
+      e.buttons !== 0 &&
+      'pointerId' in e &&
+      touches.has((e as PointerEvent).pointerId)
     if (
       e.type !== 'pointerup' &&
+      !activeDrag &&
       (e.clientX < r.left || e.clientX > r.right || e.clientY < r.top || e.clientY > r.bottom)
     )
       return
