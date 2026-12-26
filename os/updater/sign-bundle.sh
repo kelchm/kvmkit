@@ -74,18 +74,21 @@ mkdir -p "$out_dir"
 tmp_bundle=$(mktemp "${output_bundle}.tmp.XXXXXX")
 tmp_hash=$(mktemp "${output_bundle}-hash.tmp.XXXXXX")
 cleanup() {
+  local rc=$?
   rm -f "$tmp_bundle" "$tmp_hash"
+  return "$rc"
 }
 trap cleanup EXIT
 
 rugix-bundler signatures sign \
-  "${intermediate_args[@]}" \
+  ${intermediate_args[@]+"${intermediate_args[@]}"} \
   "$unsigned_bundle" \
   "$sign_cert" \
   "$sign_key" \
   "$tmp_bundle"
 
 rugix-bundler hash "$tmp_bundle" > "$tmp_hash"
+chmod 0644 "$tmp_bundle" "$tmp_hash"
 mv -f "$tmp_bundle" "$output_bundle"
 mv -f "$tmp_hash" "${output_bundle}-hash"
 trap - EXIT

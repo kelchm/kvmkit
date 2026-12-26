@@ -5,27 +5,76 @@ let
 
   installTlsHook = pkgs.writeShellScript "kvmkit-acme-install" ''
     set -euo pipefail
-    src_dir="/var/lib/acme/${cfg.domain}"
-    dst_dir="/persist/kvmkit/tls"
+    src_dir="''${KVMKIT_ACME_SRC_DIR:-/var/lib/acme/${cfg.domain}}"
+    dst_dir="''${KVMKIT_ACME_DST_DIR:-/persist/kvmkit/tls}"
+    owner_user="''${KVMKIT_ACME_OWNER:-kvmkit}"
+    owner_group="''${KVMKIT_ACME_GROUP:-kvmkit}"
+    root_user="''${KVMKIT_ACME_ROOT_USER:-root}"
+    skip_reload="''${KVMKIT_ACME_SKIP_RELOAD:-0}"
 
-    ${pkgs.coreutils}/bin/install -d -m 0750 -o root -g kvmkit "$dst_dir"
+    verify_pair() {
+      local cert_file="$1"
+      local key_file="$2"
+      [ -s "$cert_file" ] && [ -s "$key_file" ] || return 1
+      ${pkgs.openssl}/bin/openssl x509 -in "$cert_file" -noout -checkend 0 >/dev/null 2>&1 || return 1
+      local cert_pub key_pub
+      cert_pub=$(${pkgs.openssl}/bin/openssl x509 -in "$cert_file" -pubkey -noout 2>/dev/null) || return 1
+      key_pub=$(${pkgs.openssl}/bin/openssl pkey -in "$key_file" -pubout 2>/dev/null) || return 1
+      [ -n "$cert_pub" ] && [ "$cert_pub" = "$key_pub" ]
+    }
 
-    # Stage certificate and 0600 kvmkit:kvmkit private key atomically with fsync before SIGHUP reload.
-    tmp_cert=$(${pkgs.coreutils}/bin/mktemp "$dst_dir/.cert.pem.XXXXXX")
-    tmp_key=$(${pkgs.coreutils}/bin/mktemp "$dst_dir/.key.pem.XXXXXX")
-    trap '${pkgs.coreutils}/bin/rm -f "$tmp_cert" "$tmp_key"' EXIT
+    install_pair() {
+      local in_cert="$1"
+      local in_key="$2"
+      local tmp_cert tmp_key
+      tmp_cert=$(${pkgs.coreutils}/bin/mktemp "$dst_dir/.cert.pem.XXXXXX")
+      tmp_key=$(${pkgs.coreutils}/bin/mktemp "$dst_dir/.key.pem.XXXXXX")
+      trap '${pkgs.coreutils}/bin/rm -f "$tmp_cert" "$tmp_key"' RETURN
 
-    ${pkgs.coreutils}/bin/install -m 0644 -o root -g kvmkit "$src_dir/fullchain.pem" "$tmp_cert"
-    ${pkgs.coreutils}/bin/install -m 0600 -o kvmkit -g kvmkit "$src_dir/key.pem" "$tmp_key"
-    ${pkgs.coreutils}/bin/sync "$tmp_cert" "$tmp_key"
+      ${pkgs.coreutils}/bin/install -m 0644 -o "$root_user" -g "$owner_group" "$in_cert" "$tmp_cert"
+      ${pkgs.coreutils}/bin/install -m 0600 -o "$owner_user" -g "$owner_group" "$in_key" "$tmp_key"
+      if ! verify_pair "$tmp_cert" "$tmp_key"; then
+        return 1
+      fi
+      ${pkgs.coreutils}/bin/sync "$tmp_cert" "$tmp_key"
+      ${pkgs.coreutils}/bin/mv -f "$tmp_cert" "$dst_dir/cert.pem"
+      ${pkgs.coreutils}/bin/mv -f "$tmp_key" "$dst_dir/key.pem"
+      ${pkgs.coreutils}/bin/sync "$dst_dir" || true
+      trap - RETURN
+    }
 
-    ${pkgs.coreutils}/bin/mv -f "$tmp_cert" "$dst_dir/cert.pem"
-    ${pkgs.coreutils}/bin/mv -f "$tmp_key" "$dst_dir/key.pem"
-    trap - EXIT
+    ${pkgs.coreutils}/bin/install -d -m 0750 -o "$root_user" -g "$owner_group" "$dst_dir"
 
-    if ${pkgs.systemd}/bin/systemctl is-active --quiet kvmkitd.service; then
-      ${pkgs.systemd}/bin/systemctl reload kvmkitd.service
+    if [ -r "$src_dir/fullchain.pem" ] && [ -r "$src_dir/key.pem" ] \
+      && install_pair "$src_dir/fullchain.pem" "$src_dir/key.pem"; then
+      if [ "$skip_reload" != "1" ] && ${pkgs.systemd}/bin/systemctl is-active --quiet kvmkitd.service; then
+        ${pkgs.systemd}/bin/systemctl reload kvmkitd.service
+      fi
+      exit 0
     fi
+
+    # Upstream ACME files are missing or mismatched (for example after power loss between copies).
+    # Remove broken upstream copies so the next ACME run re-provisions cleanly, never clobbering
+    # an existing valid identity in $dst_dir.
+    echo "WARNING: ACME certificate/key pair in $src_dir is incomplete or mismatched; triggering recovery" >&2
+    ${pkgs.coreutils}/bin/rm -f "$src_dir/fullchain.pem" "$src_dir/cert.pem" "$src_dir/key.pem" "$src_dir/full.pem"
+
+    if verify_pair "$dst_dir/cert.pem" "$dst_dir/key.pem"; then
+      echo "WARNING: Keeping existing valid TLS identity in $dst_dir" >&2
+      exit 0
+    fi
+
+    # Initial issuance was interrupted before any valid identity existed; install a short-lived
+    # self-signed ECDSA P-256 bootstrap certificate so kvmkitd can still start until ACME recovers.
+    boot_cert=$(${pkgs.coreutils}/bin/mktemp "$dst_dir/.bootstrap-cert.XXXXXX")
+    boot_key=$(${pkgs.coreutils}/bin/mktemp "$dst_dir/.bootstrap-key.XXXXXX")
+    trap '${pkgs.coreutils}/bin/rm -f "$boot_cert" "$boot_key"' EXIT
+    ${pkgs.openssl}/bin/openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:prime256v1 \
+      -nodes -days 7 -subj "/CN=${cfg.domain}" \
+      -keyout "$boot_key" -out "$boot_cert" >/dev/null 2>&1
+    install_pair "$boot_cert" "$boot_key"
+    ${pkgs.coreutils}/bin/rm -f "$boot_cert" "$boot_key"
+    trap - EXIT
   '';
 in
 {
@@ -76,7 +125,7 @@ in
     # Allow acme-order-renew's root ExecStartPost=+ hook to write into /persist/kvmkit/tls under
     # ProtectSystem=strict; directory permissions (0750 root:kvmkit) still keep unprivileged acme out.
     systemd.services."acme-order-renew-${cfg.domain}".serviceConfig.ReadWritePaths = [
-      "/persist/kvmkit/tls"
+      "-/persist/kvmkit/tls"
     ];
 
     # Create /persist/acme and /var/lib/acme via tmpfiles before bind-mounting /var/lib/acme,
@@ -113,7 +162,8 @@ in
       }
     ];
 
-    # Sync the bootstrap or persisted ACME certificate into /persist/kvmkit/tls before kvmkitd starts.
+    # Sync the bootstrap or persisted ACME certificate into /persist/kvmkit/tls before kvmkitd starts,
+    # recovering cleanly even if initial issuance was interrupted before fullchain.pem existed.
     systemd.services.kvmkit-acme-sync = {
       description = "Install ACME certificate with 0600 kvmkit key before kvmkitd starts";
       wantedBy = [ "multi-user.target" ];
@@ -121,7 +171,6 @@ in
       requires = [ "var-lib-acme.mount" ];
       wants = [ "acme-${cfg.domain}.service" ];
       before = [ "kvmkitd.service" ];
-      unitConfig.ConditionPathExists = "/var/lib/acme/${cfg.domain}/fullchain.pem";
       serviceConfig = {
         Type = "oneshot";
         RemainAfterExit = true;

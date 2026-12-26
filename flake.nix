@@ -144,7 +144,70 @@
             assert lib.elem "acme-kvm.example.test.service" cfg.systemd.services.kvmkitd.after;
             assert lib.elem "kvmkit-acme-sync.service" cfg.systemd.services.kvmkitd.after;
             assert cfg.kvmkit.appliance.healthCommit.probeUrl == "https://[::1]:443/api/auth/session";
-            pkgs.runCommand "kvmkit-feature-modules-eval" { } ''
+            pkgs.runCommand "kvmkit-feature-modules-eval" {
+              nativeBuildInputs = [ pkgs.openssl pkgs.coreutils ];
+            } ''
+              # Exercise the evaluated ACME install hook across valid issuance,
+              # interrupted renewal (mismatched upstream pair), and interrupted initial issuance.
+              hook=${lib.escapeShellArg acmeCert.postRun}
+              work="$TMPDIR/acme-test"
+              mkdir -p "$work/src" "$work/dst" "$work/dst-init"
+              me=$(id -un)
+              grp=$(id -gn)
+
+              openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:prime256v1 \
+                -nodes -days 30 -subj "/CN=kvm.example.test" \
+                -keyout "$work/k1.pem" -out "$work/c1.pem" 2>/dev/null
+              openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:prime256v1 \
+                -nodes -days 30 -subj "/CN=kvm.example.test" \
+                -keyout "$work/k2.pem" -out "$work/c2.pem" 2>/dev/null
+
+              # 1. Valid matching pair installs cleanly with 0600 private key.
+              cp "$work/c1.pem" "$work/src/fullchain.pem"
+              cp "$work/k1.pem" "$work/src/key.pem"
+              KVMKIT_ACME_SRC_DIR="$work/src" \
+              KVMKIT_ACME_DST_DIR="$work/dst" \
+              KVMKIT_ACME_OWNER="$me" \
+              KVMKIT_ACME_GROUP="$grp" \
+              KVMKIT_ACME_ROOT_USER="$me" \
+              KVMKIT_ACME_SKIP_RELOAD=1 \
+                "$hook"
+              cmp -s "$work/c1.pem" "$work/dst/cert.pem"
+              cmp -s "$work/k1.pem" "$work/dst/key.pem"
+              [ "$(stat -c '%a' "$work/dst/key.pem")" = "600" ]
+
+              # 2. Interrupted renewal (c2 cert + k1 key mismatch) preserves working dst identity
+              #    and cleans broken upstream fullchain.pem so ACME repairs on next run.
+              cp "$work/c2.pem" "$work/src/fullchain.pem"
+              cp "$work/k1.pem" "$work/src/key.pem"
+              KVMKIT_ACME_SRC_DIR="$work/src" \
+              KVMKIT_ACME_DST_DIR="$work/dst" \
+              KVMKIT_ACME_OWNER="$me" \
+              KVMKIT_ACME_GROUP="$grp" \
+              KVMKIT_ACME_ROOT_USER="$me" \
+              KVMKIT_ACME_SKIP_RELOAD=1 \
+                "$hook"
+              cmp -s "$work/c1.pem" "$work/dst/cert.pem"
+              cmp -s "$work/k1.pem" "$work/dst/key.pem"
+              [ ! -e "$work/src/fullchain.pem" ]
+
+              # 3. Interrupted initial issuance (mismatched src, empty dst) generates a valid
+              #    matching bootstrap pair so kvmkitd startup is never permanently wedged.
+              cp "$work/c2.pem" "$work/src/fullchain.pem"
+              cp "$work/k1.pem" "$work/src/key.pem"
+              KVMKIT_ACME_SRC_DIR="$work/src" \
+              KVMKIT_ACME_DST_DIR="$work/dst-init" \
+              KVMKIT_ACME_OWNER="$me" \
+              KVMKIT_ACME_GROUP="$grp" \
+              KVMKIT_ACME_ROOT_USER="$me" \
+              KVMKIT_ACME_SKIP_RELOAD=1 \
+                "$hook"
+              [ ! -e "$work/src/fullchain.pem" ]
+              [ "$(stat -c '%a' "$work/dst-init/key.pem")" = "600" ]
+              pub_c=$(openssl x509 -in "$work/dst-init/cert.pem" -pubkey -noout)
+              pub_k=$(openssl pkey -in "$work/dst-init/key.pem" -pubout)
+              [ "$pub_c" = "$pub_k" ]
+
               printf '%s\n' ${lib.escapeShellArg toplevelDrv} > "$out"
             '';
         in
