@@ -10,10 +10,11 @@
 result
 result-*
 
-# Go build and coverage artifacts
-*.out
+# Rust build and coverage artifacts
+target/
+*.profraw
+*.profdata
 coverage.txt
-daemon/bin/
 
 # Web build artifacts and dependencies
 web/node_modules/

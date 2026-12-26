@@ -1,6 +1,6 @@
 # Working on kvmkit
 
-`kvmkit` is an immutable, `dm-verity`-verified A/B IP-KVM operating system, Go KVM daemon (`kvmkitd` + `kvmkitctl`), and Svelte 5 web console. [`README.md`](README.md) says where the project stands and what lives in each folder, and [`ARCHITECTURE.md`](ARCHITECTURE.md) maps the boundaries, core guarantees, and settled technical decisions.
+`kvmkit` is an immutable, `dm-verity`-verified A/B IP-KVM operating system, Rust KVM daemon (`kvmkitd` + `kvmkitctl`), and Svelte 5 web console. [`README.md`](README.md) says where the project stands and what lives in each folder, and [`ARCHITECTURE.md`](ARCHITECTURE.md) maps the boundaries, core guarantees, and settled technical decisions.
 
 ## Skills
 
@@ -46,13 +46,14 @@ Never add `Co-Authored-By:` trailers for AI models or agents to commits or squas
 
 ## Stack rules
 
-### Go daemon (`daemon/`)
+### Rust daemon (`daemon/`)
 
-- Keep board and SoC specifics behind explicit interfaces (`capture.Source`, `encode.Encoder`, `hid.Sink`, `switch.Controller`).
-- Keep Rockchip MPP `cgo` bindings behind `-tags rkmpp` so `go test ./...` and default builds succeed on macOS and x86_64/ARM64 Linux without vendor SDKs.
-- Write to `/dev/hidgN` via raw `O_NONBLOCK` syscalls (`unix.Open`/`unix.Write`/`unix.Poll`) rather than Go's runtime epoll netpoller, which conflicts with the kernel `f_hid` driver.
-- Keep the USB gadget pure HID (`00/00/00`) by default; link read-only `mass_storage` only on explicit attach and warn on USB re-enumeration.
-- Keep `kvmkitctl` strictly on the same serialized HID/switch lock as `kvmkitd`; never write directly to `/dev/hidgN` from a second process while `kvmkitd` holds it.
+- Keep board and SoC specifics behind explicit traits (`CaptureSource`, `VideoEncoder`, `AudioSource`, `HidSink`, `SwitchController`).
+- Keep Rockchip MPP FFI bindings behind `--features rkmpp` so `cargo test` and default builds succeed on macOS and x86_64/ARM64 Linux without vendor SDKs.
+- Use plain `cargo` (never override `CARGO_TARGET_DIR` to scratch paths) and enforce `cargo clippy --workspace --all-targets -- -D warnings`.
+- Write to `/dev/hidgN` via raw `O_NONBLOCK` syscalls (`open`/`write`/`poll`) with bounded per-report and cumulative deadlines rather than async epoll wrappers over `f_hid`.
+- Keep the USB gadget pure HID (`00/00/00`) by default; link strictly read-only `mass_storage` only on explicit attach and warn on USB re-enumeration.
+- Keep `kvmkitctl` strictly on the same serialized HID/switch coordinator as `kvmkitd` via local IPC; never write directly to `/dev/hidgN` from a second process while `kvmkitd` holds it.
 
 ### Web console (`web/`)
 
@@ -66,7 +67,7 @@ Never add `Co-Authored-By:` trailers for AI models or agents to commits or squas
 
 - Target NixOS `image-based-appliance` + `perlless`, EROFS Zstd (`--hard-dereference`), `dm-verity`, and `rugix-ctrl` in userspace-only mode.
 - Keep user features (`vpn-tailscale`, `vpn-netbird`, `vpn-wireguard`, `acme`, `metrics`) as composable NixOS modules without arbitrary runtime boot hooks in `/persist`.
-- When adding the first dependency manifests (`go.mod`, `package.json`, `flake.lock`), Dockerfiles, or GitHub Actions workflows, add `.github/renovate.json5` and a scheduled vulnerability audit workflow (`govulncheck`, `pnpm audit`) alongside them.
+- When adding the first dependency manifests (`Cargo.toml`, `package.json`, `flake.lock`), Dockerfiles, or GitHub Actions workflows, add `.github/renovate.json5`, `deny.toml`, and a scheduled vulnerability audit workflow (`cargo deny check advisories`, `pnpm audit`) alongside them.
 
 ## Writing tests that do not depend on timing
 
