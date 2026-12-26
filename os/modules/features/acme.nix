@@ -12,6 +12,21 @@ let
     root_user="''${KVMKIT_ACME_ROOT_USER:-root}"
     skip_reload="''${KVMKIT_ACME_SKIP_RELOAD:-0}"
 
+    tmp_cert=""
+    tmp_key=""
+    backup_cert=""
+    boot_cert=""
+    boot_key=""
+    cleanup() {
+      ${pkgs.coreutils}/bin/rm -f \
+        ''${tmp_cert:+"$tmp_cert"} \
+        ''${tmp_key:+"$tmp_key"} \
+        ''${backup_cert:+"$backup_cert"} \
+        ''${boot_cert:+"$boot_cert"} \
+        ''${boot_key:+"$boot_key"}
+    }
+    trap cleanup EXIT
+
     verify_pair() {
       local cert_file="$1"
       local key_file="$2"
@@ -26,19 +41,39 @@ let
     install_pair() {
       local in_cert="$1"
       local in_key="$2"
-      local tmp_cert tmp_key
       tmp_cert=$(${pkgs.coreutils}/bin/mktemp "$dst_dir/.cert.pem.XXXXXX")
       tmp_key=$(${pkgs.coreutils}/bin/mktemp "$dst_dir/.key.pem.XXXXXX")
-      trap '${pkgs.coreutils}/bin/rm -f "$tmp_cert" "$tmp_key"' EXIT
+      backup_cert=""
 
       ${pkgs.coreutils}/bin/install -m 0644 -o "$root_user" -g "$owner_group" "$in_cert" "$tmp_cert"
       ${pkgs.coreutils}/bin/install -m 0600 -o "$owner_user" -g "$owner_group" "$in_key" "$tmp_key"
       verify_pair "$tmp_cert" "$tmp_key"
       ${pkgs.coreutils}/bin/sync "$tmp_cert" "$tmp_key"
+
+      if [ -f "$dst_dir/cert.pem" ] && [ ! -L "$dst_dir/cert.pem" ]; then
+        backup_cert=$(${pkgs.coreutils}/bin/mktemp "$dst_dir/.cert.pem.prev.XXXXXX")
+        ${pkgs.coreutils}/bin/install -m 0644 -o "$root_user" -g "$owner_group" "$dst_dir/cert.pem" "$backup_cert"
+        ${pkgs.coreutils}/bin/sync "$backup_cert"
+      fi
+
       ${pkgs.coreutils}/bin/mv -f "$tmp_cert" "$dst_dir/cert.pem"
-      ${pkgs.coreutils}/bin/mv -f "$tmp_key" "$dst_dir/key.pem"
+      tmp_cert=""
+      if ! ${pkgs.coreutils}/bin/mv -f "$tmp_key" "$dst_dir/key.pem"; then
+        if [ -n "$backup_cert" ] && [ -f "$backup_cert" ]; then
+          ${pkgs.coreutils}/bin/mv -f "$backup_cert" "$dst_dir/cert.pem" || true
+          backup_cert=""
+        else
+          ${pkgs.coreutils}/bin/rm -f "$dst_dir/cert.pem" || true
+        fi
+        ${pkgs.coreutils}/bin/sync "$dst_dir" || true
+        return 1
+      fi
+      tmp_key=""
+      if [ -n "$backup_cert" ]; then
+        ${pkgs.coreutils}/bin/rm -f "$backup_cert"
+        backup_cert=""
+      fi
       ${pkgs.coreutils}/bin/sync "$dst_dir" || true
-      trap - EXIT
     }
 
     ${pkgs.coreutils}/bin/install -d -m 0750 -o "$root_user" -g "$owner_group" "$dst_dir"
@@ -68,13 +103,10 @@ let
     # self-signed ECDSA P-256 bootstrap certificate so kvmkitd can still start until ACME recovers.
     boot_cert=$(${pkgs.coreutils}/bin/mktemp "$dst_dir/.bootstrap-cert.XXXXXX")
     boot_key=$(${pkgs.coreutils}/bin/mktemp "$dst_dir/.bootstrap-key.XXXXXX")
-    trap '${pkgs.coreutils}/bin/rm -f "$boot_cert" "$boot_key"' EXIT
     ${pkgs.openssl}/bin/openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:prime256v1 \
       -nodes -days 7 -subj "/CN=${cfg.domain}" \
       -keyout "$boot_key" -out "$boot_cert" >/dev/null 2>&1
     install_pair "$boot_cert" "$boot_key"
-    ${pkgs.coreutils}/bin/rm -f "$boot_cert" "$boot_key"
-    trap - EXIT
   '';
 in
 {

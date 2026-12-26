@@ -119,6 +119,7 @@ let
       chown root:root "$tmp"
       ${pkgs.coreutils}/bin/sync "$tmp"
       mv -f "$tmp" "$saved_file"
+      ${pkgs.coreutils}/bin/sync /persist/kvmkit || true
       trap - EXIT
     fi
   '';
@@ -255,9 +256,9 @@ in
     };
 
     persistFsType = lib.mkOption {
-      type = lib.types.str;
+      type = lib.types.enum [ "ext4" ];
       default = "ext4";
-      description = "Filesystem type for /persist.";
+      description = "Filesystem type for /persist (matches initramfs e2fsck/ext4 recovery).";
     };
 
     mediaDevice = lib.mkOption {

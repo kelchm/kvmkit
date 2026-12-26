@@ -287,7 +287,9 @@ let
             echo "$session_json" | jq -e '.authenticated == false and .configured == true' >/dev/null \
               || fail "unexpected /api/auth/session payload: $session_json"
             grep -qi "^content-security-policy:.*default-src 'self'" /tmp/api-hdrs \
-              || fail "missing strict Content-Security-Policy header"
+              || fail "missing default-src 'self' in Content-Security-Policy header"
+            grep -qi "^content-security-policy:.*script-src 'self'" /tmp/api-hdrs \
+              || fail "missing script-src 'self' in Content-Security-Policy header"
 
             index_html=$(curl -fsSk https://127.0.0.1:443/) || fail "curl GET / failed"
             echo "$index_html" | grep -q '/assets/' \

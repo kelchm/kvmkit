@@ -2,11 +2,14 @@
 
 let
   cfg = config.kvmkit.features.metrics;
-  port =
-    let
-      parts = lib.splitString ":" cfg.listenAddr;
-    in
-    lib.toInt (lib.last parts);
+  parts = lib.splitString ":" cfg.listenAddr;
+  port = lib.toInt (lib.last parts);
+  rawHost = lib.concatStringsSep ":" (lib.init parts);
+  host = lib.removePrefix "[" (lib.removeSuffix "]" rawHost);
+  isLoopback =
+    host == "localhost"
+    || host == "::1"
+    || lib.hasPrefix "127." host;
 in
 {
   options.kvmkit.features.metrics = {
@@ -26,6 +29,13 @@ in
   };
 
   config = lib.mkIf cfg.enable {
+    assertions = [
+      {
+        assertion = cfg.interface == null || !isLoopback;
+        message = "kvmkit.features.metrics.interface cannot be set when listenAddr (${cfg.listenAddr}) binds a loopback address; bind the interface IP or a non-loopback address instead.";
+      }
+    ];
+
     services.kvmkit.metricsListenAddr = cfg.listenAddr;
 
     kvmkit.appliance.firewall = lib.mkIf (cfg.interface != null) {

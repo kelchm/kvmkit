@@ -120,7 +120,7 @@
                       };
                       metrics = {
                         enable = true;
-                        listenAddr = "127.0.0.1:9100";
+                        listenAddr = "0.0.0.0:9100";
                         interface = "tailscale0";
                       };
                     };
@@ -144,6 +144,9 @@
             assert lib.elem "acme-kvm.example.test.service" cfg.systemd.services.kvmkitd.after;
             assert lib.elem "kvmkit-acme-sync.service" cfg.systemd.services.kvmkitd.after;
             assert cfg.kvmkit.appliance.healthCommit.probeUrl == "https://[::1]:443/api/auth/session";
+            assert cfg.systemd.services.kvmkitd.serviceConfig.CapabilityBoundingSet == "CAP_NET_BIND_SERVICE";
+            assert cfg.systemd.services.kvmkitd.serviceConfig.AmbientCapabilities == "CAP_NET_BIND_SERVICE";
+            assert !(cfg.boot.kernel.sysctl ? "net.ipv4.ip_unprivileged_port_start");
             pkgs.runCommand "kvmkit-feature-modules-eval" {
               nativeBuildInputs = [ pkgs.openssl pkgs.coreutils ];
             } ''

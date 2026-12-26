@@ -249,17 +249,17 @@ in
         description = "Ignore mutable authFile when true.";
       };
       sessionIdleSecs = lib.mkOption {
-        type = lib.types.int;
+        type = lib.types.ints.positive;
         default = 8 * 3600;
         description = "Browser session idle timeout in seconds.";
       };
       sessionMaxAgeSecs = lib.mkOption {
-        type = lib.types.int;
+        type = lib.types.ints.positive;
         default = 24 * 3600;
         description = "Browser session absolute lifetime in seconds.";
       };
       maxSessions = lib.mkOption {
-        type = lib.types.int;
+        type = lib.types.ints.positive;
         default = 16;
         description = "Maximum concurrent browser sessions.";
       };
@@ -310,17 +310,17 @@ in
         description = "DOM KeyboardEvent.code prefix sequence sent before the port digit.";
       };
       keyHoldMs = lib.mkOption {
-        type = lib.types.int;
+        type = lib.types.ints.unsigned;
         default = 75;
         description = "Switch hotkey press duration in milliseconds.";
       };
       interKeyMs = lib.mkOption {
-        type = lib.types.int;
+        type = lib.types.ints.unsigned;
         default = 250;
         description = "Delay between switch hotkey keystrokes in milliseconds.";
       };
       observeTimeoutMs = lib.mkOption {
-        type = lib.types.int;
+        type = lib.types.ints.unsigned;
         default = 3500;
         description = "Video transition observation window in milliseconds.";
       };
@@ -338,12 +338,12 @@ in
         description = "Directory containing read-only virtual media images.";
       };
       minFreeBytes = lib.mkOption {
-        type = lib.types.int;
+        type = lib.types.ints.unsigned;
         default = 1024 * 1024 * 1024;
         description = "Minimum free bytes required on media filesystem after upload.";
       };
       maxUploadBytes = lib.mkOption {
-        type = lib.types.int;
+        type = lib.types.ints.positive;
         default = 16 * 1024 * 1024 * 1024;
         description = "Maximum size in bytes for a single uploaded image.";
       };
@@ -395,11 +395,6 @@ in
       createHome = false;
       shell = "${pkgs.util-linux}/bin/nologin";
     };
-
-    # Permit unprivileged kvmkitd to bind its configured HTTPS port (e.g. 443)
-    # with an empty CapabilityBoundingSet while keeping lower ports (< 443) privileged.
-    boot.kernel.sysctl."net.ipv4.ip_unprivileged_port_start" =
-      lib.mkIf (cfg.httpsPort < 1024) (lib.mkDefault cfg.httpsPort);
 
     environment.systemPackages = [ cfg.package ];
 
@@ -481,8 +476,8 @@ in
         RestrictNamespaces = true;
         SystemCallArchitectures = "native";
         SystemCallFilter = [ "@system-service" ];
-        CapabilityBoundingSet = "";
-        AmbientCapabilities = "";
+        CapabilityBoundingSet = if cfg.httpsPort < 1024 then "CAP_NET_BIND_SERVICE" else "";
+        AmbientCapabilities = if cfg.httpsPort < 1024 then "CAP_NET_BIND_SERVICE" else "";
 
         DevicePolicy = "closed";
         DeviceAllow = [
