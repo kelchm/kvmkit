@@ -133,6 +133,17 @@ enum Command {
         #[arg(long)]
         rootfs: PathBuf,
     },
+    #[command(name = "stage-trial")]
+    StageTrial {
+        #[arg(long)]
+        slot: Group,
+        #[arg(long)]
+        fit: PathBuf,
+        #[arg(long)]
+        rootfs: PathBuf,
+        #[arg(long = "rootfs-dev")]
+        rootfs_dev: PathBuf,
+    },
     Promote {
         #[arg(long = "expected-fit-sha256")]
         expected_fit_sha256: String,
@@ -226,6 +237,14 @@ impl Controller {
                 let image = fit::read(fit)?;
                 image.verify_rootfs(rootfs)?;
                 println!("{}", serde_json::to_string(&image)?);
+            }
+            StageTrial {
+                slot,
+                ref fit,
+                ref rootfs,
+                ref rootfs_dev,
+            } => {
+                self.stage_trial(slot, fit, rootfs, rootfs_dev)?;
             }
             CheckSafeForTrial => self.check_safe_for_trial()?,
             Promote {

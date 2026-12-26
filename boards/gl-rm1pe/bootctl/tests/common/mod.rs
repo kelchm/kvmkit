@@ -7,24 +7,80 @@ pub const B: &str = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb
 pub const DTB: &[u8] = b"test device tree";
 
 pub const SALT: [u8; 32] = [0x47; 32];
-pub const OFFSET: usize = 16 * 4096;
+const BLOCK: usize = 4096;
+const DATA_BLOCKS: usize = 129; // Two leaf blocks, including a partial one.
+pub const OFFSET: usize = DATA_BLOCKS * BLOCK;
+pub const TOTAL: usize = OFFSET + 4 * BLOCK;
+const INIT: &[u8] = b"init\n";
+
+pub fn trial_pair() -> (Vec<u8>, String) {
+    let mut image = vec![0; OFFSET];
+    for (i, block) in image.chunks_mut(BLOCK).enumerate() {
+        block.fill(i as u8);
+    }
+    let mut sb = [0; BLOCK];
+    sb[..8].copy_from_slice(b"verity\0\0");
+    sb[8..12].copy_from_slice(&1u32.to_le_bytes());
+    sb[12..16].copy_from_slice(&1u32.to_le_bytes());
+    sb[32..38].copy_from_slice(b"sha256");
+    sb[64..68].copy_from_slice(&(BLOCK as u32).to_le_bytes());
+    sb[68..72].copy_from_slice(&(BLOCK as u32).to_le_bytes());
+    sb[72..80].copy_from_slice(&(DATA_BLOCKS as u64).to_le_bytes());
+    sb[80..82].copy_from_slice(&32u16.to_le_bytes());
+    sb[88..120].copy_from_slice(&SALT);
+
+    let hash = |block: &[u8]| {
+        Sha256::new()
+            .chain_update(SALT)
+            .chain_update(block)
+            .finalize()
+    };
+    let mut levels = Vec::new();
+    let mut children = image.as_slice();
+    loop {
+        let mut level: Vec<u8> = children.chunks_exact(BLOCK).flat_map(hash).collect();
+        align(&mut level, BLOCK);
+        levels.push(level);
+        children = levels.last().unwrap();
+        if children.len() == BLOCK {
+            break;
+        }
+    }
+    let root = format!("{:x}", hash(children));
+    image.extend(sb);
+    for level in levels.into_iter().rev() {
+        image.extend(level);
+    }
+    assert_eq!(image.len(), TOTAL);
+    (image, root)
+}
 
 pub fn fingerprint(kernel: &[u8], hash: &str) -> String {
+    fingerprint_with_init(kernel, INIT, hash)
+}
+
+pub fn fingerprint_with_init(kernel: &[u8], init: &[u8], hash: &str) -> String {
     format!(
         "{:x}",
-        Sha256::digest([kernel, DTB, hash.as_bytes()].concat())
+        Sha256::digest([kernel, DTB, init, hash.as_bytes()].concat())
     )
 }
 
 pub fn slot_env(kernel: &[u8], hash: &str) -> String {
     let fp = fingerprint(kernel, hash);
-    format!("ROOT_HASH={hash}\nBOOT_FINGERPRINT={fp}\nDATA_BLOCKS=16\nHASH_OFFSET={OFFSET}\n")
+    format!(
+        "ROOT_HASH={hash}\nBOOT_FINGERPRINT={fp}\nDATA_BLOCKS={DATA_BLOCKS}\nHASH_OFFSET={OFFSET}\nTOTAL_BYTES={TOTAL}\n"
+    )
 }
 
 pub fn archive(name: &str, env: &str) -> Vec<u8> {
+    archive_with_init(name, env, INIT)
+}
+
+pub fn archive_with_init(name: &str, env: &str, init: &[u8]) -> Vec<u8> {
     let mut cpio = Vec::new();
     for (path, contents) in [
-        ("init", b"init".as_slice()),
+        ("/.//./init", init),
         (name, env.as_bytes()),
         ("/./salt.bin", &SALT),
         ("TRAILER!!!", b""),

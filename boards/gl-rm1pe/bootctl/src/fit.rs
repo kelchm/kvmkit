@@ -1,12 +1,22 @@
 //! External FITs for the GL-RM1PE's 32 MiB boot and recovery partitions.
 
-use std::{collections::BTreeMap, fs::File, io::Read, os::unix::fs::FileExt, path::Path};
+use std::{
+    collections::BTreeMap,
+    fs::File,
+    io::Read,
+    os::unix::fs::{FileExt, FileTypeExt},
+    path::Path,
+};
 
 use anyhow::{Context, Result, bail, ensure};
 use serde::Serialize;
 use sha2::{Digest, Sha256};
 
 use crate::{initramfs, resource};
+
+const BLOCK: u64 = 4096;
+const HASHES_PER_BLOCK: u64 = BLOCK / 32;
+type Block = [u8; BLOCK as usize];
 
 const PARTITION_SIZE: u64 = 32 * 1024 * 1024;
 
@@ -15,11 +25,14 @@ pub struct VerifiedFit {
     header_size: usize,
     total_bytes: usize,
     images: Vec<String>,
+    pub fit_sha256: String,
     pub verity_roothash: String,
     pub boot_fingerprint: String,
     dtb_matches_resource: bool,
     #[serde(skip)]
     hash_offset: u64,
+    #[serde(skip)]
+    pub rootfs_bytes: u64,
     #[serde(skip)]
     salt: [u8; 32],
     // Promote this exact snapshot, including any holes between payloads.
@@ -28,15 +41,25 @@ pub struct VerifiedFit {
 }
 
 pub fn read(path: &Path) -> Result<VerifiedFit> {
+    verify(read_bytes(&File::open(path)?)?)
+        .with_context(|| format!("invalid FIT in {}", path.display()))
+}
+
+// An unrecognized primary may be stock. An I/O failure must not be mistaken
+// for stock and cause staging to skip protection of the committed rootfs.
+pub fn primary(file: &File) -> Result<Option<VerifiedFit>> {
+    Ok(verify(read_bytes(file)?).ok())
+}
+
+fn read_bytes(file: &File) -> Result<Vec<u8>> {
     let mut bytes = Vec::new();
-    let file = File::open(path)?;
     let metadata = file.metadata()?;
     ensure!(
         !metadata.is_file() || metadata.len() <= PARTITION_SIZE,
         "FIT exceeds 32 MiB"
     );
     file.take(PARTITION_SIZE).read_to_end(&mut bytes)?;
-    verify(bytes).with_context(|| format!("invalid FIT in {}", path.display()))
+    Ok(bytes)
 }
 
 fn verify(mut bytes: Vec<u8>) -> Result<VerifiedFit> {
@@ -95,6 +118,7 @@ fn verify(mut bytes: Vec<u8>) -> Result<VerifiedFit> {
     let fingerprint = Sha256::new()
         .chain_update(kernel)
         .chain_update(fdt)
+        .chain_update(&slot.init_script)
         .chain_update(slot.root_hash.as_bytes())
         .finalize();
     ensure!(
@@ -107,7 +131,9 @@ fn verify(mut bytes: Vec<u8>) -> Result<VerifiedFit> {
         header_size,
         total_bytes,
         images,
+        fit_sha256: format!("{:x}", Sha256::digest(&bytes)),
         verity_roothash: slot.root_hash,
+        rootfs_bytes: slot.total_bytes,
         boot_fingerprint: slot.boot_fingerprint,
         hash_offset: slot.hash_offset,
         salt: slot.salt,
@@ -117,34 +143,123 @@ fn verify(mut bytes: Vec<u8>) -> Result<VerifiedFit> {
 }
 
 impl VerifiedFit {
+    fn salted_hash(&self, block: &Block) -> sha2::digest::Output<Sha256> {
+        Sha256::new()
+            .chain_update(self.salt)
+            .chain_update(block)
+            .finalize()
+    }
+
+    // Match the initramfs probe. Short mock partitions may not contain both halves.
+    pub fn matches_slot(&self, file: &File, offset: u64) -> Result<bool> {
+        let meta = file.metadata()?;
+        let sb = offset + self.hash_offset;
+        if meta.is_file() && meta.len() < sb + 2 * BLOCK {
+            return Ok(false);
+        }
+        let mut block = [0; BLOCK as usize];
+        file.read_exact_at(&mut block, sb)?;
+        if &block[..8] != b"verity\0\0" {
+            return Ok(false);
+        }
+        file.read_exact_at(&mut block, sb + BLOCK)?;
+        Ok(self.matches_root(&block))
+    }
+
+    fn matches_root(&self, block: &Block) -> bool {
+        let hash = self.salted_hash(block);
+        format!("{hash:x}") == self.verity_roothash
+    }
+
+    fn check_superblock(&self, sb: &Block) -> Result<()> {
+        ensure!(&sb[..8] == b"verity\0\0", "bad verity magic");
+        ensure!(
+            sb[8..12] == 1u32.to_le_bytes()
+                && sb[12..16] == 1u32.to_le_bytes()
+                && &sb[32..39] == b"sha256\0"
+                && sb[64..68] == (BLOCK as u32).to_le_bytes()
+                && sb[68..72] == (BLOCK as u32).to_le_bytes()
+                && sb[72..80] == (self.hash_offset / BLOCK).to_le_bytes()
+                && sb[80..82] == 32u16.to_le_bytes()
+                && sb[88..120] == self.salt,
+            "verity superblock does not match FIT"
+        );
+        Ok(())
+    }
+
     pub fn verify_rootfs(&self, path: &Path) -> Result<()> {
-        const BLOCK: u64 = 4096;
+        self.verified_rootfs(path).map(|_| ())
+    }
+
+    // Return the same open image and the digest of the extent to copy. Positioned
+    // reads leave the source at byte zero for staging.
+    pub fn verified_rootfs(&self, path: &Path) -> Result<(File, [u8; 32])> {
         let file = File::open(path)?;
         let meta = file.metadata()?;
         ensure!(
-            meta.is_file() && meta.len() <= 512 * 1024 * 1024,
-            "expected rootfs image of at most 512 MiB"
+            meta.file_type().is_block_device()
+                || (meta.is_file() && meta.len() == self.rootfs_bytes),
+            "truncated or oversized rootfs image (expected TOTAL_BYTES, at most 512 MiB)"
         );
-        ensure!(
-            self.hash_offset
-                .checked_add(2 * BLOCK)
-                .is_some_and(|end| end <= meta.len()),
-            "truncated rootfs image"
-        );
-        let mut magic = [0; 8];
-        file.read_exact_at(&mut magic, self.hash_offset)?;
-        ensure!(&magic == b"verity\0\0", "bad verity magic");
+        let digest = self.verify_rootfs_at(&file, 0)?;
+        Ok((file, digest))
+    }
+
+    pub fn verify_rootfs_at(&self, file: &File, base: u64) -> Result<[u8; 32]> {
         let mut block = [0; BLOCK as usize];
-        file.read_exact_at(&mut block, self.hash_offset + BLOCK)?;
-        let hash = Sha256::new()
-            .chain_update(self.salt)
-            .chain_update(block)
-            .finalize();
+        file.read_exact_at(&mut block, base + self.hash_offset)?;
+        self.check_superblock(&block)?;
+
+        // Format 1 stores the root first. Walk upwards from the data, placing
+        // each successive level immediately before the previous one on disk.
+        let mut count = self.hash_offset / BLOCK;
+        let mut levels = vec![count.div_ceil(HASHES_PER_BLOCK)];
+        while let Some(&n) = levels.last()
+            && n > 1
+        {
+            levels.push(n.div_ceil(HASHES_PER_BLOCK));
+        }
+        let hash_blocks = levels.iter().sum::<u64>();
         ensure!(
-            format!("{hash:x}") == self.verity_roothash,
+            self.hash_offset + (1 + hash_blocks) * BLOCK == self.rootfs_bytes,
+            "inconsistent verity tree extent"
+        );
+        let mut start = 0;
+        let mut parent_start = self.rootfs_bytes;
+        let mut digest = Sha256::new();
+        for parents in levels {
+            parent_start -= parents * BLOCK;
+            for parent in 0..parents {
+                // Unused slots in the last block of each level must be zero.
+                let mut expected = [0; BLOCK as usize];
+                let first = parent * HASHES_PER_BLOCK;
+                for child in first..count.min(first + HASHES_PER_BLOCK) {
+                    file.read_exact_at(&mut block, base + start + child * BLOCK)?;
+                    if start == 0 {
+                        digest.update(&block[..]);
+                    }
+                    let slot = ((child - first) * 32) as usize;
+                    expected[slot..slot + 32].copy_from_slice(&self.salted_hash(&block));
+                }
+                file.read_exact_at(&mut block, base + parent_start + parent * BLOCK)?;
+                ensure!(
+                    block == expected,
+                    "verity hash block does not match its children or padding"
+                );
+            }
+            start = parent_start;
+            count = parents;
+        }
+        ensure!(
+            self.matches_root(&block),
             "rootfs does not match FIT ROOT_HASH"
         );
-        Ok(())
+        // Append the much smaller superblock and tree in physical order.
+        for pos in (self.hash_offset..self.rootfs_bytes).step_by(BLOCK as usize) {
+            file.read_exact_at(&mut block, base + pos)?;
+            digest.update(&block[..]);
+        }
+        Ok(digest.finalize().into())
     }
 }
 

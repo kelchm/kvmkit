@@ -88,7 +88,7 @@ EOF
   # shellcheck disable=SC1091
   . ${rootfsImage}/verity.env
   ${if (fitKernel != null && fitDtb != null) then ''
-    BOOT_FINGERPRINT=$( { cat ${lib.escapeShellArg fitKernel} ${lib.escapeShellArg fitDtb}; printf '%s' "$ROOT_HASH"; } | sha256sum | cut -d' ' -f1 )
+    BOOT_FINGERPRINT=$( { cat ${lib.escapeShellArg fitKernel} ${lib.escapeShellArg fitDtb} root/init; printf '%s' "$ROOT_HASH"; } | sha256sum | cut -d' ' -f1 )
   '' else ''
     BOOT_FINGERPRINT="$ROOT_HASH"
   ''}

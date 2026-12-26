@@ -1,10 +1,14 @@
 mod common;
 
-use common::{A, B, Fixture, OFFSET, SALT, archive, fingerprint, fit, slot_env};
+use common::{
+    A, B, Fixture, OFFSET, TOTAL, archive, archive_with_init, fingerprint, fingerprint_with_init,
+    fit, slot_env, trial_pair,
+};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use std::{
     fs,
+    os::unix::fs::FileExt,
     path::PathBuf,
     process::{Command, Output},
 };
@@ -287,7 +291,7 @@ fn diagnostic_accepts_absolute_and_relative_data_and_raw_or_zstd_newc() {
         let value: Value = serde_json::from_str(&b.ok(&["verify-fit", "image"])).unwrap();
         assert_eq!(
             value,
-            json!({"header_size":2048,"total_bytes":bytes.len(),"images":["fdt","kernel","ramdisk","resource"],"verity_roothash":A,"boot_fingerprint":fingerprint(b"kernel",A),"dtb_matches_resource":true})
+            json!({"header_size":2048,"total_bytes":bytes.len(),"fit_sha256":format!("{:x}",Sha256::digest(&bytes)),"images":["fdt","kernel","ramdisk","resource"],"verity_roothash":A,"boot_fingerprint":fingerprint(b"kernel",A),"dtb_matches_resource":true})
         );
     }
 }
@@ -557,45 +561,225 @@ fn trial_checks_and_default_honor_armed_bcb() {
     assert!(!b.path("state").exists());
 }
 
-fn trial_pair() -> (Vec<u8>, String) {
-    let mut image = vec![0x55; OFFSET + 8192];
-    image[OFFSET..OFFSET + 8].copy_from_slice(b"verity\0\0");
-    let hash = Sha256::new()
-        .chain_update(SALT)
-        .chain_update(&image[OFFSET + 4096..])
-        .finalize();
-    (image, format!("{hash:x}"))
+#[test]
+fn stock_boot_stays_protected_after_set_try_next_creates_state() {
+    let b = Board::new();
+    b.write("boot", "stock");
+    b.write("recovery", fit(A));
+    b.ok(&["set_try_next", "a"]);
+    assert_eq!(b.state()["try_next"], "a");
+    b.fails(&["commit", "a"], "initial trial boot");
+    let digest = format!("{:x}", Sha256::digest(fit(A)));
+    b.fails(
+        &["promote", "--expected-fit-sha256", &digest],
+        "initial trial boot",
+    );
+    assert_eq!(b.read("boot"), b"stock");
+    assert_eq!(b.read("misc"), misc(b""));
 }
 
 #[test]
-fn verifies_trial_root_block_size_and_magic() {
+fn init_bytes_are_bound_to_the_running_fingerprint() {
+    let b = Board::new();
+    let env = slot_env(b"kernel", A);
+    let init = b"init"; // Remove just the final newline.
+    let mut f = Fixture::new(A);
+    f.ramdisk = archive_with_init("slot.env", &env, init);
+    b.write("recovery", f.build());
+    b.fails(&["verify-fit", "recovery"], "BOOT_FINGERPRINT mismatch");
+
+    let fp = fingerprint_with_init(b"kernel", init, A);
+    let mut f = Fixture::new(A);
+    f.ramdisk = archive_with_init(
+        "slot.env",
+        &env.replace(&fingerprint(b"kernel", A), &fp),
+        init,
+    );
+    b.write("recovery", f.build());
+    let result: Value = serde_json::from_str(&b.ok(&["verify-fit", "recovery"])).unwrap();
+    assert_eq!(result["boot_fingerprint"], fp);
+    b.write("misc", misc(ARMED));
+    b.fails(&["reconcile"], "recovery does not match");
+    assert_eq!(b.read("boot"), fit(A));
+}
+
+#[test]
+fn rejects_ambiguous_init_and_invalid_total_bytes() {
+    let b = Board::new();
+    let env = slot_env(b"kernel", A);
+    let mut symlink = archive("slot.env", &env);
+    symlink[14..22].copy_from_slice(b"0000a1ff");
+    let mut missing = archive("slot.env", &env);
+    missing[110..120].copy_from_slice(b"/.//./none");
+    for (cpio, error) in [
+        (archive("./init", &env), "duplicate init"),
+        (symlink, "regular file /init"),
+        (missing, "missing init"),
+    ] {
+        let mut f = Fixture::new(A);
+        f.ramdisk = cpio;
+        b.write("candidate", f.build());
+        b.fails(&["verify-fit", "candidate"], error);
+    }
+    for total in [
+        String::new(),
+        format!("TOTAL_BYTES={}", OFFSET + 4096),
+        format!("TOTAL_BYTES={}", TOTAL + 1),
+        "TOTAL_BYTES=536875008".into(),
+    ] {
+        let mut f = Fixture::new(A);
+        f.ramdisk = archive(
+            "slot.env",
+            &env.replace(&format!("TOTAL_BYTES={TOTAL}"), &total),
+        );
+        b.write("candidate", f.build());
+        b.fails(&["verify-fit", "candidate"], "TOTAL_BYTES");
+    }
+}
+
+const VERIFY: &[&str] = &[
+    "verify-trial-pair",
+    "--fit",
+    "candidate",
+    "--rootfs",
+    "rootfs.img",
+];
+fn stage(slot: &str) -> [&str; 9] {
+    [
+        "stage-trial",
+        "--slot",
+        slot,
+        "--fit",
+        "candidate",
+        "--rootfs",
+        "rootfs.img",
+        "--rootfs-dev",
+        "rootfs",
+    ]
+}
+
+#[test]
+fn both_trial_commands_require_exact_extent_and_every_verity_block() {
     let b = Board::new();
     let (mut image, hash) = trial_pair();
-    b.write("recovery", fit(&hash));
-    let args = [
-        "verify-trial-pair",
-        "--fit",
-        "recovery",
-        "--rootfs",
-        "rootfs",
-    ];
+    b.write("candidate", fit(&hash));
+    b.write("rootfs.img", &image);
+    b.write("rootfs", "unchanged");
+    b.ok(VERIFY);
+    let reject = |bytes: &[u8], reason: &str| {
+        b.write("rootfs.img", bytes);
+        b.fails(VERIFY, reason);
+        b.fails(&stage("b"), reason);
+        assert_eq!(b.read("rootfs"), b"unchanged");
+        assert_eq!(b.read("recovery"), fit(B));
+    };
+    for len in [OFFSET + 8192, TOTAL - 4096, TOTAL - 1] {
+        reject(&image[..len], "truncated");
+    }
+    image.push(0);
+    reject(&image, "oversized");
+    image.pop();
+    for pos in [
+        0,
+        OFFSET - 1,
+        OFFSET + 4096,
+        OFFSET + 8192,
+        TOTAL - 4096,
+        TOTAL - 1,
+    ] {
+        image[pos] ^= 1;
+        reject(&image, "does not match");
+        image[pos] ^= 1;
+    }
+    b.write("candidate", fit(A));
+    reject(&image, "ROOT_HASH");
+    let mut f = Fixture::new(&hash);
+    let env = slot_env(b"kernel", &hash).replace(&TOTAL.to_string(), &(TOTAL - 4096).to_string());
+    f.ramdisk = archive("slot.env", &env);
+    b.write("candidate", f.build());
+    reject(&image[..TOTAL - 4096], "tree extent");
+}
+
+#[test]
+fn verifies_verity_superblock_geometry_algorithm_and_salt() {
+    let b = Board::new();
+    let (mut image, hash) = trial_pair();
+    b.write("candidate", fit(&hash));
+    for pos in [0, 8, 12, 32, 64, 68, 72, 80, 88, 119] {
+        image[OFFSET + pos] ^= 1;
+        b.write("rootfs.img", &image);
+        b.fails(VERIFY, if pos == 0 { "magic" } else { "superblock" });
+        image[OFFSET + pos] ^= 1;
+    }
+}
+
+const HALF: u64 = 512 * 1024 * 1024;
+
+#[test]
+fn staging_preserves_armed_active_committed_and_sole_fallback_slots() {
+    let b = Board::new();
+    let (image, hash) = trial_pair();
+    b.write("candidate", fit(&hash));
+    b.write("rootfs.img", &image);
     b.write("rootfs", &image);
-    b.ok(&args);
-    image[OFFSET + 4096] ^= 1;
-    b.write("rootfs", &image);
-    b.fails(&args, "does not match");
-    image[OFFSET] ^= 1;
-    b.write("rootfs", &image);
-    b.fails(&args, "magic");
-    b.write("rootfs", &image[..image.len() - 1]);
-    b.fails(&args, "truncated");
-    fs::File::options()
+    b.write("misc", misc(ARMED));
+    b.fails(&stage("b"), "recovery armed");
+    assert_eq!(b.read("misc"), misc(ARMED));
+    b.write("misc", misc(b""));
+    b.fails(&stage("a"), "active slot");
+    let mut aliased = stage("b");
+    aliased[8] = "boot";
+    b.fails(&aliased, "distinct");
+    assert_eq!(b.read("boot"), fit(A));
+    b.trial();
+    b.fails(&stage("a"), "committed slot");
+    fs::remove_file(b.path("state")).unwrap();
+    b.write("boot", fit(&hash));
+    b.fails(&stage("a"), "sole fallback");
+    assert_eq!(b.read("rootfs"), image);
+    assert_eq!(b.read("recovery"), fit(B));
+    assert_eq!(b.read("boot"), fit(&hash));
+    assert_eq!(b.read("misc"), misc(b""));
+
+    // A second copy of the same root in B keeps boot usable.
+    let disk = fs::File::options()
         .write(true)
         .open(b.path("rootfs"))
-        .unwrap()
-        .set_len(512 * 1024 * 1024 + 1)
         .unwrap();
-    b.fails(&args, "512 MiB");
+    disk.write_all_at(&image, HALF).unwrap();
+    disk.write_all_at(&[1], HALF).unwrap();
+    b.fails(&stage("a"), "invalid fallback rootfs");
+    assert_eq!(b.read("recovery"), fit(B));
+    disk.write_all_at(&image[..1], HALF).unwrap();
+    b.ok(&stage("a"));
+    assert_eq!(b.read("recovery"), fit(&hash));
+}
+
+#[test]
+fn staging_writes_only_the_selected_half_and_verified_fit_extent() {
+    let b = Board::new();
+    let (image, hash) = trial_pair();
+    let candidate = fit(&hash);
+    let digest = format!("{:x}", Sha256::digest(&candidate));
+    b.write("candidate", [&candidate[..], &[0xcc; 512]].concat());
+    b.write("recovery", vec![0xdd; candidate.len() + 512]);
+    b.write("rootfs.img", &image);
+    b.write("rootfs", "active");
+    let disk = fs::File::open(b.path("rootfs")).unwrap();
+    let result: Value = serde_json::from_str(&b.ok(&stage("b"))).unwrap();
+    assert_eq!(
+        result,
+        json!({"slot":"b","fit_sha256":digest,"verity_roothash":hash,"boot_fingerprint":fingerprint(b"kernel",&hash)})
+    );
+    let mut readback = vec![0; image.len()];
+    disk.read_exact_at(&mut readback, HALF).unwrap();
+    assert_eq!(readback, image);
+    let mut active = [0; 6];
+    disk.read_exact_at(&mut active, 0).unwrap();
+    assert_eq!(&active, b"active");
+    assert_eq!(b.read("recovery"), [candidate, vec![0xdd; 512]].concat());
+    assert_eq!(b.read("boot"), fit(A));
+    assert_eq!(b.read("misc"), misc(b""));
 }
 
 #[test]
@@ -606,8 +790,11 @@ fn verifies_trial_root_block_size_and_magic() {
 fn installer_checks_targets_backups_and_running_trial() {
     let b = Board::new();
     let (rootfs, hash) = trial_pair();
-    let image = fit(&hash);
-    b.write("candidate", &image);
+    // A padded input FIT must promote by its verified extent, preserving the
+    // partition tail rather than comparing the digest of the padded input.
+    let mut image = fit(&hash);
+    b.write("candidate", [&image[..], &[0xff; 512]].concat());
+    image.extend([0; 512]);
     b.write("rootfs.img", &rootfs);
     b.write("rootfs", vec![0; rootfs.len()]);
     b.write("boot", vec![0; image.len()]);
@@ -675,6 +862,18 @@ fn installer_checks_targets_backups_and_running_trial() {
     ];
     run(&trial, Some("active slot"));
     b.write("active-slot", "B");
+    let mut dry_run = trial.to_vec();
+    dry_run.push("--dry-run");
+    for (name, size, error) in [
+        ("misc", 4194305, "invalid misc device size"),
+        ("rootfs", 1073741825, "invalid rootfs device size"),
+    ] {
+        let disk = fs::File::options().write(true).open(b.path(name)).unwrap();
+        let original = disk.metadata().unwrap().len();
+        disk.set_len(size).unwrap();
+        run(&dry_run, Some(error));
+        disk.set_len(original).unwrap();
+    }
     fs::hard_link(b.path("boot"), b.path("alias")).unwrap();
     run(
         &["--promote-boot", "--recovery-dev", "alias", "--dry-run"],
@@ -698,9 +897,13 @@ fn installer_checks_targets_backups_and_running_trial() {
     armed[BCB..BCB + ARMED.len()].copy_from_slice(ARMED);
     b.write("misc", armed);
     run(&trial, Some("reconcile"));
+    run(&dry_run, Some("reconcile"));
     assert_eq!(b.read("rootfs"), vec![0; rootfs.len()]);
     assert_eq!(b.read("recovery"), vec![0; image.len()]);
     b.write("misc", [0; 32768]);
+    run(&dry_run, None);
+    assert_eq!(b.read("rootfs"), vec![0; rootfs.len()]);
+    assert_eq!(b.read("recovery"), vec![0; image.len()]);
     run(&trial, None);
     assert_eq!(b.read("rootfs"), rootfs);
     assert_eq!(b.read("recovery"), image);

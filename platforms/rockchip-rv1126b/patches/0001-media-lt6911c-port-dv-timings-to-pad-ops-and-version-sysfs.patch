@@ -16,7 +16,8 @@ stock vendor scripts such as S23hdmi. This mitigates the missing-attribute
 SPI re-flash path when the driver probes, though booting an unverified
 kernel against stock vendor userspace remains unsafe and unsupported.
 Also treat xvclk as optional for boards where the bridge uses a dedicated
-crystal oscillator.
+crystal oscillator, and quiesce any registered IRQs with devm_free_irq()
+before cancelling delayed work on both probe failure and driver removal.
 
 --- a/drivers/media/i2c/lt6911c.c
 +++ b/drivers/media/i2c/lt6911c.c
@@ -37,15 +38,17 @@ crystal oscillator.
  #define CHIPID_REGH	0xA001
  #define CHIPID_REGL	0xA000
  #define I2C_EN_REG	0x80EE
-@@ -127,6 +130,7 @@
+@@ -127,6 +130,9 @@
  	u8 csi_lanes_in_use;
  	u32 module_index;
  	u32 audio_sampling_rate;
++	bool client_irq_requested;
++	bool plugin_irq_requested;
 +	u8 fw_version[FW_VERSION_LEN];
  };
  
  static const struct v4l2_dv_timings_cap lt6911c_timings_cap = {
-@@ -202,7 +206,7 @@
+@@ -202,7 +208,7 @@
  
  static void lt6911c_format_change(struct v4l2_subdev *sd);
  static int lt6911c_s_ctrl_detect_tx_5v(struct v4l2_subdev *sd);
@@ -54,7 +57,7 @@ crystal oscillator.
  				struct v4l2_dv_timings *timings);
  
  static inline struct lt6911c_state *to_state(struct v4l2_subdev *sd)
-@@ -606,7 +610,7 @@
+@@ -606,7 +612,7 @@
  		if (!v4l2_match_dv_timings(&lt6911c->timings, &timings, 0, false)) {
  			enable_stream(sd, false);
  			/* automatically set timing rather than set by user */
@@ -63,7 +66,7 @@ crystal oscillator.
  			v4l2_print_dv_timings(sd->name,
  					"Format_change: New format: ",
  					&timings, false);
-@@ -690,11 +694,14 @@
+@@ -690,11 +696,14 @@
  	return 0;
  }
  
@@ -80,7 +83,7 @@ crystal oscillator.
  	if (!timings)
  		return -EINVAL;
  
-@@ -720,11 +727,14 @@
+@@ -720,10 +729,13 @@
  	return 0;
  }
  
@@ -89,14 +92,13 @@ crystal oscillator.
  				struct v4l2_dv_timings *timings)
  {
  	struct lt6911c_state *lt6911c = to_state(sd);
- 
++
 +	if (pad != 0)
 +		return -EINVAL;
-+
+ 
  	*timings = lt6911c->timings;
  
- 	return 0;
-@@ -740,10 +750,13 @@
+@@ -740,10 +752,13 @@
  			&lt6911c_timings_cap, NULL, NULL);
  }
  
@@ -111,7 +113,7 @@ crystal oscillator.
  
  	*timings = lt6911c->timings;
  	if (debug)
-@@ -1091,9 +1104,6 @@
+@@ -1091,9 +1106,6 @@
  
  static const struct v4l2_subdev_video_ops lt6911c_video_ops = {
  	.g_input_status = lt6911c_g_input_status,
@@ -121,7 +123,7 @@ crystal oscillator.
  	.s_stream = lt6911c_s_stream,
  };
  
-@@ -1103,6 +1113,9 @@
+@@ -1103,6 +1115,9 @@
  	.enum_frame_interval = lt6911c_enum_frame_interval,
  	.set_fmt = lt6911c_set_fmt,
  	.get_fmt = lt6911c_get_fmt,
@@ -131,7 +133,7 @@ crystal oscillator.
  	.enum_dv_timings = lt6911c_enum_dv_timings,
  	.dv_timings_cap = lt6911c_dv_timings_cap,
  	.get_mbus_config = lt6911c_g_mbus_config,
-@@ -1267,17 +1280,19 @@
+@@ -1267,17 +1282,19 @@
  		goto free_endpoint;
  	}
  
@@ -157,7 +159,7 @@ crystal oscillator.
  	}
  
  	lt6911c->csi_lanes_in_use = endpoint.bus.mipi_csi2.num_data_lanes;
-@@ -1322,10 +1337,120 @@
+@@ -1322,10 +1339,134 @@
  		return -EINVAL;
  	}
  	dev_info(dev, "check chipid ok, id:%#x", chipid);
@@ -221,7 +223,7 @@ crystal oscillator.
 +		},
 +	};
 +	int ret;
- 
++
 +	ret = i2c_transfer(client->adapter, msgs, ARRAY_SIZE(msgs));
 +	if (ret != ARRAY_SIZE(msgs))
 +		return ret < 0 ? ret : -EIO;
@@ -233,7 +235,7 @@ crystal oscillator.
 +{
 +	struct device *dev = &lt6911c->i2c_client->dev;
 +	int ret, dis_ret;
-+
+ 
 +	ret = lt6911c_i2c_wr8_checked(lt6911c, I2C_EN_REG, I2C_ENABLE);
 +	if (ret) {
 +		dev_err(dev, "failed to enable i2c for fw version read (%d)\n",
@@ -275,10 +277,24 @@ crystal oscillator.
 +}
 +static DEVICE_ATTR_RO(version);
 +
++static void lt6911c_quiesce_irqs(struct lt6911c_state *lt6911c)
++{
++	struct device *dev = &lt6911c->i2c_client->dev;
++
++	if (lt6911c->plugin_irq_requested) {
++		devm_free_irq(dev, lt6911c->plugin_irq, lt6911c);
++		lt6911c->plugin_irq_requested = false;
++	}
++	if (lt6911c->client_irq_requested) {
++		devm_free_irq(dev, lt6911c->i2c_client->irq, lt6911c);
++		lt6911c->client_irq_requested = false;
++	}
++}
++
  static int lt6911c_probe(struct i2c_client *client)
  {
  	struct lt6911c_state *lt6911c;
-@@ -1356,8 +1481,12 @@
+@@ -1356,8 +1497,12 @@
  
  	err = lt6911c_check_chip_id(lt6911c);
  	if (err < 0)
@@ -292,7 +308,42 @@ crystal oscillator.
  	lt6911c_reset(lt6911c);
  
  	mutex_init(&lt6911c->confctl_mutex);
-@@ -1437,6 +1566,12 @@
+@@ -1411,6 +1556,7 @@
+ 			v4l2_err(sd, "request irq failed! err:%d\n", err);
+ 			goto err_work_queues;
+ 		}
++		lt6911c->client_irq_requested = true;
+ 	} else {
+ 		v4l2_dbg(1, debug, sd, "no irq, cfg poll!\n");
+ 		INIT_WORK(&lt6911c->work_i2c_poll, lt6911c_work_i2c_poll);
+@@ -1421,22 +1567,31 @@
+ 	}
+ 
+ 	lt6911c->plugin_irq = gpiod_to_irq(lt6911c->plugin_det_gpio);
+-	if (lt6911c->plugin_irq < 0)
++	if (lt6911c->plugin_irq < 0) {
+ 		dev_err(dev, "failed to get plugin det irq, maybe no use\n");
++	} else {
++		err = devm_request_threaded_irq(dev, lt6911c->plugin_irq, NULL,
++				plugin_detect_irq_handler, IRQF_TRIGGER_FALLING |
++				IRQF_TRIGGER_RISING | IRQF_ONESHOT, "lt6911c",
++				lt6911c);
++		if (err)
++			dev_err(dev, "failed to register plugin det irq (%d), maybe no use\n", err);
++		else
++			lt6911c->plugin_irq_requested = true;
++	}
+ 
+-	err = devm_request_threaded_irq(dev, lt6911c->plugin_irq, NULL,
+-			plugin_detect_irq_handler, IRQF_TRIGGER_FALLING |
+-			IRQF_TRIGGER_RISING | IRQF_ONESHOT, "lt6911c",
+-			lt6911c);
+-	if (err)
+-		dev_err(dev, "failed to register plugin det irq (%d), maybe no use\n", err);
+-
+ 	err = v4l2_ctrl_handler_setup(sd->ctrl_handler);
+ 	if (err) {
+ 		v4l2_err(sd, "v4l2 ctrl handler setup failed! err:%d\n", err);
  		goto err_work_queues;
  	}
  
@@ -305,16 +356,18 @@ crystal oscillator.
  	lt6911c_config_hpd(sd);
  	v4l2_info(sd, "%s found @ 0x%x (%s)\n", client->name,
  			client->addr << 1, client->adapter->name);
-@@ -1444,10 +1579,14 @@
+@@ -1444,10 +1599,15 @@
  	return 0;
  
  err_work_queues:
 -	if (!lt6911c->i2c_client->irq)
-+	if (!lt6911c->i2c_client->irq) {
-+		del_timer_sync(&lt6911c->timer);
- 		flush_work(&lt6911c->work_i2c_poll);
+-		flush_work(&lt6911c->work_i2c_poll);
 -	cancel_delayed_work(&lt6911c->delayed_work_enable_hotplug);
 -	cancel_delayed_work(&lt6911c->delayed_work_res_change);
++	lt6911c_quiesce_irqs(lt6911c);
++	if (!lt6911c->i2c_client->irq) {
++		del_timer_sync(&lt6911c->timer);
++		cancel_work_sync(&lt6911c->work_i2c_poll);
 +	}
 +	cancel_delayed_work_sync(&lt6911c->delayed_work_enable_hotplug);
 +	cancel_delayed_work_sync(&lt6911c->delayed_work_res_change);
@@ -323,7 +376,7 @@ crystal oscillator.
  err_clean_entity:
  #if defined(CONFIG_MEDIA_CONTROLLER)
  	media_entity_cleanup(&sd->entity);
-@@ -1455,6 +1594,9 @@
+@@ -1455,6 +1615,9 @@
  err_free_hdl:
  	v4l2_ctrl_handler_free(&lt6911c->hdl);
  	mutex_destroy(&lt6911c->confctl_mutex);
@@ -333,15 +386,20 @@ crystal oscillator.
  	return err;
  }
  
-@@ -1463,6 +1605,7 @@
+@@ -1463,9 +1626,11 @@
  	struct v4l2_subdev *sd = i2c_get_clientdata(client);
  	struct lt6911c_state *lt6911c = to_state(sd);
  
 +	device_remove_file(&client->dev, &dev_attr_version);
++	lt6911c_quiesce_irqs(lt6911c);
  	if (!lt6911c->i2c_client->irq) {
  		del_timer_sync(&lt6911c->timer);
- 		flush_work(&lt6911c->work_i2c_poll);
-@@ -1476,7 +1619,8 @@
+-		flush_work(&lt6911c->work_i2c_poll);
++		cancel_work_sync(&lt6911c->work_i2c_poll);
+ 	}
+ 	cancel_delayed_work_sync(&lt6911c->delayed_work_enable_hotplug);
+ 	cancel_delayed_work_sync(&lt6911c->delayed_work_res_change);
+@@ -1476,7 +1641,8 @@
  #endif
  	v4l2_ctrl_handler_free(&lt6911c->hdl);
  	mutex_destroy(&lt6911c->confctl_mutex);

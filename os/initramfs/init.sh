@@ -109,7 +109,8 @@ dmsetup mknodes || fail "dmsetup mknodes failed"
 # non-matching half never triggers a kernel panic.
 sb_block=$(( HASH_OFFSET / 4096 ))
 root_block=$(( sb_block + 1 ))
-matched_slot=""
+match_a=0
+match_b=0
 
 for slot in a b; do
   dev="/dev/mapper/rootfs-$slot"
@@ -123,14 +124,40 @@ for slot in a b; do
   got=$( { cat /salt.bin; dd if="$dev" bs=4096 skip="$root_block" count=1 2>/dev/null; } \
     | sha256sum | cut -d' ' -f1 )
   if [ "$got" = "$ROOT_HASH" ]; then
-    matched_slot="$slot"
-    break
+    if [ "$slot" = "a" ]; then
+      match_a=1
+    else
+      match_b=1
+    fi
   fi
 done
 
-[ -n "$matched_slot" ] || fail "neither rootfs-a nor rootfs-b matches baked dm-verity root hash"
-
 mkdir -p /run/cryptsetup
+matched_slot=""
+if [ "$match_a" -eq 1 ] && [ "$match_b" -eq 0 ]; then
+  matched_slot="a"
+elif [ "$match_a" -eq 0 ] && [ "$match_b" -eq 1 ]; then
+  matched_slot="b"
+elif [ "$match_a" -eq 1 ] && [ "$match_b" -eq 1 ]; then
+  # Both halves match the top root hash (e.g., an interrupted same-rootfs update).
+  # Verify the full Merkle tree and data blocks in userspace before opening panic-mode
+  # dm-verity so a torn Slot A falls back cleanly to intact Slot B without panicking.
+  for slot in a b; do
+    if veritysetup verify \
+      --data-blocks="$DATA_BLOCKS" \
+      --hash-offset="$HASH_OFFSET" \
+      "/dev/mapper/rootfs-$slot" \
+      "/dev/mapper/rootfs-$slot" \
+      "$ROOT_HASH" >/dev/null 2>&1; then
+      matched_slot="$slot"
+      break
+    fi
+  done
+  [ -n "$matched_slot" ] || fail "neither rootfs-a nor rootfs-b passes dm-verity verification"
+else
+  fail "neither rootfs-a nor rootfs-b passes dm-verity verification"
+fi
+
 veritysetup open \
   --panic-on-corruption \
   --error-as-corruption \

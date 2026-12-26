@@ -45,10 +45,6 @@ die() {
   exit 1
 }
 
-sha256_stdin() {
-  sha256sum | cut -d ' ' -f1
-}
-
 verify_backup_manifest() {
   [[ -f "$BACKUP_MANIFEST" && -r "$BACKUP_MANIFEST" ]] || die "backup manifest not readable"
   [[ -d "$BACKUP_DIR" ]] || die "--backup-dir must name an existing directory"
@@ -96,7 +92,8 @@ device_size() {
 }
 
 validate_targets() {
-  local role path canonical id label known known_id size
+  local role path canonical id label known known_id size devbase sysfs parent disk="" kind=""
+  local -A stock_size=([boot]=$MAX_FIT_BYTES [recovery]=$MAX_FIT_BYTES [misc]=4194304 [rootfs]=1073741824)
   local -A seen=() targets=([boot]="$BOOT_DEV" [recovery]="$RECOVERY_DEV" [misc]="$MISC_DEV" [rootfs]="$ROOTFS_DEV")
   for role in boot recovery misc rootfs; do
     path=${targets[$role]}
@@ -107,6 +104,8 @@ validate_targets() {
     id=$(device_id "$canonical")
     [[ -z "${seen[$id]:-}" ]] || die "$role and ${seen[$id]} target the same device"
     seen[$id]=$role
+    [[ -z "$kind" || "${id%%:*}" == "$kind" ]] || die "cannot mix block devices and regular files"
+    kind=${id%%:*}
     # Compare device numbers as well as names, including aliases under /dev.
     for label in uboot factory boot recovery misc rootfs; do
       known="/dev/disk/by-partlabel/$label"
@@ -115,24 +114,35 @@ validate_targets() {
       [[ "$known_id" != "$id" ]] || die "$role target resolves to $label"
     done
     size=$(device_size "$canonical")
-    case "$role" in
-      boot|recovery)
-        (( size >= FIT_SIZE && size <= MAX_FIT_BYTES )) || die "invalid $role device size: $size" ;;
-      misc)
-        (( size >= 32768 )) || die "misc device smaller than 32 KiB" ;;
-      rootfs)
-        (( size >= ROOTFS_OFFSET_BYTES + ROOTFS_SIZE )) || die "rootfs device too small for slot $SLOT" ;;
-    esac
+    if [[ -b "$canonical" ]]; then
+      devbase=${canonical##*/}
+      sysfs="/sys/class/block/$devbase"
+      [[ -f "$sysfs/partition" ]] || die "$role must be a partition: $canonical"
+      [[ $(< "$sysfs/dev") == "$(stat -Lc '%Hr:%Lr' -- "$canonical")" ]] ||
+        die "$role device number does not match $devbase"
+      [[ $'\n'"$(< "$sysfs/uevent")"$'\n' == *$'\n'"PARTNAME=$role"$'\n'* ]] ||
+        die "expected PARTNAME=$role on $canonical"
+      parent=$(readlink -f -- "$sysfs/..") || die "cannot determine parent of $canonical"
+      [[ -z "$disk" || "$disk" == "$parent" ]] || die "targets must share a parent disk"
+      disk=$parent
+      (( size == stock_size[$role] )) || die "unexpected $role partition size: $size"
+    else
+      case "$role" in
+        boot|recovery)
+          (( size >= FIT_SIZE && size <= MAX_FIT_BYTES )) || die "invalid $role device size: $size" ;;
+        misc)
+          (( size >= 32768 && size <= stock_size[misc] )) || die "invalid misc device size: $size" ;;
+        rootfs)
+          (( size >= ROOTFS_OFFSET_BYTES + ROOTFS_SIZE && size <= stock_size[rootfs] )) ||
+            die "invalid rootfs device size for slot $SLOT: $size" ;;
+      esac
+    fi
     targets[$role]=$canonical
   done
   BOOT_DEV=${targets[boot]}
   RECOVERY_DEV=${targets[recovery]}
   MISC_DEV=${targets[misc]}
   ROOTFS_DEV=${targets[rootfs]}
-}
-
-read_exact_sha256() {
-  dd if="$1" bs=1M iflag=skip_bytes,count_bytes,fullblock skip="$3" count="$2" status=none | sha256_stdin
 }
 
 while [ "$#" -gt 0 ]; do
@@ -223,8 +233,10 @@ command -v -- "$BOOTCTL_BIN" >/dev/null || die "rm1pe-bootctl required on PATH o
 [[ -f "$FIT_PATH" && -r "$FIT_PATH" ]] || die "--fit must name a readable image"
 FIT_SIZE=$(stat -Lc '%s' -- "$FIT_PATH")
 (( FIT_SIZE > 0 && FIT_SIZE <= MAX_FIT_BYTES )) || die "invalid FIT size: $FIT_SIZE"
-"$BOOTCTL_BIN" verify-fit "$FIT_PATH" >/dev/null
-FIT_SHA256=$(sha256_stdin < "$FIT_PATH")
+fit_json=$("$BOOTCTL_BIN" verify-fit "$FIT_PATH")
+digest_pattern='"fit_sha256":"([0-9a-f]{64})"'
+[[ "$fit_json" =~ $digest_pattern ]] || die "missing verified FIT SHA-256"
+FIT_SHA256=${BASH_REMATCH[1]}
 verify_backup_manifest
 
 ROOTFS_OFFSET_BYTES=0
@@ -239,7 +251,7 @@ if [[ "$MODE" == trial ]]; then
     b) ROOTFS_OFFSET_BYTES=$HALF_ROOTFS_BYTES ;;
     *) die "--slot must be a or b" ;;
   esac
-  if [[ -e "$BOOT_STATE_DIR/active-slot" ]]; then
+  if (( DRY_RUN )) && [[ -e "$BOOT_STATE_DIR/active-slot" ]]; then
     active=$(< "$BOOT_STATE_DIR/active-slot")
     [[ "${active,,}" == a || "${active,,}" == b ]] || die "invalid active-slot"
     [[ "${active,,}" != "$SLOT" ]] || die "refusing to overwrite active slot $SLOT"
@@ -257,31 +269,19 @@ if [[ "$MODE" == promote ]]; then
     promote --expected-fit-sha256 "$FIT_SHA256" --allow-initial-boot
 fi
 
-"$BOOTCTL_BIN" verify-trial-pair --fit "$FIT_PATH" --rootfs "$ROOTFS_PATH" >/dev/null
-ROOTFS_SHA256=$(sha256_stdin < "$ROOTFS_PATH")
-"$BOOTCTL_BIN" --misc-dev "$MISC_DEV" check-safe-for-trial
 if (( DRY_RUN )); then
-  echo "[dry-run] Write rootfs to $ROOTFS_DEV slot $SLOT at $ROOTFS_OFFSET_BYTES (sha256=$ROOTFS_SHA256)"
+  "$BOOTCTL_BIN" verify-trial-pair --fit "$FIT_PATH" --rootfs "$ROOTFS_PATH" >/dev/null
+  "$BOOTCTL_BIN" --misc-dev "$MISC_DEV" check-safe-for-trial
+  echo "[dry-run] Write $ROOTFS_SIZE rootfs bytes to $ROOTFS_DEV slot $SLOT at $ROOTFS_OFFSET_BYTES"
   echo "[dry-run] Write trial FIT to $RECOVERY_DEV (sha256=$FIT_SHA256)"
   exit 0
 fi
 
-[[ -w "$ROOTFS_DEV" && -w "$RECOVERY_DEV" ]] || die "rootfs and recovery targets must be writable"
-dd if="$ROOTFS_PATH" of="$ROOTFS_DEV" bs=1M oflag=seek_bytes seek="$ROOTFS_OFFSET_BYTES" \
-  iflag=count_bytes,fullblock count="$ROOTFS_SIZE" conv=notrunc,fsync status=none
-actual_rootfs_sha=$(read_exact_sha256 "$ROOTFS_DEV" "$ROOTFS_SIZE" "$ROOTFS_OFFSET_BYTES")
-[[ "$actual_rootfs_sha" == "$ROOTFS_SHA256" ]] || die "rootfs readback SHA-256 mismatch"
-
-dd if="$FIT_PATH" of="$RECOVERY_DEV" bs=1M iflag=count_bytes,fullblock count="$FIT_SIZE" conv=notrunc,fsync status=none
-actual_rec_sha=$(read_exact_sha256 "$RECOVERY_DEV" "$FIT_SIZE" 0)
-[[ "$actual_rec_sha" == "$FIT_SHA256" ]] || die "recovery FIT readback SHA-256 mismatch"
-"$BOOTCTL_BIN" verify-fit "$RECOVERY_DEV" >/dev/null
+"$BOOTCTL_BIN" --boot-dev "$BOOT_DEV" --recovery-dev "$RECOVERY_DEV" --misc-dev "$MISC_DEV" \
+  --boot-state-dir "$BOOT_STATE_DIR" --persist-state-file "$STATE_FILE" \
+  stage-trial --slot "$SLOT" --fit "$FIT_PATH" --rootfs "$ROOTFS_PATH" --rootfs-dev "$ROOTFS_DEV" >/dev/null
 
 cat <<'EOF'
-Trial recovery install complete. Primary `boot`, `misc`, `uboot`, and `factory` were NOT modified.
-Next steps:
-  1. Trigger a one-shot trial boot into `recovery` (register 0x20130220 = 0x5242c303):
-       reboot recovery
-  2. Confirm the new system reaches SSH, dm-verity, and kvmkitd cleanly (power-cycling or any panic returns to `boot`).
-  3. Only after verifying the running `recovery` trial, promote it to `boot` with --promote-boot.
+Trial staged. Run `reboot recovery` for a one-shot boot.
+Verify SSH, dm-verity, and kvmkitd on the running trial before using --promote-boot.
 EOF

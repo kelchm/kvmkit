@@ -4,6 +4,7 @@ use std::io::Read;
 use anyhow::{Context, Result, ensure};
 use ruzstd::decoding::StreamingDecoder;
 
+pub const SLOT_BYTES: u64 = 512 * 1024 * 1024;
 const LIMIT: usize = 32 * 1024 * 1024;
 
 #[derive(Debug)]
@@ -11,6 +12,8 @@ pub struct Slot {
     pub root_hash: String,
     pub boot_fingerprint: String,
     pub hash_offset: u64,
+    pub total_bytes: u64,
+    pub init_script: Vec<u8>,
     pub salt: [u8; 32],
 }
 
@@ -24,7 +27,6 @@ pub fn parse(image: &[u8]) -> Result<Slot> {
         .by_ref()
         .take(LIMIT as u64 + 1)
         .read_to_end(&mut archive)?;
-    ensure!(archive.len() <= LIMIT, "initramfs exceeds 32 MiB");
     ensure!(
         stream.get_ref().is_empty(),
         "trailing data after zstd frame"
@@ -58,6 +60,8 @@ fn padded<'a>(input: &mut &'a [u8], size: usize) -> Result<&'a [u8]> {
 }
 
 fn newc(mut archive: &[u8]) -> Result<Slot> {
+    ensure!(archive.len() <= LIMIT, "initramfs exceeds 32 MiB");
+    let mut init = None;
     let mut env = None;
     let mut salt = None;
     loop {
@@ -85,22 +89,20 @@ fn newc(mut archive: &[u8]) -> Result<Slot> {
         while let Some(rest) = name.strip_prefix(b"/").or_else(|| name.strip_prefix(b"./")) {
             name = rest;
         }
-        if matches!(name, b"slot.env" | b"salt.bin") {
-            ensure!(
-                number(&h[14..22])? & 0o170000 == 0o100000,
-                "expected regular initramfs metadata file"
-            );
-            if name == b"slot.env" {
-                ensure!(
-                    env.replace(std::str::from_utf8(data)?).is_none(),
-                    "duplicate slot.env"
-                );
-            } else {
-                ensure!(salt.replace(data).is_none(), "duplicate salt.bin");
-            }
-        }
+        let entry = match name {
+            b"init" => &mut init,
+            b"slot.env" => &mut env,
+            b"salt.bin" => &mut salt,
+            _ => continue,
+        };
+        let path = std::str::from_utf8(name)?;
+        ensure!(
+            number(&h[14..22])? & 0o170000 == 0o100000,
+            "expected regular file /{path}"
+        );
+        ensure!(entry.replace(data).is_none(), "duplicate {path}");
     }
-    let env = env.context("missing slot.env")?;
+    let env = std::str::from_utf8(env.context("missing slot.env")?)?;
     let field = |key: &str| -> Result<&str> {
         let mut values = env.lines().filter_map(|line| {
             let (name, value) = line.split_once('=')?;
@@ -124,7 +126,20 @@ fn newc(mut archive: &[u8]) -> Result<Slot> {
         data_blocks > 0 && data_blocks.checked_mul(4096) == Some(hash_offset),
         "inconsistent DATA_BLOCKS and HASH_OFFSET"
     );
+    let total_bytes: u64 = field("TOTAL_BYTES")?
+        .parse()
+        .context("invalid TOTAL_BYTES")?;
+    ensure!(
+        total_bytes <= SLOT_BYTES
+            && total_bytes.is_multiple_of(4096)
+            && hash_offset
+                .checked_add(8192)
+                .is_some_and(|min| min <= total_bytes),
+        "invalid TOTAL_BYTES for HASH_OFFSET"
+    );
     Ok(Slot {
+        total_bytes,
+        init_script: init.context("missing init")?.to_vec(),
         root_hash: root_hash.to_owned(),
         boot_fingerprint: boot_fingerprint.to_owned(),
         hash_offset,
