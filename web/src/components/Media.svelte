@@ -84,7 +84,7 @@
         </button>
       {/if}
       <button
-        disabled={!image || !!attached || pending}
+        disabled={!image || image.attached || pending}
         onclick={() => {
           if (confirm('Delete ' + image.name + '?')) void change(() => deleteMedia(image.name))
         }}

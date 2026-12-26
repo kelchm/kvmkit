@@ -40,6 +40,7 @@ export function webRtcVideo(
     await gather(peer, signal)
     signal.throwIfAborted()
     const answer = await postWebRtcOffer(peer.localDescription!.sdp, signal)
+    signal.throwIfAborted()
     await peer.setRemoteDescription({ type: 'answer', sdp: answer.sdp })
   }
   let last = performance.now(),
@@ -51,18 +52,27 @@ export function webRtcVideo(
     report?.forEach((row) => {
       if (row.type !== 'inbound-rtp' || row.kind !== 'video') return
       const now = performance.now()
-      stats({
-        mbps: ((row.bytesReceived - bytes) * 8) / (now - last) / 1000,
-        fps: ((row.framesDecoded - frames) * 1000) / (now - last),
-      })
-      bytes = row.bytesReceived
-      frames = row.framesDecoded
+      const dt = now - last
+      const nextBytes = typeof row.bytesReceived === 'number' ? row.bytesReceived : bytes
+      const nextFrames = typeof row.framesDecoded === 'number' ? row.framesDecoded : frames
+      if (dt > 0) {
+        stats({
+          mbps: (Math.max(0, nextBytes - bytes) * 8) / dt / 1000,
+          fps: (Math.max(0, nextFrames - frames) * 1000) / dt,
+        })
+      }
+      bytes = nextBytes
+      frames = nextFrames
       last = now
     })
   }, 1000)
   function close() {
     controller.abort()
     clearInterval(timer)
+    peer.ontrack = null
+    peer.onconnectionstatechange = null
+    peer.onicegatheringstatechange = null
+    for (const track of stream.getTracks()) track.stop()
     peer.close()
     video.srcObject = null
   }

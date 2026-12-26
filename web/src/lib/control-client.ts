@@ -19,6 +19,7 @@ export class ControlClient {
   private delay = 500
   private retry?: number
   private heartbeat?: number
+  private lastActivity = 0
   private seq = 0
   private listeners = new AbortController()
 
@@ -42,8 +43,13 @@ export class ControlClient {
     this.connect()
   }
   private connect = () => {
-    const ws = (this.socket = new WebSocket('/api/ws/control'))
-    ws.onmessage = ({ data }) => this.receive(JSON.parse(data))
+    const url = new URL('/api/ws/control', window.location.href)
+    url.protocol = url.protocol === 'https:' ? 'wss:' : 'ws:'
+    const ws = (this.socket = new WebSocket(url.toString()))
+    ws.onmessage = ({ data }) => {
+      this.lastActivity = Date.now()
+      if (typeof data === 'string') this.receive(JSON.parse(data))
+    }
     ws.onclose = async () => {
       clearInterval(this.heartbeat)
       this.clear()
@@ -60,7 +66,15 @@ export class ControlClient {
     switch (msg.type) {
       case 'hello':
         this.delay = 500
-        this.heartbeat = window.setInterval(() => this.send({ type: 'ping', seq: ++this.seq }), 15000)
+        this.lastActivity = Date.now()
+        clearInterval(this.heartbeat)
+        this.heartbeat = window.setInterval(() => {
+          if (Date.now() - this.lastActivity > 35000) {
+            this.socket?.close()
+            return
+          }
+          this.send({ type: 'ping', seq: ++this.seq })
+        }, 15000)
         this.events.online(true)
         this.events.status(msg.status)
         break

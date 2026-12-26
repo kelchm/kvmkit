@@ -85,6 +85,7 @@
     }
   }
   function open(panel: Drawer, extra = false) {
+    control.release()
     menu = undefined
     drawer = drawer === panel && !extra ? undefined : panel
     customize = panel === 'display' && extra
@@ -142,6 +143,7 @@
   async function request(port: number) {
     if (blocked) return
     menu = undefined
+    dismissed = false
     control.release()
     sticky = []
     requesting = true

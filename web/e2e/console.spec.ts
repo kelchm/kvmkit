@@ -4,7 +4,8 @@ import { randomUUID } from 'node:crypto'
 import { once } from 'node:events'
 import { existsSync } from 'node:fs'
 import { mkdtemp, readFile, rm } from 'node:fs/promises'
-import { resolve } from 'node:path'
+import { tmpdir } from 'node:os'
+import { join, resolve } from 'node:path'
 import { stripVTControlCharacters } from 'node:util'
 
 function binary() {
@@ -18,7 +19,7 @@ function binary() {
 
 const test = base.extend<{ daemon: { url: string; password: string } }>({
   daemon: async ({}, use) => {
-    const dir = await mkdtemp('/tmp/kvmkit-web-')
+    const dir = await mkdtemp(join(tmpdir(), 'kvmkit-web-'))
     const password = randomUUID()
     const child = spawn(
       binary(),

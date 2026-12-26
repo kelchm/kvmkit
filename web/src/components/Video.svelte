@@ -29,8 +29,12 @@
     stats({ mbps: 0, fps: 0 })
     try {
       if (direct) return directVideo(canvas, stats, fallback, (value) => (ready = value))
-      return webRtcVideo(video, hasAudio, stats, failed)
+      return webRtcVideo(video, hasAudio, stats, (e) => {
+        ready = false
+        failed(e)
+      })
     } catch (e) {
+      ready = false
       if (direct) fallback()
       else failed(e)
     }

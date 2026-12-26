@@ -4,6 +4,12 @@ export interface StreamStats {
   fps: number
 }
 
+function wsUrl(path: string): string {
+  const url = new URL(path, window.location.href)
+  url.protocol = url.protocol === 'https:' ? 'wss:' : 'ws:'
+  return url.toString()
+}
+
 export function directVideo(
   canvas: HTMLCanvasElement,
   stats: (value: StreamStats) => void,
@@ -17,21 +23,45 @@ export function directVideo(
   const surface = canvas.transferControlToOffscreen()
   const worker = new Worker(new URL('./webcodecs-worker.ts', import.meta.url), { type: 'module' })
   worker.postMessage(surface, [surface])
-  let socket: WebSocket
+  let socket: WebSocket | undefined
   let retry: number | undefined
+  let stopped = false
   let delay = 500
   let bytes = 0,
     frames = 0,
     last = performance.now()
   const timer = window.setInterval(() => {
     const now = performance.now()
-    stats({ mbps: (bytes * 8) / (now - last) / 1000, fps: (frames * 1000) / (now - last) })
+    const dt = now - last
+    if (dt > 0) {
+      stats({ mbps: (bytes * 8) / dt / 1000, fps: (frames * 1000) / dt })
+    }
     bytes = frames = 0
     last = now
   }, 1000)
-  worker.onerror = fallback
+  function stop() {
+    if (stopped) return
+    stopped = true
+    clearTimeout(retry)
+    clearInterval(timer)
+    if (socket) {
+      socket.onclose = socket.onmessage = null
+      socket.close()
+      socket = undefined
+    }
+    worker.onerror = worker.onmessage = null
+    worker.terminate()
+    connected(false)
+  }
+  function triggerFallback() {
+    if (stopped) return
+    stop()
+    fallback()
+  }
+  worker.onerror = triggerFallback
   worker.onmessage = ({ data }) => {
-    if (data === 'fallback') fallback()
+    if (stopped) return
+    if (data === 'fallback') return triggerFallback()
     if (data === 'idr') void forceIdr().catch(() => {})
     if (data === 'drawn') {
       frames++
@@ -40,25 +70,26 @@ export function directVideo(
     }
   }
   function connect() {
-    socket = new WebSocket('/api/ws/video')
-    socket.binaryType = 'arraybuffer'
-    socket.onmessage = ({ data }) => {
+    if (stopped) return
+    const ws = (socket = new WebSocket(wsUrl('/api/ws/video')))
+    ws.binaryType = 'arraybuffer'
+    ws.onmessage = ({ data }) => {
+      if (stopped || !(data instanceof ArrayBuffer)) return
       bytes += data.byteLength
       worker.postMessage(data, [data])
     }
-    socket.onclose = () => {
+    ws.onclose = () => {
+      if (stopped) return
       connected(false)
       worker.postMessage('reset')
       retry = window.setTimeout(connect, delay)
       delay = Math.min(delay * 2, 10000)
     }
   }
-  connect()
-  return () => {
-    clearTimeout(retry)
-    clearInterval(timer)
-    socket.onclose = socket.onmessage = null
-    socket.close()
-    worker.terminate()
+  try {
+    connect()
+  } catch {
+    triggerFallback()
   }
+  return stop
 }
