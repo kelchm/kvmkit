@@ -92,6 +92,37 @@ fn expired_fallback_regenerates_atomically_on_startup_but_not_on_reload() {
 }
 
 #[test]
+fn future_dated_fallback_is_rejected_without_overwriting_identity() {
+    use std::os::unix::fs::OpenOptionsExt;
+    let (_dir, cfg) = fixture();
+    fs::create_dir_all(&cfg.fallback_dir).unwrap();
+    let path = cfg.fallback_dir.join("fallback.pem");
+
+    let now = OffsetDateTime::now_utc();
+    let mut params = rcgen::CertificateParams::new(vec!["localhost".into()]).unwrap();
+    params.not_before = now + time::Duration::days(30);
+    params.not_after = now + time::Duration::days(390);
+    let future_key = rcgen::KeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256).unwrap();
+    let future_pem = format!(
+        "{}{}",
+        params.self_signed(&future_key).unwrap().pem(),
+        future_key.serialize_pem()
+    );
+    OpenOptions::new()
+        .mode(0o600)
+        .create_new(true)
+        .write(true)
+        .open(&path)
+        .unwrap()
+        .write_all(future_pem.as_bytes())
+        .unwrap();
+
+    // Pre-NTP clock rollback (now < not_before) must fail closed without destroying fallback.pem.
+    assert!(TlsManager::load_or_generate(cfg, false).is_err());
+    assert_eq!(fs::read_to_string(&path).unwrap(), future_pem);
+}
+
+#[test]
 fn fallback_is_one_private_identity_and_reload_never_regenerates() {
     use std::os::unix::fs::MetadataExt;
     let (_dir, cfg) = fixture();

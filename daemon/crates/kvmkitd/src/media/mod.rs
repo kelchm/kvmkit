@@ -328,17 +328,14 @@ impl MediaManager {
 
     /// Re-enumerate the USB gadget while keeping media attachment state synchronized.
     ///
-    /// If USB re-enumeration fails and rolls back to pure HID, clears the tracked
-    /// attachment so the detached image is never left reported as attached or blocked
-    /// from re-attachment/deletion.
+    /// Clears the tracked attachment only when `HidEngine` confirms storage rollback
+    /// occurred; a post-rebind HID neutral-write failure leaves the attached image tracked.
     pub async fn reconnect_usb(&self) -> Result<()> {
         let mut attached = self.attached.clone().lock_owned().await;
         let hid = self.hid.clone();
         tokio::spawn(async move {
-            let result = hid.reconnect_usb().await;
-            if let Err(ref err) = result
-                && !matches!(err, HardwareError::Conflict(_))
-            {
+            let (result, storage_detached) = hid.reconnect_usb_checked().await;
+            if storage_detached {
                 *attached = None;
             }
             result
@@ -629,5 +626,43 @@ mod tests {
         let st = media.attach("two.iso").await.unwrap();
         assert_eq!(st.attached_image.as_deref(), Some("two.iso"));
         media.delete("one.iso").await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn stalled_hid_neutral_during_reconnect_preserves_attached_media() {
+        let temp = tempfile::tempdir().unwrap();
+        let cfg = MediaConfig {
+            directory: temp.path().into(),
+            min_free_bytes: 0,
+            max_upload_bytes: 8,
+            enabled: true,
+        };
+        let sink = Arc::new(MockHidSink::new());
+        let gadget = Arc::new(MockGadgetManager::new());
+        let hid = Arc::new(HidEngine::new(
+            sink.clone(),
+            gadget.clone(),
+            Arc::new(SystemClock),
+        ));
+        let media = MediaManager::new(cfg, hid);
+
+        media.upload_bytes("one.iso", body()).await.unwrap();
+        media.attach("one.iso").await.unwrap();
+
+        // Simulate host not polling HID after successful USB re-enumeration.
+        sink.set_stalled(true);
+        let err = media.reconnect_usb().await.unwrap_err();
+        assert!(matches!(err, HardwareError::HidTimeout));
+        // Storage is still attached in the gadget; MediaManager must preserve tracking
+        // and continue blocking deletion or replacement of the mounted image.
+        assert_eq!(
+            media.list_status().await.attached_image.as_deref(),
+            Some("one.iso")
+        );
+        assert_eq!(gadget.attached_path(), Some(temp.path().join("one.iso")));
+        assert!(matches!(
+            media.delete("one.iso").await,
+            Err(HardwareError::Conflict(_))
+        ));
     }
 }

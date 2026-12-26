@@ -521,7 +521,9 @@ pub(crate) fn downscale_nv12_for_ipcm<'a>(
         )));
     }
 
-    let estimate = |cw: usize, ch: usize| cw.div_ceil(16) * ch.div_ceil(16) * 386 + 256;
+    // Account for worst-case Annex-B emulation-prevention expansion (`0x00 0x00 -> 0x00 0x00 0x03`,
+    // 1.5x -> 579 bytes/MB) so even an all-zero buffer stays under `VIDEO_RING_MAX_BYTES` (2 MiB).
+    let estimate = |cw: usize, ch: usize| cw.div_ceil(16) * ch.div_ceil(16) * 579 + 256;
     if estimate(w, h) <= SOFTWARE_IPCM_MAX_FRAME_BYTES {
         return Ok((std::borrow::Cow::Borrowed(nv12), width, height));
     }
@@ -1874,7 +1876,7 @@ mod tests {
     }
 
     #[test]
-    fn software_ipcm_encoder_downscales_1080p_below_video_ring_limit() {
+    fn software_ipcm_encoder_downscales_1080p_and_all_zero_1280x768_below_video_ring_limit() {
         let mut enc = SoftwareIpcmEncoder::default();
         let nv12 = vec![128u8; 1920 * 1080 * 3 / 2];
         let frame = enc
@@ -1888,6 +1890,17 @@ mod tests {
             frame.payload.len()
         );
         assert_eq!(&frame.payload[0..5], &[0x00, 0x00, 0x00, 0x01, 0x67]);
+
+        // Worst-case Annex-B EPB expansion (all-zero buffer) at 1280x768 must also stay under 2 MiB.
+        let zeros = vec![0u8; 1280 * 768 * 3 / 2];
+        let zframe = enc
+            .encode_nv12(&zeros, 1280, 768, 84_000, true)
+            .expect("ipcm encode all-zero 1280x768");
+        assert!(
+            zframe.payload.len() < crate::transport::video_ws::VIDEO_RING_MAX_BYTES,
+            "all-zero 1280x768 frame {} must fit within 2 MiB video ring",
+            zframe.payload.len()
+        );
     }
 
     #[test]
@@ -1906,83 +1919,88 @@ mod tests {
         use std::sync::{
             Arc, Mutex,
             atomic::{AtomicBool, Ordering},
+            mpsc,
         };
         use std::time::{Duration, Instant};
 
         let cache = Arc::new(SnapshotCache::new());
         let device_lock = Arc::new(Mutex::new(()));
         let signal = Arc::new(AtomicBool::new(true));
-        let stream_done = Arc::new(AtomicBool::new(false));
+        let (locked_tx, locked_rx) = mpsc::channel();
+        let (publish_tx, publish_rx) = mpsc::channel();
+        let (done_tx, done_rx) = mpsc::channel();
 
         // Hold `device_lock` to simulate an active streaming session and publish a frame
-        // shortly after the snapshot caller begins waiting.
+        // after the snapshot thread starts waiting, keeping `device_lock` held until completion.
         let c_bg = Arc::clone(&cache);
         let l_bg = Arc::clone(&device_lock);
-        let done_bg = Arc::clone(&stream_done);
         let streamer = std::thread::spawn(move || {
             let _guard = l_bg.lock().unwrap();
-            std::thread::sleep(Duration::from_millis(30));
+            locked_tx.send(()).unwrap();
+            publish_rx.recv().unwrap();
             c_bg.store(4, 4, vec![200u8; 4 * 4 * 3 / 2], Instant::now());
-            // Keep holding device_lock until snapshot completes to prove zero deadlock.
-            while !done_bg.load(Ordering::Acquire) {
-                std::thread::sleep(Duration::from_millis(5));
-            }
+            done_rx.recv().unwrap();
         });
 
-        // Wait until the simulated streamer has acquired `device_lock`.
-        while device_lock.try_lock().is_ok() {
-            std::thread::yield_now();
-        }
-
-        let start = Instant::now();
-        let (nv12, w, h) = cache
-            .acquire_or_wait(
-                &device_lock,
+        locked_rx.recv().unwrap();
+        let c_wait = Arc::clone(&cache);
+        let l_wait = Arc::clone(&device_lock);
+        let s_wait = Arc::clone(&signal);
+        let waiter = std::thread::spawn(move || {
+            c_wait.acquire_or_wait(
+                &l_wait,
                 Duration::from_secs(2),
                 Duration::from_secs(2),
-                || signal.load(Ordering::Acquire),
+                || s_wait.load(Ordering::Acquire),
                 || panic!("idle capture must not run while streaming holds device_lock"),
             )
+        });
+
+        publish_tx.send(()).unwrap();
+        let (nv12, w, h) = waiter
+            .join()
+            .unwrap()
             .expect("snapshot should wake on cached frame");
         assert_eq!((w, h), (4, 4));
         assert_eq!(nv12.len(), 24);
-        assert!(start.elapsed() < Duration::from_secs(1));
-
-        stream_done.store(true, Ordering::Release);
+        done_tx.send(()).unwrap();
         streamer.join().unwrap();
 
         // Also verify immediate NoSignal wake when signal drops while streaming holds lock.
         let cache2 = Arc::new(SnapshotCache::new());
         let lock2 = Arc::new(Mutex::new(()));
         let sig2 = Arc::new(AtomicBool::new(true));
-        let stop2 = Arc::new(AtomicBool::new(false));
+        let (locked2_tx, locked2_rx) = mpsc::channel();
+        let (drop_tx, drop_rx) = mpsc::channel();
+        let (done2_tx, done2_rx) = mpsc::channel();
         let c2 = Arc::clone(&cache2);
         let l2 = Arc::clone(&lock2);
         let s2 = Arc::clone(&sig2);
-        let st2 = Arc::clone(&stop2);
         let streamer2 = std::thread::spawn(move || {
             let _guard = l2.lock().unwrap();
-            std::thread::sleep(Duration::from_millis(25));
+            locked2_tx.send(()).unwrap();
+            drop_rx.recv().unwrap();
             s2.store(false, Ordering::Release);
             c2.clear_and_notify();
-            while !st2.load(Ordering::Acquire) {
-                std::thread::sleep(Duration::from_millis(5));
-            }
+            done2_rx.recv().unwrap();
         });
-        while lock2.try_lock().is_ok() {
-            std::thread::yield_now();
-        }
-        let err = cache2
-            .acquire_or_wait(
-                &lock2,
+        locked2_rx.recv().unwrap();
+        let c2_wait = Arc::clone(&cache2);
+        let l2_wait = Arc::clone(&lock2);
+        let s2_wait = Arc::clone(&sig2);
+        let waiter2 = std::thread::spawn(move || {
+            c2_wait.acquire_or_wait(
+                &l2_wait,
                 Duration::from_secs(2),
                 Duration::from_secs(2),
-                || sig2.load(Ordering::Acquire),
+                || s2_wait.load(Ordering::Acquire),
                 || panic!("idle capture must not run"),
             )
-            .unwrap_err();
+        });
+        drop_tx.send(()).unwrap();
+        let err = waiter2.join().unwrap().unwrap_err();
         assert!(matches!(err, HardwareError::NoSignal));
-        stop2.store(true, Ordering::Release);
+        done2_tx.send(()).unwrap();
         streamer2.join().unwrap();
     }
 

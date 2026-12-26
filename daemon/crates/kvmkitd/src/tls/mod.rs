@@ -252,6 +252,7 @@ fn parse_detailed(chain: &str, key: &str) -> std::result::Result<CertifiedKey, P
     if certs.is_empty() {
         return Err(ParseError::Invalid(anyhow!("empty certificate chain")));
     }
+    let now = OffsetDateTime::now_utc().unix_timestamp();
     let mut any_expired = false;
     for cert in &certs {
         let (rest, parsed) = x509_parser::parse_x509_certificate(cert)
@@ -259,7 +260,11 @@ fn parse_detailed(chain: &str, key: &str) -> std::result::Result<CertifiedKey, P
         if !rest.is_empty() {
             return Err(ParseError::Invalid(anyhow!("invalid certificate data")));
         }
-        if !parsed.validity().is_valid() {
+        let validity = parsed.validity();
+        if now < validity.not_before.timestamp() {
+            return Err(ParseError::Invalid(anyhow!("certificate is not yet valid")));
+        }
+        if now > validity.not_after.timestamp() {
             any_expired = true;
         }
     }

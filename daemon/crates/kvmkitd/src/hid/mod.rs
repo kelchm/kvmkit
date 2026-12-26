@@ -667,44 +667,72 @@ impl HidEngine {
             .map_err(|_| HardwareError::Io("switch interrupted".into()))?
     }
 
-    async fn usb(&self, action: UsbAction) -> Result<()> {
+    async fn usb(&self, action: UsbAction) -> (Result<()>, bool) {
         let recovery = matches!(action, UsbAction::Reconnect | UsbAction::Detach);
-        let gate = self.enter(recovery).await?;
-        match self.take_over().await {
+        let gate = match self.enter(recovery).await {
+            Ok(gate) => gate,
+            Err(err) => return (Err(err), false),
+        };
+        let taken = match self.take_over().await {
             Err(
                 HardwareError::HidTimeout
                 | HardwareError::HidDisconnected
                 | HardwareError::PendingNeutral,
-            ) if recovery => (),
-            result => result?,
+            ) if recovery => Ok(()),
+            result => result,
+        };
+        if let Err(err) = taken {
+            return (Err(err), false);
         }
-        let job = self.register(
+        let job = match self.register(
             None,
             JobKind::UsbReconnect,
             "USB reconnect",
             1,
             CancellationToken::new(),
-        )?;
+        ) {
+            Ok(job) => job,
+            Err(err) => return (Err(err), false),
+        };
         // Once unbind starts, caller cancellation must never strand the UDC.
-        tokio::spawn(async move {
+        match tokio::spawn(async move {
             let _gate = gate;
             let engine = job.engine;
-            let result = engine.change_gadget(action).await;
+            let outcome = engine.change_gadget(action).await;
             engine.state().invalidate();
             engine.changed();
-            result
+            outcome
         })
         .await
-        .map_err(|_| HardwareError::Io("USB change interrupted".into()))?
+        {
+            Ok(outcome) => outcome,
+            Err(_) => (
+                Err(HardwareError::Io("USB change interrupted".into())),
+                false,
+            ),
+        }
     }
 
-    async fn change_gadget(&self, action: UsbAction) -> Result<()> {
-        self.state().ensure_running()?;
-        self.sink.close_handles().await?;
+    /// Perform a USB gadget transition and report `(result, storage_detached)`.
+    ///
+    /// `storage_detached` is `true` only when the mass-storage function was confirmed
+    /// detached or rolled back to pure HID; a post-rebind HID neutral-write failure
+    /// preserves the attached image and reports `storage_detached = false`.
+    async fn change_gadget(&self, action: UsbAction) -> (Result<()>, bool) {
+        if let Err(err) = self.state().ensure_running() {
+            return (Err(err), false);
+        }
+        if let Err(err) = self.sink.close_handles().await {
+            return (Err(err), false);
+        }
         let result = match &action {
             UsbAction::Attach(path) => self.gadget.attach_readonly_image(path).await,
             UsbAction::Detach => self.gadget.detach_image().await,
             UsbAction::Reconnect => self.gadget.soft_reconnect().await,
+        };
+        let mut storage_detached = match &action {
+            UsbAction::Detach => result.is_ok(),
+            UsbAction::Attach(_) | UsbAction::Reconnect => result.is_err(),
         };
         // GadgetManager rolls back failed attaches and reconnects itself. Also undo
         // storage attachment if the new HID endpoints never become usable after bind.
@@ -716,23 +744,32 @@ impl HidEngine {
             let rollback = self.gadget.detach_image().await;
             let retry = self.sink.reopen_handles(REOPEN_TIMEOUT).await;
             self.state().pending_neutral = retry.is_err();
-            rollback?;
+            if let Err(err) = rollback {
+                return (Err(err), false);
+            }
+            storage_detached = true;
+            return (reopened, storage_detached);
         } else if reopened.is_err() {
             self.state().pending_neutral = true;
         } else if !matches!(action, UsbAction::Attach(_)) {
             // A reopened descriptor alone does not prove the host accepts input.
-            return result.and(self.neutral().await);
+            return (result.and(self.neutral().await), storage_detached);
         }
-        result.and(reopened)
+        (result.and(reopened), storage_detached)
     }
 
     pub async fn attach_media_image(&self, path: &Path) -> Result<()> {
-        self.usb(UsbAction::Attach(path.into())).await
+        self.usb(UsbAction::Attach(path.into())).await.0
     }
     pub async fn detach_media_image(&self) -> Result<()> {
-        self.usb(UsbAction::Detach).await
+        self.usb(UsbAction::Detach).await.0
     }
     pub async fn reconnect_usb(&self) -> Result<()> {
+        self.usb(UsbAction::Reconnect).await.0
+    }
+    /// Re-enumerate USB and report `(result, storage_detached)` so `MediaManager`
+    /// only clears tracked attachment state on confirmed gadget rollback.
+    pub async fn reconnect_usb_checked(&self) -> (Result<()>, bool) {
         self.usb(UsbAction::Reconnect).await
     }
 }
