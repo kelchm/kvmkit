@@ -1,0 +1,42 @@
+# Paths whose changes require two-vendor adversarial review (hardware flashing,
+# bootloader/FIT packaging, initramfs/dm-verity, A/B slot switching and updater,
+# kernel patches/configs/DTS, USB HID/gadget and switch control, auth/TLS,
+# licensing boundaries, and CI/guardrail workflows).
+
+label = "review:two-vendor"
+
+exclude_patterns = [
+    "docs/**",
+    "README.md",
+]
+
+patterns = [
+    "platforms/**",
+    "boards/**",
+    "os/initramfs/**",
+    "os/updater/**",
+    "os/verity/**",
+    "os/image/**",
+    "os/boot/**",
+    "daemon/**/auth*",
+    "daemon/**/auth/**",
+    "daemon/**/tls*",
+    "daemon/**/tls/**",
+    "daemon/**/hid*",
+    "daemon/**/hid/**",
+    "daemon/**/gadget*",
+    "daemon/**/gadget/**",
+    "daemon/**/switch*",
+    "daemon/**/switch/**",
+    "daemon/**/media*",
+    "daemon/**/media/**",
+    "scripts/*flash*",
+    "scripts/*install*",
+    "scripts/*fit*",
+    "scripts/*boot*",
+    "scripts/*verity*",
+    "REUSE.toml",
+    "LICENSES/**",
+    ".github/review-tiers.toml",
+    ".github/workflows/**",
+]

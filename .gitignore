@@ -1,0 +1,34 @@
+# macOS and editors
+.DS_Store
+*.swp
+*.swo
+*~
+.idea/
+.vscode/
+
+# Nix build outputs
+result
+result-*
+
+# Go build and coverage artifacts
+*.out
+coverage.txt
+daemon/bin/
+
+# Web build artifacts and dependencies
+web/node_modules/
+web/dist/
+web/.svelte-kit/
+web/playwright-report/
+web/test-results/
+
+# OS images, FIT artifacts, and local scratch
+*.img
+*.img.zst
+*.itb
+*.its.gen
+*.verity
+*.squashfs
+*.erofs
+.scratch/
+tmp/
