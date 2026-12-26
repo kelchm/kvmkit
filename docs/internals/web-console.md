@@ -1,0 +1,42 @@
+# Web console
+
+The Svelte 5 console in `web/` owns the browser session, video presentation, input capture and appliance controls. [KVM daemon](daemon.md) covers the server, authentication and asset packaging. [HID engine, USB gadget, and switch coordination](hid-and-switch.md) covers input ownership, exclusive jobs and USB transitions.
+
+## How it works
+
+Vite emits the page, styles, scripts and decoder worker into `web/dist/`. Run `pnpm build` in `web/` before building `kvmkitd`. The daemon stages the assets for `rust-embed`. Playwright runs the compiled daemon with `--mock` on an ephemeral loopback port and loads those assets under the daemon’s content security policy.
+
+`App.svelte` checks `GET /api/auth/session` on entry. `LoginView` handles password setup instructions, password entry and the optional one-time code. Once authenticated, the app loads `Capabilities` and `SystemStatus` together. `Console` uses the appliance name, port list and feature flags from the daemon. The control socket supplies subsequent status snapshots.
+
+### Video
+
+| Transport | Browser path |
+| --- | --- |
+| Direct | `directVideo` transfers the canvas and each binary WebSocket message to `webcodecs-worker.ts`. The worker reads the 24-byte big-endian `KVMV` header, checks the payload length and waits for `VIDEO_FLAG_KEYFRAME`. It derives the AVC codec string from the Annex-B SPS, decodes the access unit, draws to `OffscreenCanvas` and closes each `VideoFrame` in a `finally` block. |
+| WebRTC | `webRtcVideo` creates receive-only transceivers for video and any advertised audio. It gathers host candidates for up to three seconds, posts the SDP to `/api/webrtc/offer` and plays incoming tracks through a `MediaStream`. |
+
+Direct requests hardware acceleration first. A decoder failure requests an IDR and lets the browser choose acceleration on retry. Repeated failures or missing browser support select WebRTC when available. Changing transports tears down the previous video session. Audio uses WebRTC. The snapshot action downloads the daemon’s PNG independently of zoom and transport.
+
+### Input and switching
+
+`ControlClient` connects to `/api/ws/control`. A stage click requests capture. The client forwards interactive keys and pointer reports only after a grant, clears capture on a newer owner generation and sends `release_all` on blur, page hide, Shift+Escape or a local port change; one-shot key combos use a separate `key_combo` message without holding a capture lease. Reconnecting starts without a lease. `stageInput` maps absolute coordinates against the displayed image after fit, zoom and pan. A drag without capture pans the image.
+
+The port picker displays the pending or last requested port. `switch-evidence.ts` labels the observed video transition separately. A repeated request with no HDMI transition shows “No transition observed”. While a paste or BIOS hold occupies the HID job slot, port requests are disabled and a floating control shows progress and cancellation.
+
+## Decisions
+
+**Same-origin requests.** `api.ts` uses the browser’s session cookie and marks mutations with `X-KVMKit-Request: 1`. Uploads use `XMLHttpRequest` so the media drawer can display byte progress and abort a transfer. Attach and detach warn about USB re-enumeration. The target receives a read-only image.
+
+**Stable controls.** Fixed switcher tracks keep the picker and evidence button in place as their labels change. Alerts float over the visible stage so a warning or progress update leaves the toolbar positions unchanged. Narrow portrait screens put the drawer below the stage.
+
+**Local layout.** `layout-prefs.ts` validates the theme, toolbar, switcher and shortcut settings stored under `kvmkit.layout.v1`. Hidden actions remain available through View. Passwords, pasted text and capture ownership stay out of layout storage.
+
+## Later
+
+The `Capabilities` flags let the same console omit the port picker on a single-input appliance and expose audio when the capture backend advertises it.
+
+## Known limits
+
+- A switch without port readback can return video after a request without establishing which input is active.
+- WebRTC uses host candidates only. Playback requires a reachable UDP path to the appliance.
+- Browser tests exercise mock HDMI, HID and virtual media. They do not verify a physical target’s response to input or USB re-enumeration.
