@@ -2,6 +2,7 @@
 //! rockchip-linux/u-boot next-dev, arch/arm/mach-rockchip/resource_img.c.
 
 use anyhow::{Context, Result, ensure};
+use sha2::{Digest, Sha256};
 
 const BLOCK: usize = 512;
 
@@ -24,7 +25,7 @@ pub fn kernel_dtb(image: &[u8]) -> Result<&[u8]> {
         ensure!(&entry[..4] == b"ENTR", "invalid RSCE entry");
         let name = entry[4..224].split(|&b| b == 0).next().unwrap();
         ensure!(
-            name.len() < 220 && le32(entry, 256) <= 32,
+            name.len() < 220 && le32(entry, 256) == 32,
             "invalid RSCE name or hash length"
         );
         let block = le32(entry, 260);
@@ -36,6 +37,10 @@ pub fn kernel_dtb(image: &[u8]) -> Result<&[u8]> {
         let data = image[block * BLOCK..]
             .get(..size)
             .context("truncated RSCE content")?;
+        ensure!(
+            Sha256::digest(data)[..] == entry[224..256],
+            "RSCE sha256 mismatch"
+        );
         if name == b"rk-kernel.dtb" {
             ensure!(dtb.replace(data).is_none(), "duplicate rk-kernel.dtb");
         }

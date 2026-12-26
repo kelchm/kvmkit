@@ -392,10 +392,7 @@
 	pinctrl-names = "default";
 	pinctrl-0 = <&sai2m1_lrck_pins
 		     &sai2m1_sclk_pins
-		     &sai2m1_sdi0_pins
-		     &sai2m1_sdi1_pins
-		     &sai2m1_sdi2_pins
-		     &sai2m1_sdo_pins>;
+		     &sai2m1_sdi0_pins>;
 	status = "okay";
 };
 

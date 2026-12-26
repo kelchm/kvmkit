@@ -13,6 +13,8 @@
 , persistDev ? "PARTLABEL=userdata"
 , failPanic ? false
 , kernel ? null
+, fitKernel ? null
+, fitDtb ? null
 , extraModules ? [ ]
 , compression ? "zstd" # "zstd" | "gzip" | "none"
 }:
@@ -83,8 +85,16 @@ EOF
   install -m 0755 ${pkgsStatic.e2fsprogs.bin}/bin/e2fsck root/bin/e2fsck
 
   install -m 0444 ${rootfsImage}/salt.bin root/salt.bin
+  # shellcheck disable=SC1091
+  . ${rootfsImage}/verity.env
+  ${if (fitKernel != null && fitDtb != null) then ''
+    BOOT_FINGERPRINT=$( { cat ${lib.escapeShellArg fitKernel} ${lib.escapeShellArg fitDtb}; printf '%s' "$ROOT_HASH"; } | sha256sum | cut -d' ' -f1 )
+  '' else ''
+    BOOT_FINGERPRINT="$ROOT_HASH"
+  ''}
   cat ${rootfsImage}/verity.env > root/slot.env
   cat >> root/slot.env <<EOF
+BOOT_FINGERPRINT=$BOOT_FINGERPRINT
 ROOTFS_DEV=${rootfsDev}
 PERSIST_DEV=${persistDev}
 FAIL_PANIC=${if failPanic then "1" else "0"}

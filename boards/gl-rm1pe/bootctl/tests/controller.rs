@@ -1,7 +1,8 @@
 mod common;
 
-use common::{A, B, Fixture, archive, fit};
+use common::{A, B, Fixture, OFFSET, SALT, archive, fingerprint, fit, slot_env};
 use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
 use std::{
     fs,
     path::PathBuf,
@@ -29,6 +30,10 @@ impl Board {
         board.write("misc", misc(b""));
         board.write("active-slot", "A\n");
         board.write("verity-roothash", format!("{A}\n"));
+        board.write(
+            "boot-fingerprint",
+            format!("{}\n", fingerprint(b"kernel", A)),
+        );
         board
     }
 
@@ -85,6 +90,7 @@ impl Board {
         self.write("state", r#"{"default_group":"a","try_next":"b"}"#);
         self.write("active-slot", "B\n");
         self.write("verity-roothash", B);
+        self.write("boot-fingerprint", fingerprint(b"kernel", B));
     }
 }
 
@@ -110,10 +116,12 @@ fn rugix_install_trial_commit_and_repeated_commit() {
     }
     assert_eq!(b.state(), json!({"default_group":"a","try_next":"b"}));
     assert_eq!(b.ok(&["--dry-run-reboot", "reboot"]), "{}\n");
-    assert_eq!(b.ok(&["reboot"]), "{}\n");
+    assert_eq!(b.state(), json!({"default_group":"a","try_next":null}));
+    assert_eq!(b.ok(&["reboot"]), "");
     assert_eq!(b.read("misc"), misc(b""));
     b.write("active-slot", "b");
     b.write("verity-roothash", B);
+    b.write("boot-fingerprint", fingerprint(b"kernel", B));
     assert_eq!(b.ok(&["get_active"]), "{\"group\":\"b\"}\n");
     assert_eq!(b.ok(&["get_default"]), "{\"group\":\"a\"}\n");
     assert_eq!(b.ok(&["commit", "b"]), "{}\n");
@@ -146,7 +154,7 @@ fn active_is_independent_of_persist_and_invalid_state_fails_closed() {
     let b = Board::new();
     b.write("state", b"invalid");
     assert_eq!(b.ok(&["get_active"]), "{\"group\":\"a\"}\n");
-    b.fails(&["get_default"], "invalid boot state");
+    assert_eq!(b.ok(&["get_default"]), "{\"group\":\"a\"}\n");
     b.fails(&["reboot"], "invalid boot state");
     b.write("active-slot", "a\nb");
     b.fails(&["get_active"], "invalid active-slot");
@@ -211,7 +219,7 @@ fn crash_after_clear_preserves_live_slot_and_next_install_repairs_metadata() {
     b.trial();
     b.write("boot", fit(B));
     b.ok(&["reconcile"]);
-    assert_eq!(b.state(), json!({"default_group":"a","try_next":"b"}));
+    assert_eq!(b.state(), json!({"default_group":"a","try_next":null}));
     assert_eq!(b.ok(&["get_active"]), "{\"group\":\"b\"}\n");
     b.fails(&["pre_install", "b"], "active slot");
     b.ok(&["pre_install", "a"]);
@@ -247,17 +255,21 @@ fn mismatched_running_hash_never_changes_boot_or_bcb() {
     b.fails(&["reconcile"], "recovery does not match");
     assert_eq!(b.read("misc"), misc(ARMED));
     assert_eq!(b.read("boot"), fit(A));
-    assert_eq!(b.state(), json!({"default_group":"a","try_next":"b"}));
+    assert_eq!(b.state(), json!({"default_group":"a","try_next":null}));
 }
 
 #[test]
 fn promotion_copies_only_the_verified_extent() {
     let b = Board::new();
     b.trial();
-    b.write("boot", [fit(A), vec![0xcc; 512]].concat());
+    let mut boot = fit(A);
+    let trial = fit(B);
+    boot.resize(boot.len().max(trial.len()) + 512, 0xcc);
+    b.write("boot", &boot);
     b.write("recovery", [fit(B), vec![0xdd; 512]].concat());
     b.ok(&["commit", "b"]);
-    assert_eq!(b.read("boot"), [fit(B), vec![0xcc; 512]].concat());
+    boot[..trial.len()].copy_from_slice(&trial);
+    assert_eq!(b.read("boot"), boot);
     assert_eq!(b.read("misc"), misc(b""));
 }
 
@@ -268,14 +280,14 @@ fn diagnostic_accepts_absolute_and_relative_data_and_raw_or_zstd_newc() {
         let mut f = Fixture::new(A);
         f.relative = relative;
         if relative {
-            f.ramdisk = archive("slot.env", &format!("ROOT_HASH={A}"));
+            f.ramdisk = archive("/.//./slot.env", &slot_env(b"kernel", A));
         }
         let bytes = f.build();
         b.write("image", &bytes);
         let value: Value = serde_json::from_str(&b.ok(&["verify-fit", "image"])).unwrap();
         assert_eq!(
             value,
-            json!({"header_size":2048,"total_bytes":bytes.len(),"images":["fdt","kernel","ramdisk","resource"],"verity_roothash":A,"dtb_matches_resource":true})
+            json!({"header_size":2048,"total_bytes":bytes.len(),"images":["fdt","kernel","ramdisk","resource"],"verity_roothash":A,"boot_fingerprint":fingerprint(b"kernel",A),"dtb_matches_resource":true})
         );
     }
 }
@@ -322,10 +334,16 @@ fn bad_resource_table_and_different_dtb_fail_even_with_valid_fit_hashes() {
         (12, "RSCE table"),
         (512, "RSCE entry"),
         (772, "content offset"),
+        (736, "RSCE sha256 mismatch"),
+        (768, "hash length"),
         (1024, "differs"),
     ] {
         let mut f = Fixture::new(A);
         f.resource[index] ^= 0xff;
+        if index == 1024 {
+            let digest = Sha256::digest(&f.resource[1024..]);
+            f.resource[736..768].copy_from_slice(&digest);
+        }
         b.write("image", f.build());
         b.fails(&["verify-fit", "image"], error);
     }
@@ -373,34 +391,326 @@ fn validates_the_resource_selected_by_the_default_configuration() {
 fn failed_primary_write_leaves_recovery_armed_until_reconciliation() {
     use std::os::unix::process::CommandExt;
 
-    let b = Board::new();
-    b.trial();
     let mut f = Fixture::new(B);
     f.resource.resize(64 * 1024, 0);
     let trial = f.build();
-    b.write("recovery", &trial);
-    // The child can write the command at 16 KiB but cannot finish boot.
-    let limit = libc::rlimit {
-        rlim_cur: 32768,
-        rlim_max: 32768,
-    };
-    let mut cmd = b.command();
-    // SAFETY: the post-fork child only sets its own resource limit.
-    unsafe {
-        cmd.pre_exec(move || {
-            if libc::setrlimit(libc::RLIMIT_FSIZE, &limit) == 0 {
-                Ok(())
-            } else {
-                Err(std::io::Error::last_os_error())
-            }
-        });
+    let digest = format!("{:x}", Sha256::digest(&trial));
+    for initial in [false, true] {
+        let b = Board::new();
+        b.trial();
+        b.write("recovery", &trial);
+        let mut cmd = b.command();
+        if initial {
+            fs::remove_file(b.path("state")).unwrap();
+            b.write("boot", "stock");
+            cmd.args([
+                "promote",
+                "--allow-initial-boot",
+                "--expected-fit-sha256",
+                &digest,
+            ]);
+        } else {
+            cmd.args(["commit", "b"]);
+        }
+        // The child can write the command at 16 KiB but cannot finish boot.
+        let limit = libc::rlimit {
+            rlim_cur: 32768,
+            rlim_max: 32768,
+        };
+        // SAFETY: the post-fork child only sets its own resource limit.
+        unsafe {
+            cmd.pre_exec(move || {
+                if libc::setrlimit(libc::RLIMIT_FSIZE, &limit) == 0 {
+                    Ok(())
+                } else {
+                    Err(std::io::Error::last_os_error())
+                }
+            });
+        }
+        let output = cmd.output().unwrap();
+        assert!(!output.status.success());
+        assert_eq!(b.read("misc"), misc(ARMED));
+        assert_ne!(b.read("boot"), trial);
+        if initial {
+            assert!(!b.path("state").exists());
+        } else {
+            assert_eq!(b.state(), json!({"default_group":"a","try_next":"b"}));
+        }
+        b.ok(&["reconcile"]);
+        assert_eq!(b.read("boot"), trial);
+        assert_eq!(b.read("misc"), misc(b""));
+        assert_eq!(b.state(), json!({"default_group":"b","try_next":null}));
     }
-    let output = cmd.args(["commit", "b"]).output().unwrap();
-    assert!(!output.status.success());
+}
+
+#[test]
+fn requires_explicit_fit_config_compression_and_fingerprint() {
+    let b = Board::new();
+    let mut f = Fixture::new(A);
+    f.multi = None;
+    b.write("image", f.build());
+    b.fails(&["verify-fit", "image"], "missing /configurations");
+
+    let mut f = Fixture::new(A);
+    f.multi = Some(b"");
+    b.write("image", f.build());
+    b.fails(&["verify-fit", "image"], "missing FIT property multi");
+
+    let mut f = Fixture::new(A);
+    f.compression = b"";
+    b.write("image", f.build());
+    b.fails(&["verify-fit", "image"], "missing FIT property compression");
+
+    let mut f = Fixture::new(A);
+    f.kernel = b"other kernel";
+    b.write("image", f.build());
+    b.fails(&["verify-fit", "image"], "BOOT_FINGERPRINT mismatch");
+
+    fs::File::options()
+        .write(true)
+        .open(b.path("boot"))
+        .unwrap()
+        .set_len(32 * 1024 * 1024 + 1)
+        .unwrap();
+    b.fails(&["verify-fit", "boot"], "exceeds 32 MiB");
+}
+
+#[test]
+fn kernel_only_trial_never_promotes_after_fallback() {
+    let b = Board::new();
+    b.write("recovery", Fixture::with_kernel(b"new kernel", A).build());
+    b.ok(&["set_try_next", "b"]);
+    b.ok(&["reboot"]);
+    b.ok(&["commit", "a"]);
+    assert_eq!(b.read("boot"), fit(A));
+
+    // Even a stale default or an interrupted copy cannot authorize the wrong kernel.
+    b.write("state", r#"{"default_group":"b","try_next":"a"}"#);
+    assert_eq!(b.ok(&["get_default"]), "{\"group\":\"a\"}\n");
+    b.write("misc", misc(ARMED));
+    b.fails(&["reconcile"], "recovery does not match");
+    b.fails(&["commit", "a"], "recovery does not match");
     assert_eq!(b.read("misc"), misc(ARMED));
-    assert_ne!(b.read("boot"), trial);
-    assert_eq!(b.state(), json!({"default_group":"a","try_next":"b"}));
+    assert_eq!(b.read("boot"), fit(A));
+
+    b.write("misc", misc(b""));
+    b.write("boot-fingerprint", fingerprint(b"new kernel", A));
+    assert_eq!(b.ok(&["get_default"]), "{\"group\":\"b\"}\n");
+    b.fails(&["pre_install", "b"], "boot does not match");
+    b.ok(&["commit", "a"]);
+    assert_eq!(b.read("boot"), b.read("recovery"));
+}
+
+#[test]
+fn first_install_requires_explicit_promotion_of_the_running_trial() {
+    let b = Board::new();
+    b.write("boot", "stock");
+    b.write("recovery", fit(A));
+    let digest = format!("{:x}", Sha256::digest(fit(A)));
+    assert_eq!(b.ok(&["get_default"]), "{\"group\":\"b\"}\n");
     b.ok(&["reconcile"]);
-    assert_eq!(b.read("boot"), trial);
+    b.fails(&["commit", "a"], "install-gl-rm1pe.sh --promote-boot");
+    b.fails(
+        &["promote", "--expected-fit-sha256", &digest],
+        "initial trial boot",
+    );
+    let args = [
+        "promote",
+        "--allow-initial-boot",
+        "--expected-fit-sha256",
+        &digest,
+    ];
+    b.fails(&[args[0], args[1], args[2], B], "unexpected recovery FIT");
+    b.write("boot-fingerprint", fingerprint(b"other", A));
+    b.fails(&args, "recovery does not match");
+    assert_eq!(b.read("boot"), b"stock");
     assert_eq!(b.read("misc"), misc(b""));
+    assert!(!b.path("state").exists());
+    b.write("boot-fingerprint", fingerprint(b"kernel", A));
+    let result: Value = serde_json::from_str(&b.ok(&args)).unwrap();
+    assert_eq!(result["verity_roothash"], A);
+    assert_eq!(b.read("boot"), fit(A));
+    assert_eq!(b.read("misc"), misc(b""));
+    assert_eq!(b.state(), json!({"default_group":"a","try_next":null}));
+}
+
+#[test]
+fn stale_default_after_clear_is_repaired_without_copying_recovery() {
+    let b = Board::new();
+    b.trial();
+    b.write("boot", fit(B));
+    b.write("recovery", "unusable");
+    assert_eq!(b.ok(&["get_default"]), "{\"group\":\"b\"}\n");
+    b.ok(&["commit", "b"]);
+    assert_eq!(b.state(), json!({"default_group":"b","try_next":null}));
+    assert_eq!(b.read("boot"), fit(B));
+}
+
+#[test]
+fn trial_checks_and_default_honor_armed_bcb() {
+    let b = Board::new();
+    b.ok(&["check-safe-for-trial"]);
+    b.write("misc", misc(ARMED));
+    b.fails(&["check-safe-for-trial"], "rm1pe-bootctl reconcile");
+    b.fails(&["set_try_next", "b"], "armed");
+    assert_eq!(b.ok(&["get_default"]), "{\"group\":\"b\"}\n");
+    assert!(!b.path("state").exists());
+}
+
+fn trial_pair() -> (Vec<u8>, String) {
+    let mut image = vec![0x55; OFFSET + 8192];
+    image[OFFSET..OFFSET + 8].copy_from_slice(b"verity\0\0");
+    let hash = Sha256::new()
+        .chain_update(SALT)
+        .chain_update(&image[OFFSET + 4096..])
+        .finalize();
+    (image, format!("{hash:x}"))
+}
+
+#[test]
+fn verifies_trial_root_block_size_and_magic() {
+    let b = Board::new();
+    let (mut image, hash) = trial_pair();
+    b.write("recovery", fit(&hash));
+    let args = [
+        "verify-trial-pair",
+        "--fit",
+        "recovery",
+        "--rootfs",
+        "rootfs",
+    ];
+    b.write("rootfs", &image);
+    b.ok(&args);
+    image[OFFSET + 4096] ^= 1;
+    b.write("rootfs", &image);
+    b.fails(&args, "does not match");
+    image[OFFSET] ^= 1;
+    b.write("rootfs", &image);
+    b.fails(&args, "magic");
+    b.write("rootfs", &image[..image.len() - 1]);
+    b.fails(&args, "truncated");
+    fs::File::options()
+        .write(true)
+        .open(b.path("rootfs"))
+        .unwrap()
+        .set_len(512 * 1024 * 1024 + 1)
+        .unwrap();
+    b.fails(&args, "512 MiB");
+}
+
+#[test]
+#[cfg_attr(
+    not(target_os = "linux"),
+    ignore = "requires GNU coreutils and Bash 4+"
+)]
+fn installer_checks_targets_backups_and_running_trial() {
+    let b = Board::new();
+    let (rootfs, hash) = trial_pair();
+    let image = fit(&hash);
+    b.write("candidate", &image);
+    b.write("rootfs.img", &rootfs);
+    b.write("rootfs", vec![0; rootfs.len()]);
+    b.write("boot", vec![0; image.len()]);
+    b.write("recovery", vec![0; image.len()]);
+    b.write("misc", [0; 32768]);
+    fs::create_dir(b.path("backup")).unwrap();
+    let mut manifest = String::new();
+    for name in [
+        "uboot", "misc", "boot", "recovery", "factory", "rootfs", "gpt",
+    ] {
+        b.write(&format!("backup/{name}.img"), name);
+        manifest.push_str(&format!("{:x}  {name}.img\n", Sha256::digest(name)));
+    }
+    b.write("manifest", &manifest);
+    let run = |args: &[&str], error: Option<&str>| {
+        let out = Command::new("bash")
+            .env_clear()
+            .env("PATH", std::env::var_os("PATH").unwrap())
+            .current_dir(b.0.path())
+            .arg(concat!(
+                env!("CARGO_MANIFEST_DIR"),
+                "/../../../scripts/install-gl-rm1pe.sh"
+            ))
+            .args([
+                "--confirm-board",
+                "gl-rm1pe",
+                "--backup-dir",
+                "backup",
+                "--backup-manifest",
+                "manifest",
+                "--fit",
+                "candidate",
+                "--boot-dev",
+                "boot",
+                "--recovery-dev",
+                "recovery",
+                "--misc-dev",
+                "misc",
+                "--rootfs-dev",
+                "rootfs",
+                "--boot-state-dir",
+                ".",
+                "--state-file",
+                "state",
+                "--bootctl",
+                env!("CARGO_BIN_EXE_rm1pe-bootctl"),
+            ])
+            .args(args)
+            .output()
+            .unwrap();
+        assert_eq!(out.status.success(), error.is_none(), "{out:?}");
+        if let Some(message) = error {
+            assert!(
+                String::from_utf8_lossy(&out.stderr).contains(message),
+                "{out:?}"
+            );
+        }
+    };
+    let trial = [
+        "--trial-recovery-only",
+        "--slot",
+        "a",
+        "--rootfs",
+        "rootfs.img",
+    ];
+    run(&trial, Some("active slot"));
+    b.write("active-slot", "B");
+    fs::hard_link(b.path("boot"), b.path("alias")).unwrap();
+    run(
+        &["--promote-boot", "--recovery-dev", "alias", "--dry-run"],
+        Some("same device"),
+    );
+    std::os::unix::fs::symlink("../boot", b.path("backup/escape")).unwrap();
+    b.write("manifest", format!("{manifest}{A}  escape\n"));
+    run(&trial, Some("inside --backup-dir"));
+    b.write("manifest", format!("{manifest}{A}  ../boot\n"));
+    run(&trial, Some("unsafe backup path"));
+    b.write(
+        "manifest",
+        manifest.lines().take(6).collect::<Vec<_>>().join("\n"),
+    );
+    run(&trial, Some("missing backup manifest entry for gpt"));
+    b.write("manifest", manifest);
+    b.write("backup/misc.img", "corrupt");
+    run(&trial, Some("checksum verification failed"));
+    b.write("backup/misc.img", "misc");
+    let mut armed = vec![0; 32768];
+    armed[BCB..BCB + ARMED.len()].copy_from_slice(ARMED);
+    b.write("misc", armed);
+    run(&trial, Some("reconcile"));
+    assert_eq!(b.read("rootfs"), vec![0; rootfs.len()]);
+    assert_eq!(b.read("recovery"), vec![0; image.len()]);
+    b.write("misc", [0; 32768]);
+    run(&trial, None);
+    assert_eq!(b.read("rootfs"), rootfs);
+    assert_eq!(b.read("recovery"), image);
+    run(&["--promote-boot"], Some("recovery does not match"));
+    assert_eq!(b.read("boot"), vec![0; image.len()]);
+    b.write("active-slot", "a");
+    b.write("verity-roothash", &hash);
+    b.write("boot-fingerprint", fingerprint(b"kernel", &hash));
+    run(&["--promote-boot"], None);
+    assert_eq!(b.read("boot"), image);
+    assert_eq!(b.read("misc"), vec![0; 32768]);
+    assert_eq!(b.state(), json!({"default_group":"a","try_next":null}));
 }

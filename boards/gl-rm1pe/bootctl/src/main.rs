@@ -26,6 +26,27 @@ enum Group {
     B,
 }
 
+impl Group {
+    fn other(self) -> Self {
+        match self {
+            Self::A => Self::B,
+            Self::B => Self::A,
+        }
+    }
+}
+
+struct RunningIdentity {
+    active: Group,
+    verity_roothash: String,
+    boot_fingerprint: String,
+}
+
+impl RunningIdentity {
+    fn matches(&self, fit: &fit::VerifiedFit) -> bool {
+        self.verity_roothash == fit.verity_roothash && self.boot_fingerprint == fit.boot_fingerprint
+    }
+}
+
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct State {
@@ -103,6 +124,21 @@ enum Command {
         group: Group,
     },
     Reboot,
+    #[command(name = "check-safe-for-trial")]
+    CheckSafeForTrial,
+    #[command(name = "verify-trial-pair")]
+    VerifyTrialPair {
+        #[arg(long)]
+        fit: PathBuf,
+        #[arg(long)]
+        rootfs: PathBuf,
+    },
+    Promote {
+        #[arg(long = "expected-fit-sha256")]
+        expected_fit_sha256: String,
+        #[arg(long = "allow-initial-boot")]
+        allow_initial_boot: bool,
+    },
     #[command(name = "verify-fit")]
     VerifyFit {
         path: PathBuf,
@@ -121,34 +157,38 @@ impl Controller {
         }
     }
 
-    fn running_hash(&self) -> Result<String> {
-        let hash = fs::read_to_string(self.boot_state_dir.join("verity-roothash"))
-            .context("reading verity-roothash")?;
-        let hash = hash.strip_suffix('\n').unwrap_or(&hash);
-        initramfs::validate_hash(hash)?;
-        Ok(hash.to_owned())
+    fn running_identity(&self) -> Result<RunningIdentity> {
+        let digest = |name: &str| -> Result<String> {
+            let value = fs::read_to_string(self.boot_state_dir.join(name))
+                .with_context(|| format!("reading {name}"))?;
+            let value = value.strip_suffix('\n').unwrap_or(&value);
+            initramfs::validate_hash(value).with_context(|| format!("invalid {name}"))?;
+            Ok(value.to_owned())
+        };
+        Ok(RunningIdentity {
+            active: self.active()?,
+            verity_roothash: digest("verity-roothash")?,
+            boot_fingerprint: digest("boot-fingerprint")?,
+        })
     }
 
-    fn state(&self) -> Result<State> {
+    fn state(&self) -> Result<Option<State>> {
         let file = match File::options()
             .read(true)
             .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
             .open(&self.persist_state_file)
         {
             Ok(file) => file,
-            Err(e) if e.kind() == ErrorKind::NotFound => {
-                return Ok(State {
-                    default_group: self.active()?,
-                    try_next: None,
-                });
-            }
+            Err(e) if e.kind() == ErrorKind::NotFound => return Ok(None),
             Err(e) => return Err(e.into()),
         };
         ensure!(file.metadata()?.is_file(), "expected regular state file");
         let mut data = Vec::new();
         file.take(4097).read_to_end(&mut data)?;
         ensure!(data.len() <= 4096, "oversized boot state");
-        serde_json::from_slice(&data).context("invalid boot state")
+        serde_json::from_slice(&data)
+            .map(Some)
+            .context("invalid boot state")
     }
 
     fn save(&self, default_group: Group, try_next: Option<Group>) -> Result<()> {
@@ -177,13 +217,27 @@ impl Controller {
         match self.command {
             Capabilities => println!(r#"{{"userspaceFailureRecovery":true}}"#),
             GetActive => println!("{}", json!({"group":self.active()?})),
-            GetDefault => println!("{}", json!({"group":self.state()?.default_group})),
+            GetDefault => println!("{}", json!({"group":self.get_default()?})),
             VerifyFit { ref path } => println!("{}", serde_json::to_string(&fit::read(path)?)?),
+            VerifyTrialPair {
+                ref fit,
+                ref rootfs,
+            } => {
+                let image = fit::read(fit)?;
+                image.verify_rootfs(rootfs)?;
+                println!("{}", serde_json::to_string(&image)?);
+            }
+            CheckSafeForTrial => self.check_safe_for_trial()?,
+            Promote {
+                ref expected_fit_sha256,
+                allow_initial_boot,
+            } => {
+                let image = self.promote_explicit(expected_fit_sha256, allow_initial_boot)?;
+                println!("{}", serde_json::to_string(&image)?);
+            }
             Reconcile => self.reconcile()?,
             PreInstall { group } => {
-                let active = self.active()?;
-                ensure!(group != active, "refusing install on active slot");
-                self.pre_install(active)?;
+                self.pre_install(group)?;
                 println!("{{}}");
             }
             PostInstall { group } => {
@@ -192,24 +246,16 @@ impl Controller {
                 println!("{{}}");
             }
             SetTryNext { group } => {
-                let default = self.state()?.default_group;
-                let trial = (group != default).then_some(group);
-                if trial.is_some() {
-                    fit::read(&self.recovery_dev)?;
-                }
-                self.save(default, trial)?;
+                self.set_try_next(group)?;
                 println!("{{}}");
             }
             Commit { group } => {
-                ensure!(group == self.active()?, "cannot commit inactive slot");
                 self.commit(group)?;
                 println!("{{}}");
             }
             MarkGood { .. } | MarkBad { .. } => println!("{{}}"),
             Reboot => {
-                let state = self.state()?;
-                if state.try_next.is_some_and(|g| g != state.default_group) {
-                    self.reboot.reboot_recovery()?;
+                if self.reboot()? {
                     println!("{{}}");
                 }
                 // Empty stdout delegates a normal reboot to Rugix.
@@ -233,6 +279,15 @@ impl RebootExecutor {
         }
         #[cfg(target_os = "linux")]
         {
+            if Path::new("/run/systemd/system").exists()
+                && std::process::Command::new("systemctl")
+                    .args(["reboot", "recovery"])
+                    .stdout(std::process::Stdio::null())
+                    .status()
+                    .is_ok_and(|status| status.success())
+            {
+                return Ok(());
+            }
             // SAFETY: RESTART2 takes a pointer to a live, NUL-terminated string.
             // Stock U-Boot consumes the Rockchip recovery reason once.
             unsafe {

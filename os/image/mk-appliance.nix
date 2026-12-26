@@ -8,6 +8,8 @@
 , persistDev ? "PARTLABEL=userdata"
 , failPanic ? false
 , kernel ? null
+, fitKernel ? null
+, fitDtb ? null
 , initramfsModules ? [ ]
 , initramfsCompression ? "zstd"
 , boardModules ? [ ]
@@ -65,7 +67,7 @@ let
 
   initramfs = mkInitramfs {
     name = "kvmkit-${resolvedBoardId}-initramfs";
-    inherit rootfsImage rootfsDev persistDev failPanic kernel;
+    inherit rootfsImage rootfsDev persistDev failPanic kernel fitKernel fitDtb;
     extraModules = initramfsModules;
     compression = initramfsCompression;
   };

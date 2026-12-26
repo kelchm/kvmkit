@@ -1,6 +1,6 @@
 //! External FITs for the GL-RM1PE's 32 MiB boot and recovery partitions.
 
-use std::{collections::BTreeMap, fs::File, io::Read, path::Path};
+use std::{collections::BTreeMap, fs::File, io::Read, os::unix::fs::FileExt, path::Path};
 
 use anyhow::{Context, Result, bail, ensure};
 use serde::Serialize;
@@ -16,7 +16,12 @@ pub struct VerifiedFit {
     total_bytes: usize,
     images: Vec<String>,
     pub verity_roothash: String,
+    pub boot_fingerprint: String,
     dtb_matches_resource: bool,
+    #[serde(skip)]
+    hash_offset: u64,
+    #[serde(skip)]
+    salt: [u8; 32],
     // Promote this exact snapshot, including any holes between payloads.
     #[serde(skip)]
     pub bytes: Vec<u8>,
@@ -24,9 +29,13 @@ pub struct VerifiedFit {
 
 pub fn read(path: &Path) -> Result<VerifiedFit> {
     let mut bytes = Vec::new();
-    File::open(path)?
-        .take(PARTITION_SIZE)
-        .read_to_end(&mut bytes)?;
+    let file = File::open(path)?;
+    let metadata = file.metadata()?;
+    ensure!(
+        !metadata.is_file() || metadata.len() <= PARTITION_SIZE,
+        "FIT exceeds 32 MiB"
+    );
+    file.take(PARTITION_SIZE).read_to_end(&mut bytes)?;
     verify(bytes).with_context(|| format!("invalid FIT in {}", path.display()))
 }
 
@@ -57,47 +66,86 @@ fn verify(mut bytes: Vec<u8>) -> Result<VerifiedFit> {
         total_bytes = total_bytes.max(offset + size);
     }
 
-    // Follow the selected configuration when present, so an unused ramdisk
-    // cannot supply the root hash for a different one selected by U-Boot.
-    let config = if let Some(configs) = root.children.get("configurations") {
-        let default = configs.string("default")?;
-        Some(
-            configs
-                .children
-                .get(default)
-                .context("missing default FIT configuration")?,
-        )
-    } else {
-        None
-    };
+    let configs = root
+        .children
+        .get("configurations")
+        .context("missing /configurations")?;
+    let config = configs
+        .children
+        .get(configs.string("default")?)
+        .context("missing default FIT configuration")?;
     let payload = |role| -> Result<&[u8]> {
-        let name = match config {
-            // Rockchip fit_image_init_resource follows FIT_MULTI_PROP.
-            Some(c) if role == "resource" && c.props.contains_key("multi") => c.string("multi")?,
-            Some(c) if role != "resource" || c.props.contains_key(role) => c.string(role)?,
-            _ => role,
-        };
-        payloads
+        let name = config.string(role)?;
+        let image = images
             .get(name)
-            .copied()
-            .with_context(|| format!("missing {role} image"))
+            .with_context(|| format!("missing {role} image"))?;
+        ensure!(
+            image.string("compression")? == "none",
+            "unsupported FIT compression for {role}"
+        );
+        Ok(payloads[name])
     };
-    payload("kernel")?;
+    let kernel = payload("kernel")?;
+    let fdt = payload("fdt")?;
     ensure!(
-        resource::kernel_dtb(payload("resource")?)? == payload("fdt")?,
+        resource::kernel_dtb(payload("multi")?)? == fdt,
         "rk-kernel.dtb differs from FIT fdt"
     );
-    let verity_roothash = initramfs::root_hash(payload("ramdisk")?)?;
+    let slot = initramfs::parse(payload("ramdisk")?)?;
+    let fingerprint = Sha256::new()
+        .chain_update(kernel)
+        .chain_update(fdt)
+        .chain_update(slot.root_hash.as_bytes())
+        .finalize();
+    ensure!(
+        format!("{fingerprint:x}") == slot.boot_fingerprint,
+        "BOOT_FINGERPRINT mismatch"
+    );
     let images = images.keys().map(|s| (*s).to_owned()).collect();
     bytes.truncate(total_bytes);
     Ok(VerifiedFit {
         header_size,
         total_bytes,
         images,
-        verity_roothash,
+        verity_roothash: slot.root_hash,
+        boot_fingerprint: slot.boot_fingerprint,
+        hash_offset: slot.hash_offset,
+        salt: slot.salt,
         dtb_matches_resource: true,
         bytes,
     })
+}
+
+impl VerifiedFit {
+    pub fn verify_rootfs(&self, path: &Path) -> Result<()> {
+        const BLOCK: u64 = 4096;
+        let file = File::open(path)?;
+        let meta = file.metadata()?;
+        ensure!(
+            meta.is_file() && meta.len() <= 512 * 1024 * 1024,
+            "expected rootfs image of at most 512 MiB"
+        );
+        ensure!(
+            self.hash_offset
+                .checked_add(2 * BLOCK)
+                .is_some_and(|end| end <= meta.len()),
+            "truncated rootfs image"
+        );
+        let mut magic = [0; 8];
+        file.read_exact_at(&mut magic, self.hash_offset)?;
+        ensure!(&magic == b"verity\0\0", "bad verity magic");
+        let mut block = [0; BLOCK as usize];
+        file.read_exact_at(&mut block, self.hash_offset + BLOCK)?;
+        let hash = Sha256::new()
+            .chain_update(self.salt)
+            .chain_update(block)
+            .finalize();
+        ensure!(
+            format!("{hash:x}") == self.verity_roothash,
+            "rootfs does not match FIT ROOT_HASH"
+        );
+        Ok(())
+    }
 }
 
 #[derive(Default)]
@@ -138,12 +186,6 @@ impl Node<'_> {
     }
 
     fn verify_hashes(&self, data: &[u8]) -> Result<()> {
-        if self.props.contains_key("compression") {
-            ensure!(
-                self.string("compression")? == "none",
-                "unsupported FIT compression"
-            );
-        }
         let digest = Sha256::digest(data);
         let mut found = false;
         for (name, hash) in &self.children {

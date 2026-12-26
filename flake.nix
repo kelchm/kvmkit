@@ -48,12 +48,16 @@
                 enableRkmpp = true;
                 rockchipMpp = rockchip-mpp;
               };
+              kernelImage = "${rv1126b-kernel}/Image";
+              boardDtb = "${rv1126b-kernel}/dtbs/rockchip/rv1126bp-gl-rm1pe.dtb";
               glRm1peAppliance = mkAppliance {
                 inherit system;
                 boardId = "gl-rm1pe";
                 rootfsDev = "PARTLABEL=rootfs";
                 persistDev = "PARTLABEL=userdata";
                 failPanic = true;
+                fitKernel = kernelImage;
+                fitDtb = boardDtb;
                 boardModules = [
                   ./boards/gl-rm1pe/board.nix
                   ({ ... }: {
@@ -64,8 +68,8 @@
               };
               gl-rm1pe-fit = mkRockchipFit {
                 name = "gl-rm1pe-fit";
-                kernelImage = "${rv1126b-kernel}/Image";
-                dtb = "${rv1126b-kernel}/rv1126bp-gl-rm1pe.dtb";
+                inherit kernelImage;
+                dtb = boardDtb;
                 initramfs = "${glRm1peAppliance.initramfs}/initramfs.cpio.zst";
               };
               gl-rm1pe-bundle = glRm1peAppliance.mkBundle {
@@ -268,43 +272,198 @@
           glRm1peFitVerify =
             let
               armPkgs = self.packages.${system};
+              glRm1peEval = mkAppliance {
+                inherit system;
+                boardId = "gl-rm1pe";
+                rootfsDev = "PARTLABEL=rootfs";
+                persistDev = "PARTLABEL=userdata";
+                failPanic = true;
+                fitKernel = "${armPkgs.rv1126b-kernel}/Image";
+                fitDtb = "${armPkgs.rv1126b-kernel}/dtbs/rockchip/rv1126bp-gl-rm1pe.dtb";
+                boardModules = [
+                  ./boards/gl-rm1pe/board.nix
+                  ({ ... }: {
+                    kvmkit.glRm1pe.bootctlPackage = armPkgs.rm1pe-bootctl;
+                    services.kvmkit.package = armPkgs.kvmkit-daemon-rkmpp;
+                  })
+                ];
+              };
+              generatedSystemToml = glRm1peEval.config.environment.etc."rugix/system.toml".source;
+              generatedCtrlToml = glRm1peEval.config.environment.etc."rugix/ctrl.toml".source;
+              generatedFloorToml = glRm1peEval.config.environment.etc."rugix/components/kvmkit-floor.toml".source;
             in
             pkgs.runCommand "gl-rm1pe-fit-verify" {
-              nativeBuildInputs = [ pkgs.bash pkgs.binutils pkgs.coreutils pkgs.gnugrep pkgs.jq ];
+              nativeBuildInputs = [
+                pkgs.bash
+                pkgs.binutils
+                pkgs.bubblewrap
+                pkgs.coreutils
+                pkgs.gnugrep
+                pkgs.gnused
+                pkgs.jq
+                pkgs.openssl
+                pkgs.util-linux
+                armPkgs.rugix
+              ];
             } ''
               set -euo pipefail
 
               # 1. Confirm kvmkitd --features rkmpp dynamically linked against real librockchip_mpp.so.
               readelf -d ${armPkgs.kvmkit-daemon-rkmpp}/bin/kvmkitd | grep -Fq "librockchip_mpp.so"
 
-              # 2. Verify the real GL-RM1PE FIT image with the real rm1pe-bootctl binary.
+              # 2. Verify the real GL-RM1PE FIT image with the real rm1pe-bootctl binary,
+              #    including cryptographic BOOT_FINGERPRINT binding kernel + DTB + ROOT_HASH.
               verify_json=$(${armPkgs.rm1pe-bootctl}/bin/rm1pe-bootctl verify-fit ${armPkgs.gl-rm1pe-fit}/boot.img)
               # shellcheck disable=SC1091
               . ${armPkgs.gl-rm1pe-rootfs}/verity.env
+              expected_fp=$( { cat ${armPkgs.rv1126b-kernel}/Image ${armPkgs.rv1126b-kernel}/dtbs/rockchip/rv1126bp-gl-rm1pe.dtb; printf '%s' "$ROOT_HASH"; } | sha256sum | cut -d' ' -f1 )
               actual_hash=$(printf '%s\n' "$verify_json" | jq -r '.verity_roothash')
+              actual_fp=$(printf '%s\n' "$verify_json" | jq -r '.boot_fingerprint')
               [ "$actual_hash" = "$ROOT_HASH" ]
+              [ "$actual_fp" = "$expected_fp" ]
               [ "$(printf '%s\n' "$verify_json" | jq -r '.dtb_matches_resource')" = "true" ]
+              ${armPkgs.rm1pe-bootctl}/bin/rm1pe-bootctl verify-trial-pair \
+                --fit ${armPkgs.gl-rm1pe-fit}/boot.img \
+                --rootfs ${armPkgs.gl-rm1pe-rootfs}/rootfs.verity.img >/dev/null
 
-              # 3. Verify the generated Rugix bundle contains both board-scoped slots.
-              test -s ${armPkgs.gl-rm1pe-bundle}/update.rugixb
-              grep -Fq '"gl-rm1pe"' ${armPkgs.gl-rm1pe-bundle}/metadata.json
+              # 3. Verify generated GL-RM1PE Rugix system.toml defines standalone gl-rm1pe-fit slot
+              #    outside boot-groups, and exercise REAL rugix-ctrl v1.5.1 update install + commit.
+              grep -Fq '[slots.gl-rm1pe-fit]' ${generatedSystemToml}
+              if grep -Eq '^[[:space:]]*"gl-rm1pe-fit"[[:space:]]*=' ${generatedSystemToml}; then
+                echo "ERROR: gl-rm1pe-fit must not appear inside [boot-groups.*.slots]" >&2
+                exit 1
+              fi
 
-              # 4. Exercise install-gl-rm1pe.sh end-to-end on mock partitions with real FIT + bootctl.
+              rugix_work="$TMPDIR/rugix-e2e"
+              mkdir -p "$rugix_work"/{keys,etc/components,etc/roots,run-rugix,var-rugix,boot-state,persist,slots}
+
+              openssl genpkey -algorithm ED25519 -out "$rugix_work/keys/root.key" 2>/dev/null
+              openssl req -new -x509 -key "$rugix_work/keys/root.key" \
+                -out "$rugix_work/keys/root.crt" -days 30 \
+                -subj "/CN=kvmkit-gl-rm1pe-test-root" \
+                -addext "basicConstraints=critical,CA:TRUE" \
+                -addext "keyUsage=critical,keyCertSign,cRLSign" 2>/dev/null
+              openssl genpkey -algorithm ED25519 -out "$rugix_work/keys/leaf.key" 2>/dev/null
+              openssl req -new -key "$rugix_work/keys/leaf.key" \
+                -out "$rugix_work/keys/leaf.csr" \
+                -subj "/CN=kvmkit-gl-rm1pe-test-signer" 2>/dev/null
+              openssl x509 -req -in "$rugix_work/keys/leaf.csr" \
+                -CA "$rugix_work/keys/root.crt" -CAkey "$rugix_work/keys/root.key" \
+                -CAcreateserial -out "$rugix_work/keys/leaf.crt" -days 30 \
+                -extfile <(printf 'basicConstraints=critical,CA:FALSE\nkeyUsage=critical,digitalSignature\n') 2>/dev/null
+
+              bash ${./os/updater/sign-bundle.sh} \
+                ${armPkgs.gl-rm1pe-bundle}/update.rugixb \
+                "$rugix_work/keys/leaf.crt" "$rugix_work/keys/leaf.key" \
+                "$rugix_work/signed-gl-rm1pe.rugixb"
+
+              # Seed Slot A as already committed with the real FIT so pre_install verifies boot.
+              truncate -s $((32 * 1024 * 1024)) "$rugix_work/slots/boot" "$rugix_work/slots/recovery"
+              truncate -s $((4 * 1024 * 1024)) "$rugix_work/slots/misc"
+              printf 'PRE!' | dd of="$rugix_work/slots/misc" bs=1 seek=16380 count=4 conv=notrunc status=none
+              printf 'POST' | dd of="$rugix_work/slots/misc" bs=1 seek=16416 count=4 conv=notrunc status=none
+              dd if=${armPkgs.gl-rm1pe-fit}/boot.img of="$rugix_work/slots/boot" bs=1M conv=notrunc status=none
+              cp ${armPkgs.gl-rm1pe-rootfs}/rootfs.verity.img "$rugix_work/slots/rootfs-a.img"
+              : > "$rugix_work/slots/rootfs-b.img"
+
+              printf 'A\n' > "$rugix_work/boot-state/active-slot"
+              printf '%s\n' "$ROOT_HASH" > "$rugix_work/boot-state/verity-roothash"
+              printf '%s\n' "$expected_fp" > "$rugix_work/boot-state/boot-fingerprint"
+              printf '{"default_group":"a","try_next":null}\n' > "$rugix_work/persist/bootctl-state.json"
+
+              cat > "$rugix_work/bootctl-wrap.sh" <<EOF
+              #!${pkgs.bash}/bin/bash
+              printf '%s\n' "\$*" >> "$rugix_work/bootctl.log"
+              exec ${armPkgs.rm1pe-bootctl}/bin/rm1pe-bootctl \
+                --boot-dev "$rugix_work/slots/boot" \
+                --recovery-dev "$rugix_work/slots/recovery" \
+                --misc-dev "$rugix_work/slots/misc" \
+                --boot-state-dir "$rugix_work/boot-state" \
+                --persist-state-file "$rugix_work/persist/bootctl-state.json" \
+                --dry-run-reboot=dry-run \
+                "\$@"
+              EOF
+              chmod 0755 "$rugix_work/bootctl-wrap.sh"
+
+              cp "$rugix_work/keys/root.crt" "$rugix_work/etc/roots/root-0.crt"
+              cp ${generatedFloorToml} "$rugix_work/etc/components/kvmkit-floor.toml"
+              cat ${generatedCtrlToml} > "$rugix_work/etc/ctrl.toml"
+              cat >> "$rugix_work/etc/ctrl.toml" <<'EOF'
+
+              [signatures]
+              roots = ["/etc/rugix/roots/root-0.crt"]
+              algorithms = ["ed25519", "ml-dsa-65"]
+              EOF
+
+              # Transform the real evaluated GL-RM1PE system.toml block devices to sandboxed files
+              # while preserving its exact slot and boot-group structure.
+              sed \
+                -e "s|controller = \"/run/current-system/sw/bin/rm1pe-bootctl\"|controller = \"$rugix_work/bootctl-wrap.sh\"|" \
+                -e "s|type = \"block\"|type = \"file\"|g" \
+                -e "s|device = \"/dev/mapper/rootfs-a\"|path = \"$rugix_work/slots/rootfs-a.img\"|" \
+                -e "s|device = \"/dev/mapper/rootfs-b\"|path = \"$rugix_work/slots/rootfs-b.img\"|" \
+                -e "s|device = \"/dev/disk/by-partlabel/recovery\"|path = \"$rugix_work/slots/recovery\"|" \
+                ${generatedSystemToml} > "$rugix_work/etc/system.toml"
+
+              run_rugix() {
+                bwrap \
+                  --unshare-user \
+                  --uid 0 \
+                  --gid 0 \
+                  --tmpfs / \
+                  --ro-bind /nix /nix \
+                  --proc /proc \
+                  --dev /dev \
+                  --bind "$TMPDIR" "$TMPDIR" \
+                  --bind "$rugix_work/etc" /etc/rugix \
+                  --bind "$rugix_work/run-rugix" /run/rugix \
+                  --bind "$rugix_work/var-rugix" /var/lib/rugix \
+                  -- ${armPkgs.rugix}/bin/rugix-ctrl "$@"
+              }
+
+              # Install both gl-rm1pe-rootfs (into rootfs-b) and gl-rm1pe-fit (into standalone recovery).
+              run_rugix update install --reboot no "$rugix_work/signed-gl-rm1pe.rugixb"
+              fit_bytes=$(stat -c '%s' ${armPkgs.gl-rm1pe-fit}/boot.img)
+              cmp -s ${armPkgs.gl-rm1pe-rootfs}/rootfs.verity.img "$rugix_work/slots/rootfs-b.img"
+              cmp -n "$fit_bytes" ${armPkgs.gl-rm1pe-fit}/boot.img "$rugix_work/slots/recovery"
+              ${armPkgs.rm1pe-bootctl}/bin/rm1pe-bootctl verify-fit "$rugix_work/slots/recovery" >/dev/null
+              grep -Fqx 'pre_install b' "$rugix_work/bootctl.log"
+              grep -Fqx 'post_install b' "$rugix_work/bootctl.log"
+
+              # Rebooting into the spare slot invokes set_try_next b + reboot and clears try_next.
+              run_rugix system reboot --spare
+              grep -Fqx 'set_try_next b' "$rugix_work/bootctl.log"
+              grep -Fqx 'reboot' "$rugix_work/bootctl.log"
+              [ "$(jq -r '.default_group' "$rugix_work/persist/bootctl-state.json")" = "a" ]
+              [ "$(jq -r '.try_next' "$rugix_work/persist/bootctl-state.json")" = "null" ]
+
+              # Simulate trial boot on Slot B (with boot still on prior slot) and run real rugix-ctrl system commit.
+              printf 'B\n' > "$rugix_work/boot-state/active-slot"
+              # Make boot differ from B so commit performs a real BCB-protected promotion.
+              dd if=/dev/zero of="$rugix_work/slots/boot" bs=4096 count=1 conv=notrunc status=none
+              run_rugix system commit
+              grep -Fqx 'commit b' "$rugix_work/bootctl.log"
+              ${armPkgs.rm1pe-bootctl}/bin/rm1pe-bootctl verify-fit "$rugix_work/slots/boot" >/dev/null
+              [ "$(jq -r '.default_group' "$rugix_work/persist/bootctl-state.json")" = "b" ]
+              [ "$(jq -r '.try_next' "$rugix_work/persist/bootctl-state.json")" = "null" ]
+              [ "$(dd if="$rugix_work/slots/misc" bs=1 skip=16380 count=4 status=none)" = "PRE!" ]
+              [ "$(dd if="$rugix_work/slots/misc" bs=1 skip=16416 count=4 status=none)" = "POST" ]
+              [ "$(dd if="$rugix_work/slots/misc" bs=1 skip=16384 count=32 status=none | tr -d '\0' | wc -c)" -eq 0 ]
+
+              # 4. Exercise install-gl-rm1pe.sh end-to-end on mock partitions with real rootfs + FIT + bootctl.
               work="$TMPDIR/install-test"
-              mkdir -p "$work/backup" "$work/dev"
-              for p in uboot misc boot recovery factory; do
+              mkdir -p "$work/backup" "$work/dev" "$work/boot-state" "$work/persist"
+              for p in uboot misc boot recovery factory rootfs gpt; do
                 printf 'mock-%s\n' "$p" > "$work/backup/$p.img"
               done
-              (cd "$work/backup" && sha256sum uboot.img misc.img boot.img recovery.img factory.img > "$work/backup.sha256")
+              (cd "$work/backup" && sha256sum uboot.img misc.img boot.img recovery.img factory.img rootfs.img gpt.img > "$work/backup.sha256")
 
-              fit_size=$(stat -c '%s' ${armPkgs.gl-rm1pe-fit}/boot.img)
-              truncate -s $((32 * 1024 * 1024)) "$work/dev/boot" "$work/dev/recovery"
+              truncate -s $((32 * 1024 * 1024)) "$work/dev/boot" "$work/dev/recovery" "$work/dev/uboot" "$work/dev/factory"
+              ln -s "$work/dev/uboot" "$work/dev/sneaky-link"
               truncate -s $((4 * 1024 * 1024)) "$work/dev/misc"
-              # Place sentinel bytes right around misc + 16384..16416 to verify 32-byte isolation.
               printf 'PRE!' | dd of="$work/dev/misc" bs=1 seek=16380 count=4 conv=notrunc status=none
               printf 'POST' | dd of="$work/dev/misc" bs=1 seek=16416 count=4 conv=notrunc status=none
-              truncate -s $((600 * 1024 * 1024)) "$work/dev/rootfs"
-              printf 'fake-rootfs-payload\n' > "$work/rootfs.img"
+              truncate -s $((1024 * 1024 * 1024)) "$work/dev/rootfs"
 
               # Trial recovery-only writes only rootfs Slot B + recovery (boot untouched).
               bash ${./scripts/install-gl-rm1pe.sh} \
@@ -312,13 +471,34 @@
                 --backup-manifest "$work/backup.sha256" \
                 --backup-dir "$work/backup" \
                 --trial-recovery-only \
-                --rootfs "$work/rootfs.img" \
+                --rootfs ${armPkgs.gl-rm1pe-rootfs}/rootfs.verity.img \
                 --fit ${armPkgs.gl-rm1pe-fit}/boot.img \
-                --rootfs-dev "$work/dev/rootfs" \
+                --boot-dev "$work/dev/boot" \
                 --recovery-dev "$work/dev/recovery" \
+                --misc-dev "$work/dev/misc" \
+                --rootfs-dev "$work/dev/rootfs" \
+                --boot-state-dir "$work/boot-state" \
+                --state-file "$work/persist/bootctl-state.json" \
                 --bootctl ${armPkgs.rm1pe-bootctl}/bin/rm1pe-bootctl
 
-              # Promote copies verified recovery FIT -> boot with BCB ordering and clears only 32 B.
+              # Simulate booted trial on Slot B while boot still contains non-kvmkit (zero/stock) data.
+              printf 'B\n' > "$work/boot-state/active-slot"
+              printf '%s\n' "$ROOT_HASH" > "$work/boot-state/verity-roothash"
+              printf '%s\n' "$expected_fp" > "$work/boot-state/boot-fingerprint"
+
+              # Automatic commit MUST refuse to overwrite stock/non-kvmkit boot on first trial boot.
+              if ${armPkgs.rm1pe-bootctl}/bin/rm1pe-bootctl \
+                --boot-dev "$work/dev/boot" \
+                --recovery-dev "$work/dev/recovery" \
+                --misc-dev "$work/dev/misc" \
+                --boot-state-dir "$work/boot-state" \
+                --persist-state-file "$work/persist/bootctl-state.json" \
+                commit b 2>/dev/null; then
+                echo "ERROR: rm1pe-bootctl commit silently overwrote stock boot during initial trial" >&2
+                exit 1
+              fi
+
+              # Explicit --promote-boot delegates to rm1pe-bootctl promote and updates boot + state.
               bash ${./scripts/install-gl-rm1pe.sh} \
                 --confirm-board gl-rm1pe \
                 --backup-manifest "$work/backup.sha256" \
@@ -328,38 +508,75 @@
                 --boot-dev "$work/dev/boot" \
                 --recovery-dev "$work/dev/recovery" \
                 --misc-dev "$work/dev/misc" \
+                --rootfs-dev "$work/dev/rootfs" \
+                --boot-state-dir "$work/boot-state" \
+                --state-file "$work/persist/bootctl-state.json" \
                 --bootctl ${armPkgs.rm1pe-bootctl}/bin/rm1pe-bootctl
 
               ${armPkgs.rm1pe-bootctl}/bin/rm1pe-bootctl verify-fit "$work/dev/boot" >/dev/null
+              [ "$(jq -r '.default_group' "$work/persist/bootctl-state.json")" = "b" ]
               [ "$(dd if="$work/dev/misc" bs=1 skip=16380 count=4 status=none)" = "PRE!" ]
               [ "$(dd if="$work/dev/misc" bs=1 skip=16416 count=4 status=none)" = "POST" ]
               [ "$(dd if="$work/dev/misc" bs=1 skip=16384 count=32 status=none | tr -d '\0' | wc -c)" -eq 0 ]
 
-              # Confirm protected partitions (uboot, factory) are rejected.
-              if bash ${./scripts/install-gl-rm1pe.sh} \
-                --confirm-board gl-rm1pe \
-                --backup-manifest "$work/backup.sha256" \
-                --promote-boot \
-                --fit ${armPkgs.gl-rm1pe-fit}/boot.img \
-                --boot-dev "$work/dev/uboot" \
-                --recovery-dev "$work/dev/recovery" \
-                --misc-dev "$work/dev/misc" \
-                --dry-run 2>/dev/null; then
-                echo "ERROR: install script accepted uboot target" >&2
-                exit 1
-              fi
-              if bash ${./scripts/install-gl-rm1pe.sh} \
-                --confirm-board gl-rm1pe \
-                --backup-manifest "$work/backup.sha256" \
-                --promote-boot \
-                --fit ${armPkgs.gl-rm1pe-fit}/boot.img \
-                --boot-dev "$work/dev/factory" \
-                --recovery-dev "$work/dev/recovery" \
-                --misc-dev "$work/dev/misc" \
-                --dry-run 2>/dev/null; then
-                echo "ERROR: install script accepted factory target" >&2
-                exit 1
-              fi
+              # Negative installer safety checks: symlink to uboot, recovery==boot alias, active-slot overwrite,
+              # missing --backup-dir, and mismatched rootfs+FIT pair must all fail closed.
+              for bad_case in uboot-symlink recovery-is-boot active-slot missing-backup-dir mismatched-rootfs; do
+                case "$bad_case" in
+                  uboot-symlink)
+                    if bash ${./scripts/install-gl-rm1pe.sh} \
+                      --confirm-board gl-rm1pe --backup-manifest "$work/backup.sha256" --backup-dir "$work/backup" \
+                      --promote-boot --fit ${armPkgs.gl-rm1pe-fit}/boot.img \
+                      --boot-dev "$work/dev/sneaky-link" --recovery-dev "$work/dev/recovery" \
+                      --misc-dev "$work/dev/misc" --rootfs-dev "$work/dev/rootfs" \
+                      --bootctl ${armPkgs.rm1pe-bootctl}/bin/rm1pe-bootctl --dry-run 2>/dev/null; then
+                      echo "ERROR: accepted symlink to uboot" >&2; exit 1
+                    fi ;;
+                  recovery-is-boot)
+                    if bash ${./scripts/install-gl-rm1pe.sh} \
+                      --confirm-board gl-rm1pe --backup-manifest "$work/backup.sha256" --backup-dir "$work/backup" \
+                      --trial-recovery-only --slot a --rootfs ${armPkgs.gl-rm1pe-rootfs}/rootfs.verity.img \
+                      --fit ${armPkgs.gl-rm1pe-fit}/boot.img \
+                      --boot-dev "$work/dev/boot" --recovery-dev "$work/dev/boot" \
+                      --misc-dev "$work/dev/misc" --rootfs-dev "$work/dev/rootfs" \
+                      --boot-state-dir "$work/boot-state" \
+                      --bootctl ${armPkgs.rm1pe-bootctl}/bin/rm1pe-bootctl --dry-run 2>/dev/null; then
+                      echo "ERROR: accepted recovery aliasing boot" >&2; exit 1
+                    fi ;;
+                  active-slot)
+                    if bash ${./scripts/install-gl-rm1pe.sh} \
+                      --confirm-board gl-rm1pe --backup-manifest "$work/backup.sha256" --backup-dir "$work/backup" \
+                      --trial-recovery-only --slot b --rootfs ${armPkgs.gl-rm1pe-rootfs}/rootfs.verity.img \
+                      --fit ${armPkgs.gl-rm1pe-fit}/boot.img \
+                      --boot-dev "$work/dev/boot" --recovery-dev "$work/dev/recovery" \
+                      --misc-dev "$work/dev/misc" --rootfs-dev "$work/dev/rootfs" \
+                      --boot-state-dir "$work/boot-state" \
+                      --bootctl ${armPkgs.rm1pe-bootctl}/bin/rm1pe-bootctl --dry-run 2>/dev/null; then
+                      echo "ERROR: accepted overwriting active slot b" >&2; exit 1
+                    fi ;;
+                  missing-backup-dir)
+                    if bash ${./scripts/install-gl-rm1pe.sh} \
+                      --confirm-board gl-rm1pe --backup-manifest "$work/backup.sha256" \
+                      --promote-boot --fit ${armPkgs.gl-rm1pe-fit}/boot.img \
+                      --boot-dev "$work/dev/boot" --recovery-dev "$work/dev/recovery" \
+                      --misc-dev "$work/dev/misc" --rootfs-dev "$work/dev/rootfs" \
+                      --bootctl ${armPkgs.rm1pe-bootctl}/bin/rm1pe-bootctl --dry-run 2>/dev/null; then
+                      echo "ERROR: accepted missing --backup-dir" >&2; exit 1
+                    fi ;;
+                  mismatched-rootfs)
+                    printf 'wrong-rootfs\n' > "$work/wrong-rootfs.img"
+                    if bash ${./scripts/install-gl-rm1pe.sh} \
+                      --confirm-board gl-rm1pe --backup-manifest "$work/backup.sha256" --backup-dir "$work/backup" \
+                      --trial-recovery-only --slot a --rootfs "$work/wrong-rootfs.img" \
+                      --fit ${armPkgs.gl-rm1pe-fit}/boot.img \
+                      --boot-dev "$work/dev/boot" --recovery-dev "$work/dev/recovery" \
+                      --misc-dev "$work/dev/misc" --rootfs-dev "$work/dev/rootfs" \
+                      --boot-state-dir "$work/boot-state" \
+                      --bootctl ${armPkgs.rm1pe-bootctl}/bin/rm1pe-bootctl --dry-run 2>/dev/null; then
+                      echo "ERROR: accepted mismatched rootfs+FIT pair" >&2; exit 1
+                    fi ;;
+                esac
+              done
 
               printf '%s\n' "$verify_json" > "$out"
             '';

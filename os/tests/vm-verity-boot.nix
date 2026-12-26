@@ -110,6 +110,9 @@ let
           mockMode = true;
         };
 
+        # Prevent agetty vhangup() on ttyAMA0 from sending SIGHUP to the VM test harness.
+        systemd.services."serial-getty@ttyAMA0".enable = false;
+
         systemd.services.kvmkit-vm-verify = {
           description = "Run end-to-end kvmkit appliance boot verification checks";
           wantedBy = [ "multi-user.target" ];

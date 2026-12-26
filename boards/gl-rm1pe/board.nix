@@ -2,20 +2,12 @@
 # Composable NixOS board module for GL.iNet Comet PoE (GL-RM1PE, Rockchip RV1126B-P).
 #
 # Reference: docs/internals/boot-rm1pe.md, "BCB ordering" and "Factory MAC".
-# Kernel branch default is Rockchip develop-6.12; set
-# `kvmkit.glRm1pe.kernelBranch = "develop-6.1";` if falling back during initial
-# hardware bring-up (keeping the same GPT layout, FIT contract, and BCB flow).
 
 { config, lib, pkgs, ... }:
 
 let
   cfg = config.kvmkit.glRm1pe;
-
-  bootctlBin =
-    if cfg.bootctlPackage != null then
-      "${cfg.bootctlPackage}/bin/rm1pe-bootctl"
-    else
-      "/run/current-system/sw/bin/rm1pe-bootctl";
+  bootctlBin = "${cfg.bootctlPackage}/bin/rm1pe-bootctl";
 
   factoryMacScript = pkgs.writeShellScript "rm1pe-factory-mac" ''
     set -euo pipefail
@@ -64,15 +56,9 @@ in
 {
   options.kvmkit.glRm1pe = {
     bootctlPackage = lib.mkOption {
-      type = lib.types.nullOr lib.types.package;
-      default = null;
+      type = lib.types.package;
+      default = pkgs.callPackage ./bootctl.nix { };
       description = "Package providing rm1pe-bootctl for Rugix custom boot-flow and BCB reconciliation.";
-    };
-
-    kernelBranch = lib.mkOption {
-      type = lib.types.enum [ "develop-6.12" "develop-6.1" ];
-      default = "develop-6.12";
-      description = "Target Rockchip kernel branch metadata (develop-6.12 primary; develop-6.1 fallback option for hardware bring-up).";
     };
 
     ethernetInterface = lib.mkOption {
@@ -93,8 +79,10 @@ in
       rugixBootController = lib.mkDefault "/run/current-system/sw/bin/rm1pe-bootctl";
 
       # Board-scoped Rugix slots: rootfs halves live on initramfs dm-linear
-      # devices; both boot groups stage trial FIT updates into `recovery`
-      # (never overwriting `boot` directly before a verified trial boot).
+      # devices under boot groups a/b; the standalone gl-rm1pe-fit slot writes
+      # directly to `recovery` outside boot groups (never overwriting `boot`
+      # before a verified trial boot, and avoiding Rugix v1.5.1's active-slot
+      # preflight rejection for slots shared across boot groups).
       rugixSlots = lib.mkDefault {
         rootfs-a = {
           type = "block";
@@ -104,7 +92,7 @@ in
           type = "block";
           device = "/dev/mapper/rootfs-b";
         };
-        fit-recovery = {
+        "gl-rm1pe-fit" = {
           type = "block";
           device = "/dev/disk/by-partlabel/recovery";
         };
@@ -113,40 +101,39 @@ in
       rugixBootGroups = lib.mkDefault {
         a.slots = {
           "gl-rm1pe-rootfs" = "rootfs-a";
-          "gl-rm1pe-fit" = "fit-recovery";
         };
         b.slots = {
           "gl-rm1pe-rootfs" = "rootfs-b";
-          "gl-rm1pe-fit" = "fit-recovery";
         };
       };
     };
 
     services.kvmkit = {
       enableUsbGadget = lib.mkDefault true;
-      hardware = {
-        videoDevice = lib.mkDefault "/dev/video0";
-        subdevDevice = lib.mkDefault "/dev/v4l-subdev0";
-        audioDevice = lib.mkDefault "hw:0,0";
-        hidKeyboard = lib.mkDefault "/dev/hidg0";
-        hidAbsMouse = lib.mkDefault "/dev/hidg1";
-        hidRelMouse = lib.mkDefault "/dev/hidg2";
-        gadgetRoot = lib.mkDefault "/sys/kernel/config/usb_gadget/kvmkit";
-      };
     };
 
-    environment.systemPackages = lib.optional (cfg.bootctlPackage != null) cfg.bootctlPackage;
+    environment.systemPackages = [ cfg.bootctlPackage ];
 
     # Idempotently reconcile any interrupted misc+16 KiB BCB promotion on every boot
     # before multi-user.target and kvmkit-health-commit.service.
     systemd.services.rm1pe-bcb-reconcile = {
       description = "Reconcile GL-RM1PE misc BCB boot-recovery state";
       wantedBy = [ "multi-user.target" ];
-      after = [ "local-fs.target" ];
+      wants = [ "systemd-udev-settle.service" "systemd-tmpfiles-setup.service" ];
+      requires = [
+        "dev-disk-by\\x2dpartlabel-misc.device"
+        "dev-disk-by\\x2dpartlabel-boot.device"
+        "dev-disk-by\\x2dpartlabel-recovery.device"
+      ];
+      after = [
+        "local-fs.target"
+        "systemd-udev-settle.service"
+        "systemd-tmpfiles-setup.service"
+        "dev-disk-by\\x2dpartlabel-misc.device"
+        "dev-disk-by\\x2dpartlabel-boot.device"
+        "dev-disk-by\\x2dpartlabel-recovery.device"
+      ];
       before = [ "multi-user.target" "kvmkit-health-commit.service" ];
-      unitConfig = {
-        ConditionPathExists = "/dev/disk/by-partlabel/misc";
-      };
       serviceConfig = {
         Type = "oneshot";
         RemainAfterExit = true;
@@ -154,11 +141,17 @@ in
       };
     };
 
+    systemd.services.kvmkit-health-commit = lib.mkIf config.kvmkit.appliance.healthCommit.enable {
+      requires = [ "rm1pe-bcb-reconcile.service" ];
+      after = [ "rm1pe-bcb-reconcile.service" ];
+    };
+
     # Apply the board's factory MAC address from read-only factory+0x0a before
     # systemd-networkd brings up Ethernet. Never writes to the factory partition.
     systemd.services.rm1pe-factory-mac = {
       description = "Apply GL-RM1PE read-only factory MAC address";
       wantedBy = [ "network-pre.target" "multi-user.target" ];
+      wants = [ "systemd-udev-settle.service" ];
       after = [ "systemd-udev-settle.service" ];
       before = [ "systemd-networkd.service" "network-pre.target" ];
       unitConfig = {

@@ -10,8 +10,9 @@ use std::{
 use anyhow::{Context, Result, ensure};
 use sha2::{Digest, Sha256};
 
-use crate::{Controller, Group, fit};
+use crate::{Controller, Group, RunningIdentity, fit, initramfs};
 
+const INITIAL_BOOT: &str = "boot does not hold a kvmkit FIT (initial trial boot); run install-gl-rm1pe.sh --promote-boot after verifying the trial";
 const OFFSET: u64 = 16 * 1024;
 const RECOVERY: &[u8] = b"boot-recovery\0";
 const CLEAR: [u8; 32] = [0; 32];
@@ -64,6 +65,56 @@ impl Controller {
         Ok(Bcb(file))
     }
 
+    fn storage_default(&self, armed: bool) -> Result<Group> {
+        let running = self.running_identity()?;
+        if !armed && fit::read(&self.boot_dev).is_ok_and(|boot| running.matches(&boot)) {
+            Ok(running.active)
+        } else {
+            Ok(running.active.other())
+        }
+    }
+
+    pub fn get_default(&self) -> Result<Group> {
+        let bcb = self.bcb()?;
+        self.storage_default(bcb.armed()?)
+    }
+
+    pub fn check_safe_for_trial(&self) -> Result<()> {
+        let bcb = self.bcb()?;
+        ensure!(
+            !bcb.armed()?,
+            "recovery armed; run rm1pe-bootctl reconcile before installing a trial"
+        );
+        Ok(())
+    }
+
+    pub fn set_try_next(&self, group: Group) -> Result<()> {
+        let bcb = self.bcb()?;
+        let armed = bcb.armed()?;
+        ensure!(!armed, "recovery armed");
+        let default = self.storage_default(armed)?;
+        let trial = (group != default).then_some(group);
+        if trial.is_some() {
+            fit::read(&self.recovery_dev)?;
+        }
+        self.save(default, trial)
+    }
+
+    pub fn reboot(&self) -> Result<bool> {
+        let _bcb = self.bcb()?;
+        let Some(state) = self.state()? else {
+            return Ok(false);
+        };
+        let trial = state.try_next.is_some_and(|g| g != state.default_group);
+        if state.try_next.is_some() {
+            self.save(state.default_group, None)?;
+        }
+        if trial {
+            self.reboot.reboot_recovery()?;
+        }
+        Ok(trial)
+    }
+
     pub fn reconcile(&self) -> Result<()> {
         let bcb = self.bcb()?;
         self.reconcile_locked(&bcb)
@@ -71,48 +122,83 @@ impl Controller {
 
     fn reconcile_locked(&self, bcb: &Bcb) -> Result<()> {
         if bcb.armed()? {
-            self.promote(bcb, self.active()?, &self.running_hash()?, true)?;
+            self.promote(
+                bcb,
+                &self.running_identity()?,
+                &fit::read(&self.recovery_dev)?,
+            )?;
+        } else if let Some(state) = self.state()?
+            && state.try_next.is_some()
+        {
+            self.save(state.default_group, None)?;
         }
         Ok(())
     }
 
-    pub fn pre_install(&self, active: Group) -> Result<()> {
+    pub fn pre_install(&self, group: Group) -> Result<()> {
         let bcb = self.bcb()?;
+        let running = self.running_identity()?;
+        ensure!(group != running.active, "refusing install on active slot");
         self.reconcile_locked(&bcb)?;
         ensure!(!bcb.armed()?, "recovery still armed");
         ensure!(
-            fit::read(&self.boot_dev)?.verity_roothash == self.running_hash()?,
-            "boot does not match running verity-roothash"
+            running.matches(&fit::read(&self.boot_dev)?),
+            "boot does not match running identity"
         );
-        // Also repairs a cut between clearing the BCB and saving the default.
-        self.save(active, None)
+        self.save(running.active, None)
     }
 
-    pub fn commit(&self, active: Group) -> Result<()> {
+    pub fn commit(&self, group: Group) -> Result<()> {
         let bcb = self.bcb()?;
         let armed = bcb.armed()?;
-        let hash = self.running_hash()?;
-        if !armed
-            && self.state()?.default_group == active
-            && fit::read(&self.boot_dev).is_ok_and(|boot| boot.verity_roothash == hash)
-        {
-            return self.save(active, None);
+        let running = self.running_identity()?;
+        ensure!(group == running.active, "cannot commit inactive slot");
+        if !armed {
+            match fit::read(&self.boot_dev) {
+                // Also repairs a crash between clearing the BCB and saving state.
+                Ok(boot) if running.matches(&boot) => return self.save(group, None),
+                Err(_) if self.state()?.is_none() => anyhow::bail!(INITIAL_BOOT),
+                _ => {}
+            }
         }
-        self.promote(&bcb, active, &hash, armed)
+        self.promote(&bcb, &running, &fit::read(&self.recovery_dev)?)
     }
 
-    fn promote(&self, bcb: &Bcb, active: Group, hash: &str, armed: bool) -> Result<()> {
-        let fit = fit::read(&self.recovery_dev)?;
+    pub fn promote_explicit(
+        &self,
+        expected: &str,
+        allow_initial_boot: bool,
+    ) -> Result<fit::VerifiedFit> {
+        let bcb = self.bcb()?;
+        let armed = bcb.armed()?;
+        initramfs::validate_hash(expected).context("invalid expected FIT SHA-256")?;
+        let image = fit::read(&self.recovery_dev)?;
         ensure!(
-            fit.verity_roothash == hash,
-            "recovery does not match running verity-roothash"
+            format!("{:x}", Sha256::digest(&image.bytes)) == expected,
+            "unexpected recovery FIT SHA-256"
+        );
+        if !armed
+            && !allow_initial_boot
+            && self.state()?.is_none()
+            && fit::read(&self.boot_dev).is_err()
+        {
+            anyhow::bail!(INITIAL_BOOT);
+        }
+        self.promote(&bcb, &self.running_identity()?, &image)?;
+        Ok(image)
+    }
+
+    fn promote(&self, bcb: &Bcb, running: &RunningIdentity, fit: &fit::VerifiedFit) -> Result<()> {
+        ensure!(
+            running.matches(fit),
+            "recovery does not match running identity"
         );
         let mut boot = File::options()
             .read(true)
             .write(true)
             .open(&self.boot_dev)
             .context("opening boot")?;
-        if !armed {
+        if !bcb.armed()? {
             bcb.write(true)?;
         }
         boot.write_all(&fit.bytes)?;
@@ -126,6 +212,6 @@ impl Controller {
             "boot readback mismatch"
         );
         bcb.write(false)?;
-        self.save(active, None)
+        self.save(running.active, None)
     }
 }

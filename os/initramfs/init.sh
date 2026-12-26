@@ -159,8 +159,9 @@ else
   printf 'B\n' > /run/kvmkit-boot/active-slot
 fi
 printf '%s\n' "$ROOT_HASH" > /run/kvmkit-boot/verity-roothash
+printf '%s\n' "${BOOT_FINGERPRINT:-$ROOT_HASH}" > /run/kvmkit-boot/boot-fingerprint
 printf '0\n' > /run/kvmkit-boot/committed
-chmod 0644 /run/kvmkit-boot/active-slot /run/kvmkit-boot/verity-roothash /run/kvmkit-boot/committed
+chmod 0644 /run/kvmkit-boot/active-slot /run/kvmkit-boot/verity-roothash /run/kvmkit-boot/boot-fingerprint /run/kvmkit-boot/committed
 
 # Mount writable /persist with non-interactive fsck; fall back to ephemeral tmpfs
 # so degraded SSH recovery remains reachable if userdata is corrupt or missing.

@@ -6,7 +6,15 @@ use ruzstd::decoding::StreamingDecoder;
 
 const LIMIT: usize = 32 * 1024 * 1024;
 
-pub fn root_hash(image: &[u8]) -> Result<String> {
+#[derive(Debug)]
+pub struct Slot {
+    pub root_hash: String,
+    pub boot_fingerprint: String,
+    pub hash_offset: u64,
+    pub salt: [u8; 32],
+}
+
+pub fn parse(image: &[u8]) -> Result<Slot> {
     if !image.starts_with(&[0x28, 0xb5, 0x2f, 0xfd]) {
         return newc(image);
     }
@@ -49,8 +57,9 @@ fn padded<'a>(input: &mut &'a [u8], size: usize) -> Result<&'a [u8]> {
     Ok(&entry[..size])
 }
 
-fn newc(mut archive: &[u8]) -> Result<String> {
-    let mut hash = None;
+fn newc(mut archive: &[u8]) -> Result<Slot> {
+    let mut env = None;
+    let mut salt = None;
     loop {
         let h = archive
             .get(..110)
@@ -69,23 +78,61 @@ fn newc(mut archive: &[u8]) -> Result<String> {
                 data.is_empty() && archive.iter().all(|&b| b == 0),
                 "invalid newc trailer"
             );
-            return hash.context("missing slot.env");
+            break;
         }
-        if matches!(name, b"slot.env" | b"./slot.env") {
-            ensure!(hash.is_none(), "duplicate slot.env");
+        // Linux resolves absolute paths and repeated ./ components from the archive root.
+        let mut name = name;
+        while let Some(rest) = name.strip_prefix(b"/").or_else(|| name.strip_prefix(b"./")) {
+            name = rest;
+        }
+        if matches!(name, b"slot.env" | b"salt.bin") {
             ensure!(
                 number(&h[14..22])? & 0o170000 == 0o100000,
-                "slot.env is not a regular file"
+                "expected regular initramfs metadata file"
             );
-            let mut values = std::str::from_utf8(data)?
-                .lines()
-                .filter_map(|line| line.strip_prefix("ROOT_HASH="));
-            let value = values.next().context("missing ROOT_HASH")?;
-            ensure!(values.next().is_none(), "duplicate ROOT_HASH");
-            validate_hash(value)?;
-            hash = Some(value.to_owned());
+            if name == b"slot.env" {
+                ensure!(
+                    env.replace(std::str::from_utf8(data)?).is_none(),
+                    "duplicate slot.env"
+                );
+            } else {
+                ensure!(salt.replace(data).is_none(), "duplicate salt.bin");
+            }
         }
     }
+    let env = env.context("missing slot.env")?;
+    let field = |key: &str| -> Result<&str> {
+        let mut values = env.lines().filter_map(|line| {
+            let (name, value) = line.split_once('=')?;
+            (name == key).then_some(value)
+        });
+        let value = values.next().with_context(|| format!("missing {key}"))?;
+        ensure!(values.next().is_none(), "duplicate {key}");
+        Ok(value)
+    };
+    let root_hash = field("ROOT_HASH")?;
+    validate_hash(root_hash).context("invalid ROOT_HASH")?;
+    let boot_fingerprint = field("BOOT_FINGERPRINT")?;
+    validate_hash(boot_fingerprint).context("invalid BOOT_FINGERPRINT")?;
+    let data_blocks: u64 = field("DATA_BLOCKS")?
+        .parse()
+        .context("invalid DATA_BLOCKS")?;
+    let hash_offset = field("HASH_OFFSET")?
+        .parse()
+        .context("invalid HASH_OFFSET")?;
+    ensure!(
+        data_blocks > 0 && data_blocks.checked_mul(4096) == Some(hash_offset),
+        "inconsistent DATA_BLOCKS and HASH_OFFSET"
+    );
+    Ok(Slot {
+        root_hash: root_hash.to_owned(),
+        boot_fingerprint: boot_fingerprint.to_owned(),
+        hash_offset,
+        salt: salt
+            .context("missing salt.bin")?
+            .try_into()
+            .context("expected 32 bytes in salt.bin")?,
+    })
 }
 
 pub fn validate_hash(value: &str) -> Result<()> {
@@ -94,7 +141,7 @@ pub fn validate_hash(value: &str) -> Result<()> {
             && value
                 .bytes()
                 .all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')),
-        "expected 64 lowercase hex digits in root hash"
+        "expected 64 lowercase hex digits"
     );
     Ok(())
 }
@@ -108,7 +155,7 @@ mod tests {
         // Single-segment frame. Its 4-byte content size is also the window.
         let mut frame = vec![0x28, 0xb5, 0x2f, 0xfd, 0xa0];
         frame.extend((LIMIT as u32 + 1).to_le_bytes());
-        let error = root_hash(&frame).unwrap_err();
+        let error = parse(&frame).unwrap_err();
         assert!(matches!(
             error.downcast_ref::<ruzstd::decoding::errors::FrameDecoderError>(),
             Some(ruzstd::decoding::errors::FrameDecoderError::WindowSizeTooBig { .. })
@@ -120,8 +167,8 @@ mod tests {
         let mut input = [b'0'; 110];
         input[..6].copy_from_slice(b"070701");
         input[94..102].copy_from_slice(b"ffffffff");
-        assert!(root_hash(&input).is_err());
+        assert!(parse(&input).is_err());
         input[94..102].copy_from_slice(b"00000000");
-        assert!(root_hash(&input).is_err());
+        assert!(parse(&input).is_err());
     }
 }

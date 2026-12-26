@@ -6,9 +6,29 @@ pub const A: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa
 pub const B: &str = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
 pub const DTB: &[u8] = b"test device tree";
 
+pub const SALT: [u8; 32] = [0x47; 32];
+pub const OFFSET: usize = 16 * 4096;
+
+pub fn fingerprint(kernel: &[u8], hash: &str) -> String {
+    format!(
+        "{:x}",
+        Sha256::digest([kernel, DTB, hash.as_bytes()].concat())
+    )
+}
+
+pub fn slot_env(kernel: &[u8], hash: &str) -> String {
+    let fp = fingerprint(kernel, hash);
+    format!("ROOT_HASH={hash}\nBOOT_FINGERPRINT={fp}\nDATA_BLOCKS=16\nHASH_OFFSET={OFFSET}\n")
+}
+
 pub fn archive(name: &str, env: &str) -> Vec<u8> {
     let mut cpio = Vec::new();
-    for (path, contents) in [("init", "init"), (name, env), ("TRAILER!!!", "")] {
+    for (path, contents) in [
+        ("init", b"init".as_slice()),
+        (name, env.as_bytes()),
+        ("/./salt.bin", &SALT),
+        ("TRAILER!!!", b""),
+    ] {
         let fields = [
             1,
             0o100444,
@@ -31,7 +51,7 @@ pub fn archive(name: &str, env: &str) -> Vec<u8> {
         cpio.extend(path.as_bytes());
         cpio.push(0);
         align(&mut cpio, 4);
-        cpio.extend(contents.as_bytes());
+        cpio.extend(contents);
         align(&mut cpio, 4);
     }
     align(&mut cpio, 512);
@@ -48,6 +68,8 @@ fn resource() -> Vec<u8> {
     rsce[8..11].copy_from_slice(&[1, 1, 1]);
     rsce[12..16].copy_from_slice(&1u32.to_le_bytes());
     rsce[512..529].copy_from_slice(b"ENTRrk-kernel.dtb");
+    rsce[736..768].copy_from_slice(&Sha256::digest(DTB));
+    rsce[768..772].copy_from_slice(&32u32.to_le_bytes());
     rsce[772..776].copy_from_slice(&2u32.to_le_bytes());
     rsce[776..780].copy_from_slice(&(DTB.len() as u32).to_le_bytes());
     rsce.extend(DTB);
@@ -84,6 +106,7 @@ impl Fdt {
 }
 
 pub struct Fixture {
+    pub kernel: &'static [u8],
     pub ramdisk: Vec<u8>,
     pub resource: Vec<u8>,
     pub relative: bool,
@@ -94,14 +117,19 @@ pub struct Fixture {
 
 impl Fixture {
     pub fn new(hash: &str) -> Self {
-        let cpio = archive("./slot.env", &format!("ROOT_HASH={hash}\nDATA_BLOCKS=16\n"));
+        Self::with_kernel(b"kernel", hash)
+    }
+
+    pub fn with_kernel(kernel: &'static [u8], hash: &str) -> Self {
+        let cpio = archive("./slot.env", &slot_env(kernel, hash));
         Self {
+            kernel,
             ramdisk: compress_to_vec(cpio.as_slice(), CompressionLevel::Fastest),
             resource: resource(),
             relative: false,
             compression: b"none\0",
             extra_bad_hash: false,
-            multi: None,
+            multi: Some(b"resource\0"),
         }
     }
 
@@ -111,7 +139,7 @@ impl Fixture {
         fdt.begin("");
         fdt.begin("images");
         for (name, data) in [
-            ("kernel", b"kernel".as_slice()),
+            ("kernel", self.kernel),
             ("ramdisk", &self.ramdisk),
             ("fdt", DTB),
             ("resource", &self.resource),
@@ -126,7 +154,9 @@ impl Fixture {
                 fdt.prop("data-position", &offset.to_be_bytes());
             }
             fdt.prop("data-size", &(data.len() as u32).to_be_bytes());
-            fdt.prop("compression", self.compression);
+            if !self.compression.is_empty() {
+                fdt.prop("compression", self.compression);
+            }
             fdt.begin("hash-1");
             fdt.prop("algo", b"sha256\0");
             fdt.prop("value", &Sha256::digest(data));
@@ -148,7 +178,11 @@ impl Fixture {
             fdt.prop("kernel", b"kernel\0");
             fdt.prop("ramdisk", b"ramdisk\0");
             fdt.prop("fdt", b"fdt\0");
-            fdt.prop("multi", multi);
+            if multi.is_empty() {
+                fdt.prop("resource", b"resource\0");
+            } else {
+                fdt.prop("multi", multi);
+            }
             fdt.word(2);
             fdt.word(2);
         }

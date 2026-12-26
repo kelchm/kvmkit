@@ -41,10 +41,6 @@ HEADER_FMT = "<4sHHBBBxI"
 ENTRY_FMT = "<4s220s32sIII"
 
 
-def ceil_blocks(nbytes: int) -> int:
-    return (nbytes + BLOCK_SIZE - 1) // BLOCK_SIZE
-
-
 def pad_block(data: bytes) -> bytes:
     rem = len(data) % BLOCK_SIZE
     return data if rem == 0 else data + b"\x00" * (BLOCK_SIZE - rem)

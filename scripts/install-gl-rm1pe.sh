@@ -2,23 +2,17 @@
 # SPDX-License-Identifier: MIT
 # Safe first-install and recovery-to-boot promotion script for GL.iNet Comet PoE (GL-RM1PE).
 #
-# Safety invariants (docs/internals/boot-rm1pe.md, "BCB ordering"):
-#  - Never writes to `uboot` or `factory`.
-#  - Requires --confirm-board gl-rm1pe and a verified --backup-manifest covering
-#    uboot, misc, boot, recovery, and factory before touching flash.
-#  - --trial-recovery-only writes only the inactive 512 MiB rootfs half (default
-#    Slot B, leaving stock Slot A untouched) and the trial FIT in `recovery`.
-#  - --promote-boot verifies `recovery` first, writes the 32-byte persistent
-#    `boot-recovery\0` BCB at misc+16384 with sync + readback BEFORE writing
-#    `boot`, verifies SHA-256 readback of `boot`, and clears ONLY those 32 bytes.
+# Requires GNU/Linux, Bash 4+, GNU coreutils, util-linux blockdev, and rm1pe-bootctl.
+# Supply sha256sum output for uboot, misc, boot, recovery, factory, rootfs, and gpt.
+# Trial writes only the inactive rootfs half and recovery. The controller owns all
+# primary writes, including BCB protection, readback, and persistent state.
 
 set -euo pipefail
 
 MAX_FIT_BYTES=33554432          # 32 MiB (boot / recovery partition size)
 HALF_ROOTFS_BYTES=536870912     # 512 MiB (half of 1 GiB rootfs partition)
-HALF_ROOTFS_SECTORS=1048576     # 512 MiB / 512 B
-BCB_OFFSET_BYTES=16384          # 16 KiB inside misc partition
-BCB_FIELD_BYTES=32
+BOOT_STATE_DIR="/run/kvmkit-boot"
+STATE_FILE="/persist/kvmkit/bootctl-state.json"
 
 CONFIRM_BOARD=""
 BACKUP_MANIFEST=""
@@ -37,26 +31,11 @@ DRY_RUN=0
 usage() {
   cat >&2 <<'EOF'
 Usage:
-  Trial install (writes only inactive rootfs half + recovery FIT; never touches boot):
-    install-gl-rm1pe.sh \
-      --confirm-board gl-rm1pe \
-      --backup-manifest <sha256sums> \
-      [--backup-dir <dir>] \
-      --trial-recovery-only \
-      --rootfs <rootfs.verity.img> \
-      --fit <boot.img> \
-      [--slot a|b] \
-      [--rootfs-dev <path>] [--recovery-dev <path>] [--dry-run]
-
-  Promote verified recovery trial to boot (sets misc+16 KiB BCB before writing boot):
-    install-gl-rm1pe.sh \
-      --confirm-board gl-rm1pe \
-      --backup-manifest <sha256sums> \
-      [--backup-dir <dir>] \
-      --promote-boot \
-      --fit <boot.img> \
-      [--boot-dev <path>] [--recovery-dev <path>] [--misc-dev <path>] \
-      [--bootctl <path>] [--dry-run]
+  install-gl-rm1pe.sh --confirm-board gl-rm1pe --backup-dir <dir> \
+    --backup-manifest <sha256sums> --fit <boot.img> \
+    (--trial-recovery-only --rootfs <rootfs.verity.img> [--slot a|b] | --promote-boot) \
+    [--boot-dev <path>] [--recovery-dev <path>] [--misc-dev <path>] [--rootfs-dev <path>] \
+    [--boot-state-dir <dir>] [--state-file <path>] [--bootctl <path>] [--dry-run]
 EOF
   exit 2
 }
@@ -66,99 +45,94 @@ die() {
   exit 1
 }
 
-sha256_file() {
-  if command -v sha256sum >/dev/null 2>&1; then
-    sha256sum "$1" | awk '{print $1}'
-  elif command -v shasum >/dev/null 2>&1; then
-    shasum -a 256 "$1" | awk '{print $1}'
-  else
-    die "neither sha256sum nor shasum is installed"
-  fi
-}
-
 sha256_stdin() {
-  if command -v sha256sum >/dev/null 2>&1; then
-    sha256sum | awk '{print $1}'
-  elif command -v shasum >/dev/null 2>&1; then
-    shasum -a 256 | awk '{print $1}'
-  else
-    die "neither sha256sum nor shasum is installed"
-  fi
-}
-
-file_size_bytes() {
-  wc -c < "$1" | tr -d '[:space:]'
-}
-
-forbid_protected_partition() {
-  local path="$1"
-  local label="$2"
-  case "$path" in
-    *uboot*|*factory*)
-      die "refusing to use protected partition path ($label=$path); uboot and factory are strictly off-limits"
-      ;;
-  esac
+  sha256sum | cut -d ' ' -f1
 }
 
 verify_backup_manifest() {
-  local manifest="$1"
-  [ -r "$manifest" ] || die "backup manifest not readable: $manifest"
-  [ -s "$manifest" ] || die "backup manifest is empty: $manifest"
-
-  local part
-  for part in uboot misc boot recovery factory; do
-    if ! grep -Eq "^[0-9a-fA-F]{64}[[:space:]]+(\*?)([^[:space:]]*/)?${part}(\.[A-Za-z0-9._-]+)?$" "$manifest"; then
-      die "backup manifest $manifest is missing a valid SHA-256 entry for required stock partition '$part'"
+  [[ -f "$BACKUP_MANIFEST" && -r "$BACKUP_MANIFEST" ]] || die "backup manifest not readable"
+  [[ -d "$BACKUP_DIR" ]] || die "--backup-dir must name an existing directory"
+  BACKUP_DIR=$(readlink -f -- "$BACKUP_DIR")
+  local line name resolved part
+  local pattern='^[[:xdigit:]]{64} [ *](.+)$'
+  local -A covered=()
+  local -a entries=()
+  while IFS= read -r line || [[ -n "$line" ]]; do
+    [[ "$line" =~ $pattern ]] || die "invalid sha256sum manifest entry"
+    name=${BASH_REMATCH[1]}
+    [[ "$name" != /* && "$name" != *..* && "$name" != - ]] || die "unsafe backup path: $name"
+    resolved=$(readlink -f -- "$BACKUP_DIR/$name") || die "cannot resolve backup: $name"
+    [[ "$resolved" == "${BACKUP_DIR%/}/"* && -f "$resolved" && -s "$resolved" ]] ||
+      die "backup must be a nonempty file inside --backup-dir: $name"
+    if [[ "${name##*/}" =~ ^(uboot|misc|boot|recovery|factory|rootfs|gpt)(\.[A-Za-z0-9._-]+)?$ ]]; then
+      covered[${BASH_REMATCH[1]}]=1
     fi
+    entries+=("$line")
+  done < "$BACKUP_MANIFEST"
+  for part in uboot misc boot recovery factory rootfs gpt; do
+    [[ -n "${covered[$part]:-}" ]] || die "missing backup manifest entry for $part"
   done
+  # Check exactly the entries inspected above, even if the manifest is replaced.
+  (cd -- "$BACKUP_DIR" && printf '%s\n' "${entries[@]}" | sha256sum -c --strict --quiet) ||
+    die "backup checksum verification failed in $BACKUP_DIR"
+}
 
-  if [ -n "$BACKUP_DIR" ]; then
-    [ -d "$BACKUP_DIR" ] || die "backup directory not found: $BACKUP_DIR"
-    local abs_manifest
-    abs_manifest="$(cd "$(dirname "$manifest")" && pwd)/$(basename "$manifest")"
-    if command -v sha256sum >/dev/null 2>&1; then
-      (cd "$BACKUP_DIR" && sha256sum -c "$abs_manifest" >/dev/null) || die "backup checksum verification failed in $BACKUP_DIR"
-    elif command -v shasum >/dev/null 2>&1; then
-      (cd "$BACKUP_DIR" && shasum -a 256 -c "$abs_manifest" >/dev/null) || die "backup checksum verification failed in $BACKUP_DIR"
-    else
-      die "neither sha256sum nor shasum is installed"
-    fi
+device_id() {
+  if [[ -b "$1" ]]; then
+    stat -Lc 'block:%t:%T' -- "$1"
+  elif [[ -f "$1" ]]; then
+    stat -Lc 'file:%d:%i' -- "$1"
+  else
+    die "expected a block device or regular file: $1"
   fi
+}
+
+device_size() {
+  if [[ -b "$1" ]]; then
+    blockdev --getsize64 "$1"
+  else
+    stat -Lc '%s' -- "$1"
+  fi
+}
+
+validate_targets() {
+  local role path canonical id label known known_id size
+  local -A seen=() targets=([boot]="$BOOT_DEV" [recovery]="$RECOVERY_DEV" [misc]="$MISC_DEV" [rootfs]="$ROOTFS_DEV")
+  for role in boot recovery misc rootfs; do
+    path=${targets[$role]}
+    canonical=$(readlink -f -- "$path") || die "cannot resolve $role target: $path"
+    case "$path:$canonical" in
+      *uboot*|*factory*) die "refusing protected partition: $path" ;;
+    esac
+    id=$(device_id "$canonical")
+    [[ -z "${seen[$id]:-}" ]] || die "$role and ${seen[$id]} target the same device"
+    seen[$id]=$role
+    # Compare device numbers as well as names, including aliases under /dev.
+    for label in uboot factory boot recovery misc rootfs; do
+      known="/dev/disk/by-partlabel/$label"
+      [[ "$role" != "$label" && -e "$known" ]] || continue
+      known_id=$(device_id "$known")
+      [[ "$known_id" != "$id" ]] || die "$role target resolves to $label"
+    done
+    size=$(device_size "$canonical")
+    case "$role" in
+      boot|recovery)
+        (( size >= FIT_SIZE && size <= MAX_FIT_BYTES )) || die "invalid $role device size: $size" ;;
+      misc)
+        (( size >= 32768 )) || die "misc device smaller than 32 KiB" ;;
+      rootfs)
+        (( size >= ROOTFS_OFFSET_BYTES + ROOTFS_SIZE )) || die "rootfs device too small for slot $SLOT" ;;
+    esac
+    targets[$role]=$canonical
+  done
+  BOOT_DEV=${targets[boot]}
+  RECOVERY_DEV=${targets[recovery]}
+  MISC_DEV=${targets[misc]}
+  ROOTFS_DEV=${targets[rootfs]}
 }
 
 read_exact_sha256() {
-  local dev="$1"
-  local byte_count="$2"
-  local skip_bytes="${3:-0}"
-  # Stream in 4 KiB blocks + remainder so block devices and regular files both work cleanly.
-  local bs=4096
-  local full_blocks=$((byte_count / bs))
-  local rem_bytes=$((byte_count % bs))
-  local skip_blocks=$((skip_bytes / bs))
-  local skip_rem=$((skip_bytes % bs))
-  if [ "$skip_rem" -ne 0 ]; then
-    die "internal error: skip_bytes ($skip_bytes) must be 4096-byte aligned"
-  fi
-  {
-    if [ "$full_blocks" -gt 0 ]; then
-      dd if="$dev" bs="$bs" skip="$skip_blocks" count="$full_blocks" status=none
-    fi
-    if [ "$rem_bytes" -gt 0 ]; then
-      dd if="$dev" bs=1 skip="$((skip_bytes + full_blocks * bs))" count="$rem_bytes" status=none
-    fi
-  } | sha256_stdin
-}
-
-write_bcb_field() {
-  local dev="$1"
-  local payload_file="$2"
-  dd if="$payload_file" of="$dev" bs=1 seek="$BCB_OFFSET_BYTES" count="$BCB_FIELD_BYTES" conv=notrunc status=none
-  sync
-}
-
-read_bcb_hex() {
-  local dev="$1"
-  dd if="$dev" bs=1 skip="$BCB_OFFSET_BYTES" count="$BCB_FIELD_BYTES" status=none | od -An -tx1 -v | tr -d ' \n'
+  dd if="$1" bs=1M iflag=skip_bytes,count_bytes,fullblock skip="$3" count="$2" status=none | sha256_stdin
 }
 
 while [ "$#" -gt 0 ]; do
@@ -213,6 +187,14 @@ while [ "$#" -gt 0 ]; do
       ROOTFS_DEV="${2:-}"
       shift 2
       ;;
+    --boot-state-dir)
+      BOOT_STATE_DIR="${2:-}"
+      shift 2
+      ;;
+    --state-file)
+      STATE_FILE="${2:-}"
+      shift 2
+      ;;
     --bootctl)
       BOOTCTL_BIN="${2:-}"
       shift 2
@@ -235,74 +217,67 @@ done
 [ -n "$BACKUP_MANIFEST" ] || die "--backup-manifest <sha256sums> is required before writing to flash"
 [ -n "$MODE" ] || die "must specify either --trial-recovery-only or --promote-boot"
 
-verify_backup_manifest "$BACKUP_MANIFEST"
+[ -n "$BACKUP_DIR" ] || die "--backup-dir <dir> is required"
+BOOTCTL_BIN=${BOOTCTL_BIN:-rm1pe-bootctl}
+command -v -- "$BOOTCTL_BIN" >/dev/null || die "rm1pe-bootctl required on PATH or via --bootctl"
+[[ -f "$FIT_PATH" && -r "$FIT_PATH" ]] || die "--fit must name a readable image"
+FIT_SIZE=$(stat -Lc '%s' -- "$FIT_PATH")
+(( FIT_SIZE > 0 && FIT_SIZE <= MAX_FIT_BYTES )) || die "invalid FIT size: $FIT_SIZE"
+"$BOOTCTL_BIN" verify-fit "$FIT_PATH" >/dev/null
+FIT_SHA256=$(sha256_stdin < "$FIT_PATH")
+verify_backup_manifest
 
-forbid_protected_partition "$BOOT_DEV" "boot-dev"
-forbid_protected_partition "$RECOVERY_DEV" "recovery-dev"
-forbid_protected_partition "$MISC_DEV" "misc-dev"
-forbid_protected_partition "$ROOTFS_DEV" "rootfs-dev"
-
-[ -n "$FIT_PATH" ] || die "--fit <boot.img> is required"
-[ -r "$FIT_PATH" ] || die "FIT image not readable: $FIT_PATH"
-FIT_SIZE="$(file_size_bytes "$FIT_PATH")"
-[ "$FIT_SIZE" -gt 0 ] || die "FIT image is empty: $FIT_PATH"
-[ "$FIT_SIZE" -le "$MAX_FIT_BYTES" ] || die "FIT image ($FIT_SIZE bytes) exceeds 32 MiB partition limit ($MAX_FIT_BYTES bytes)"
-FIT_SHA256="$(sha256_file "$FIT_PATH")"
-
-if [ -z "$BOOTCTL_BIN" ] && command -v rm1pe-bootctl >/dev/null 2>&1; then
-  BOOTCTL_BIN="$(command -v rm1pe-bootctl)"
-fi
-
-if [ "$MODE" = "trial" ]; then
-  [ -n "$ROOTFS_PATH" ] || die "--rootfs <rootfs.verity.img> is required with --trial-recovery-only"
-  [ -r "$ROOTFS_PATH" ] || die "rootfs image not readable: $ROOTFS_PATH"
-
-  ROOTFS_SIZE="$(file_size_bytes "$ROOTFS_PATH")"
-  [ "$ROOTFS_SIZE" -gt 0 ] || die "rootfs image is empty: $ROOTFS_PATH"
-  [ "$ROOTFS_SIZE" -le "$HALF_ROOTFS_BYTES" ] || die "rootfs image ($ROOTFS_SIZE bytes) exceeds 512 MiB half-partition limit ($HALF_ROOTFS_BYTES bytes)"
-  ROOTFS_SHA256="$(sha256_file "$ROOTFS_PATH")"
-
+ROOTFS_OFFSET_BYTES=0
+ROOTFS_SIZE=0
+if [[ "$MODE" == trial ]]; then
+  [[ -f "$ROOTFS_PATH" && -r "$ROOTFS_PATH" ]] || die "--rootfs must name a readable image"
+  ROOTFS_SIZE=$(stat -Lc '%s' -- "$ROOTFS_PATH")
+  (( ROOTFS_SIZE > 0 && ROOTFS_SIZE <= HALF_ROOTFS_BYTES )) || die "invalid rootfs size: $ROOTFS_SIZE"
+  SLOT=${SLOT,,}
   case "$SLOT" in
-    a) ROOTFS_OFFSET_BYTES=0 ;;
-    b) ROOTFS_OFFSET_BYTES="$HALF_ROOTFS_BYTES" ;;
-    *) die "--slot must be 'a' or 'b' (got '$SLOT')" ;;
+    a) ;;
+    b) ROOTFS_OFFSET_BYTES=$HALF_ROOTFS_BYTES ;;
+    *) die "--slot must be a or b" ;;
   esac
-
-  if [ -n "$BOOTCTL_BIN" ]; then
-    "$BOOTCTL_BIN" verify-fit "$FIT_PATH" >/dev/null || die "rm1pe-bootctl verify-fit rejected $FIT_PATH"
+  if [[ -e "$BOOT_STATE_DIR/active-slot" ]]; then
+    active=$(< "$BOOT_STATE_DIR/active-slot")
+    [[ "${active,,}" == a || "${active,,}" == b ]] || die "invalid active-slot"
+    [[ "${active,,}" != "$SLOT" ]] || die "refusing to overwrite active slot $SLOT"
   fi
+fi
+validate_targets
 
-  if [ "$DRY_RUN" -eq 1 ]; then
-    cat <<EOF
-[dry-run] Trial recovery-only install plan for gl-rm1pe:
-  1. Verified backup manifest: $BACKUP_MANIFEST
-  2. Write rootfs ($ROOTFS_SIZE bytes, sha256=$ROOTFS_SHA256) to $ROOTFS_DEV slot $SLOT (offset $ROOTFS_OFFSET_BYTES) + sync + readback verify
-  3. Write trial FIT ($FIT_SIZE bytes, sha256=$FIT_SHA256) to $RECOVERY_DEV + sync + readback verify
-  4. Leave boot ($BOOT_DEV), misc ($MISC_DEV), uboot, and factory untouched
-EOF
+if [[ "$MODE" == promote ]]; then
+  if (( DRY_RUN )); then
+    echo "[dry-run] Promote verified recovery $RECOVERY_DEV to $BOOT_DEV via rm1pe-bootctl (sha256=$FIT_SHA256)"
     exit 0
   fi
+  exec "$BOOTCTL_BIN" --boot-dev "$BOOT_DEV" --recovery-dev "$RECOVERY_DEV" --misc-dev "$MISC_DEV" \
+    --boot-state-dir "$BOOT_STATE_DIR" --persist-state-file "$STATE_FILE" \
+    promote --expected-fit-sha256 "$FIT_SHA256" --allow-initial-boot
+fi
 
-  [ -w "$ROOTFS_DEV" ] || die "rootfs target not writable: $ROOTFS_DEV"
-  [ -w "$RECOVERY_DEV" ] || die "recovery target not writable: $RECOVERY_DEV"
+"$BOOTCTL_BIN" verify-trial-pair --fit "$FIT_PATH" --rootfs "$ROOTFS_PATH" >/dev/null
+ROOTFS_SHA256=$(sha256_stdin < "$ROOTFS_PATH")
+"$BOOTCTL_BIN" --misc-dev "$MISC_DEV" check-safe-for-trial
+if (( DRY_RUN )); then
+  echo "[dry-run] Write rootfs to $ROOTFS_DEV slot $SLOT at $ROOTFS_OFFSET_BYTES (sha256=$ROOTFS_SHA256)"
+  echo "[dry-run] Write trial FIT to $RECOVERY_DEV (sha256=$FIT_SHA256)"
+  exit 0
+fi
 
-  echo "Writing rootfs ($ROOTFS_SIZE bytes) to $ROOTFS_DEV slot $SLOT (offset $ROOTFS_OFFSET_BYTES)..."
-  dd if="$ROOTFS_PATH" of="$ROOTFS_DEV" bs=4096 seek="$((ROOTFS_OFFSET_BYTES / 4096))" conv=notrunc status=none
-  sync
-  actual_rootfs_sha="$(read_exact_sha256 "$ROOTFS_DEV" "$ROOTFS_SIZE" "$ROOTFS_OFFSET_BYTES")"
-  [ "$actual_rootfs_sha" = "$ROOTFS_SHA256" ] || die "rootfs readback SHA-256 mismatch (expected $ROOTFS_SHA256, got $actual_rootfs_sha)"
+[[ -w "$ROOTFS_DEV" && -w "$RECOVERY_DEV" ]] || die "rootfs and recovery targets must be writable"
+dd if="$ROOTFS_PATH" of="$ROOTFS_DEV" bs=1M oflag=seek_bytes seek="$ROOTFS_OFFSET_BYTES" \
+  iflag=count_bytes,fullblock count="$ROOTFS_SIZE" conv=notrunc,fsync status=none
+actual_rootfs_sha=$(read_exact_sha256 "$ROOTFS_DEV" "$ROOTFS_SIZE" "$ROOTFS_OFFSET_BYTES")
+[[ "$actual_rootfs_sha" == "$ROOTFS_SHA256" ]] || die "rootfs readback SHA-256 mismatch"
 
-  echo "Writing trial FIT ($FIT_SIZE bytes) to $RECOVERY_DEV..."
-  dd if="$FIT_PATH" of="$RECOVERY_DEV" bs=4096 conv=notrunc status=none
-  sync
-  actual_rec_sha="$(read_exact_sha256 "$RECOVERY_DEV" "$FIT_SIZE" 0)"
-  [ "$actual_rec_sha" = "$FIT_SHA256" ] || die "recovery FIT readback SHA-256 mismatch (expected $FIT_SHA256, got $actual_rec_sha)"
+dd if="$FIT_PATH" of="$RECOVERY_DEV" bs=1M iflag=count_bytes,fullblock count="$FIT_SIZE" conv=notrunc,fsync status=none
+actual_rec_sha=$(read_exact_sha256 "$RECOVERY_DEV" "$FIT_SIZE" 0)
+[[ "$actual_rec_sha" == "$FIT_SHA256" ]] || die "recovery FIT readback SHA-256 mismatch"
+"$BOOTCTL_BIN" verify-fit "$RECOVERY_DEV" >/dev/null
 
-  if [ -n "$BOOTCTL_BIN" ]; then
-    "$BOOTCTL_BIN" verify-fit "$RECOVERY_DEV" >/dev/null || die "rm1pe-bootctl verify-fit failed on $RECOVERY_DEV"
-  fi
-
-  cat <<'EOF'
+cat <<'EOF'
 Trial recovery install complete. Primary `boot`, `misc`, `uboot`, and `factory` were NOT modified.
 Next steps:
   1. Trigger a one-shot trial boot into `recovery` (register 0x20130220 = 0x5242c303):
@@ -310,70 +285,3 @@ Next steps:
   2. Confirm the new system reaches SSH, dm-verity, and kvmkitd cleanly (power-cycling or any panic returns to `boot`).
   3. Only after verifying the running `recovery` trial, promote it to `boot` with --promote-boot.
 EOF
-  exit 0
-fi
-
-# Mode: --promote-boot
-if [ "$DRY_RUN" -eq 1 ]; then
-  cat <<EOF
-[dry-run] Promote-boot plan for gl-rm1pe:
-  1. Verified backup manifest: $BACKUP_MANIFEST
-  2. Verify recovery ($RECOVERY_DEV) matches FIT ($FIT_SIZE bytes, sha256=$FIT_SHA256)
-  3. Write 32-byte 'boot-recovery\0' BCB at $MISC_DEV+$BCB_OFFSET_BYTES + sync + readback verify
-  4. Copy verified FIT ($FIT_SIZE bytes) from $RECOVERY_DEV to $BOOT_DEV + sync + SHA-256 readback verify
-  5. Clear ONLY the 32-byte BCB field at $MISC_DEV+$BCB_OFFSET_BYTES + sync + readback verify
-  6. Leave uboot and factory untouched
-EOF
-  exit 0
-fi
-
-[ -r "$RECOVERY_DEV" ] || die "recovery device not readable: $RECOVERY_DEV"
-[ -w "$MISC_DEV" ] || die "misc device not writable: $MISC_DEV"
-[ -w "$BOOT_DEV" ] || die "boot device not writable: $BOOT_DEV"
-
-# Step 1: Confirm `recovery` holds the verified FIT before arming BCB or writing `boot`.
-if [ -n "$BOOTCTL_BIN" ]; then
-  "$BOOTCTL_BIN" verify-fit "$RECOVERY_DEV" >/dev/null || die "rm1pe-bootctl verify-fit rejected $RECOVERY_DEV; refusing to promote"
-fi
-rec_sha="$(read_exact_sha256 "$RECOVERY_DEV" "$FIT_SIZE" 0)"
-[ "$rec_sha" = "$FIT_SHA256" ] || die "recovery partition SHA-256 ($rec_sha) does not match --fit ($FIT_SHA256); refusing to promote"
-
-WORKDIR="$(mktemp -d "${TMPDIR:-/tmp}/install-gl-rm1pe.XXXXXX")"
-trap 'rm -rf "$WORKDIR"' EXIT
-
-# Prepare exact 32-byte BCB payloads: "boot-recovery\0" padded with NULs, and 32 zero bytes.
-printf 'boot-recovery\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0' > "$WORKDIR/bcb-set.bin"
-dd if=/dev/zero of="$WORKDIR/bcb-clear.bin" bs=1 count="$BCB_FIELD_BYTES" status=none
-EXPECTED_SET_HEX="$(od -An -tx1 -v < "$WORKDIR/bcb-set.bin" | tr -d ' \n')"
-EXPECTED_CLEAR_HEX="$(od -An -tx1 -v < "$WORKDIR/bcb-clear.bin" | tr -d ' \n')"
-
-# Step 2: Arm persistent boot-recovery BCB at misc + 16384 FIRST + sync + readback verify.
-echo "Arming persistent boot-recovery BCB at $MISC_DEV+$BCB_OFFSET_BYTES..."
-write_bcb_field "$MISC_DEV" "$WORKDIR/bcb-set.bin"
-actual_bcb_hex="$(read_bcb_hex "$MISC_DEV")"
-[ "$actual_bcb_hex" = "$EXPECTED_SET_HEX" ] || die "BCB readback verification failed before boot write; aborting without touching boot"
-
-# Step 3: Copy verified FIT bytes from recovery -> boot + sync + SHA-256 readback verify.
-echo "Promoting verified FIT ($FIT_SIZE bytes) from $RECOVERY_DEV to $BOOT_DEV..."
-dd if="$RECOVERY_DEV" of="$WORKDIR/verified-fit.img" bs=4096 count="$(((FIT_SIZE + 4095) / 4096))" status=none
-# Truncate staging copy to exact FIT_SIZE before hashing/writing.
-dd if="$WORKDIR/verified-fit.img" of="$WORKDIR/verified-fit.exact" bs=1 count="$FIT_SIZE" status=none
-staged_sha="$(sha256_file "$WORKDIR/verified-fit.exact")"
-[ "$staged_sha" = "$FIT_SHA256" ] || die "staged recovery FIT SHA-256 mismatch; keeping boot-recovery BCB armed"
-
-dd if="$WORKDIR/verified-fit.exact" of="$BOOT_DEV" bs=4096 conv=notrunc status=none
-sync
-boot_sha="$(read_exact_sha256 "$BOOT_DEV" "$FIT_SIZE" 0)"
-[ "$boot_sha" = "$FIT_SHA256" ] || die "boot partition readback SHA-256 mismatch (expected $FIT_SHA256, got $boot_sha); keeping boot-recovery BCB armed for safe recovery boot"
-
-if [ -n "$BOOTCTL_BIN" ]; then
-  "$BOOTCTL_BIN" verify-fit "$BOOT_DEV" >/dev/null || die "rm1pe-bootctl verify-fit failed on $BOOT_DEV; keeping boot-recovery BCB armed"
-fi
-
-# Step 4: Clear ONLY the 32-byte BCB field at misc + 16384 + sync + readback verify.
-echo "Clearing 32-byte BCB field at $MISC_DEV+$BCB_OFFSET_BYTES..."
-write_bcb_field "$MISC_DEV" "$WORKDIR/bcb-clear.bin"
-cleared_bcb_hex="$(read_bcb_hex "$MISC_DEV")"
-[ "$cleared_bcb_hex" = "$EXPECTED_CLEAR_HEX" ] || die "failed to verify cleared BCB at $MISC_DEV+$BCB_OFFSET_BYTES"
-
-echo "Promotion complete: $BOOT_DEV verified (sha256=$boot_sha) and BCB cleared."

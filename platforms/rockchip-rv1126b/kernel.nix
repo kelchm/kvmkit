@@ -192,7 +192,6 @@ gcc14Stdenv.mkDerivation {
     mkdir -p "$out/dtbs/rockchip"
     cp arch/arm64/boot/Image "$out/Image"
     cp "arch/arm64/boot/dts/rockchip/${boardDtbName}" "$out/dtbs/rockchip/${boardDtbName}"
-    cp "arch/arm64/boot/dts/rockchip/${boardDtbName}" "$out/${boardDtbName}"
     cp .config "$out/config"
     runHook postInstall
   '';
