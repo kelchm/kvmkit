@@ -8,6 +8,9 @@ let
   host = lib.toLower (lib.removePrefix "[" (lib.removeSuffix "]" rawHost));
   isZeroGroup = g: builtins.match "0{1,4}" g != null;
   isOneGroup = g: builtins.match "0{0,3}1" g != null;
+  isHexGroup = g: builtins.match "[0-9a-f]{1,4}" g != null;
+  isHex127Hi = g: builtins.match "7f[0-9a-f]{2}" g != null;
+  isIpv4Loopback = s: builtins.match "127\\.[0-9]{1,3}\\.[0-9]{1,3}\\.[0-9]{1,3}" s != null;
   isIpv6Loopback =
     let
       halves = lib.splitString "::" host;
@@ -16,20 +19,25 @@ let
     if builtins.length halves == 1 then
       let gs = groupsOf host; in
       (builtins.length gs == 8 && lib.all isZeroGroup (lib.init gs) && isOneGroup (lib.last gs))
-      || (builtins.length gs == 7 && lib.all isZeroGroup (lib.take 5 gs) && builtins.elemAt gs 5 == "ffff" && lib.hasPrefix "127." (builtins.elemAt gs 6))
+      || (builtins.length gs == 7 && lib.all isZeroGroup (lib.take 6 gs) && builtins.elemAt gs 6 == "0.0.0.1")
+      || (builtins.length gs == 7 && lib.all isZeroGroup (lib.take 5 gs) && builtins.elemAt gs 5 == "ffff" && isIpv4Loopback (builtins.elemAt gs 6))
+      || (builtins.length gs == 8 && lib.all isZeroGroup (lib.take 5 gs) && builtins.elemAt gs 5 == "ffff" && isHex127Hi (builtins.elemAt gs 6) && isHexGroup (builtins.elemAt gs 7))
     else if builtins.length halves == 2 then
       let
         left = groupsOf (builtins.elemAt halves 0);
         right = groupsOf (builtins.elemAt halves 1);
-        total = builtins.length left + builtins.length right;
+        rlen = builtins.length right;
+        total = builtins.length left + rlen;
       in
-      (total <= 7 && right != [ ] && lib.all isZeroGroup (left ++ lib.init right) && isOneGroup (lib.last right))
-      || (total <= 6 && builtins.length right >= 2 && lib.all isZeroGroup (left ++ lib.take (builtins.length right - 2) right) && builtins.elemAt right (builtins.length right - 2) == "ffff" && lib.hasPrefix "127." (lib.last right))
+      (total <= 7 && rlen >= 1 && lib.all isZeroGroup (left ++ lib.init right) && isOneGroup (lib.last right))
+      || (total <= 6 && rlen >= 1 && lib.all isZeroGroup (left ++ lib.init right) && lib.last right == "0.0.0.1")
+      || (total <= 6 && rlen >= 2 && lib.all isZeroGroup (left ++ lib.take (rlen - 2) right) && builtins.elemAt right (rlen - 2) == "ffff" && isIpv4Loopback (lib.last right))
+      || (total <= 7 && rlen >= 3 && lib.all isZeroGroup (left ++ lib.take (rlen - 3) right) && builtins.elemAt right (rlen - 3) == "ffff" && isHex127Hi (builtins.elemAt right (rlen - 2)) && isHexGroup (lib.last right))
     else
       false;
   isLoopback =
     host == "localhost"
-    || lib.hasPrefix "127." host
+    || isIpv4Loopback host
     || isIpv6Loopback;
 in
 {
