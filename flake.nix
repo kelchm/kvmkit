@@ -25,6 +25,7 @@
         vpn-wireguard = ./os/modules/features/vpn-wireguard.nix;
         acme = ./os/modules/features/acme.nix;
         metrics = ./os/modules/features/metrics.nix;
+        board-gl-rm1pe = ./boards/gl-rm1pe/board.nix;
       };
 
       packages = forAllSystems (system:
@@ -35,11 +36,59 @@
           kvmkit-daemon = pkgs.callPackage ./os/packages/daemon.nix {
             kvmkitWeb = kvmkit-web;
           };
+          rm1pe-bootctl = pkgs.callPackage ./boards/gl-rm1pe/bootctl.nix { };
+
+          arm64Packages = lib.optionalAttrs (system == "aarch64-linux") (
+            let
+              rockchip-mpp = pkgs.callPackage ./platforms/rockchip-rv1126b/rockchip-mpp.nix { };
+              rv1126b-kernel = pkgs.callPackage ./platforms/rockchip-rv1126b/kernel.nix { };
+              mkRockchipFit = pkgs.callPackage ./platforms/rockchip-rv1126b/fit.nix { };
+              kvmkit-daemon-rkmpp = pkgs.callPackage ./os/packages/daemon.nix {
+                kvmkitWeb = kvmkit-web;
+                enableRkmpp = true;
+                rockchipMpp = rockchip-mpp;
+              };
+              glRm1peAppliance = mkAppliance {
+                inherit system;
+                boardId = "gl-rm1pe";
+                rootfsDev = "PARTLABEL=rootfs";
+                persistDev = "PARTLABEL=userdata";
+                failPanic = true;
+                boardModules = [
+                  ./boards/gl-rm1pe/board.nix
+                  ({ ... }: {
+                    kvmkit.glRm1pe.bootctlPackage = rm1pe-bootctl;
+                    services.kvmkit.package = kvmkit-daemon-rkmpp;
+                  })
+                ];
+              };
+              gl-rm1pe-fit = mkRockchipFit {
+                name = "gl-rm1pe-fit";
+                kernelImage = "${rv1126b-kernel}/Image";
+                dtb = "${rv1126b-kernel}/rv1126bp-gl-rm1pe.dtb";
+                initramfs = "${glRm1peAppliance.initramfs}/initramfs.cpio.zst";
+              };
+              gl-rm1pe-bundle = glRm1peAppliance.mkBundle {
+                fitImage = "${gl-rm1pe-fit}/boot.img";
+                version = "0.1.0";
+              };
+            in
+            {
+              inherit
+                rockchip-mpp
+                rv1126b-kernel
+                kvmkit-daemon-rkmpp
+                gl-rm1pe-fit
+                gl-rm1pe-bundle;
+              gl-rm1pe-rootfs = glRm1peAppliance.rootfsImage;
+              gl-rm1pe-initramfs = glRm1peAppliance.initramfs;
+            }
+          );
         in
         {
-          inherit rugix kvmkit-web kvmkit-daemon;
+          inherit rugix kvmkit-web kvmkit-daemon rm1pe-bootctl;
           default = kvmkit-daemon;
-        });
+        } // arm64Packages);
 
       devShells = forAllSystems (system:
         let
@@ -71,10 +120,13 @@
           pkgs = import nixpkgs { inherit system; };
           baseChecks = {
             public-ready-script-syntax = pkgs.runCommand "check-public-ready-syntax" {
-              nativeBuildInputs = [ pkgs.bash ];
+              nativeBuildInputs = [ pkgs.bash pkgs.python3 ];
             } ''
               bash -n ${./scripts/check-public-ready.sh}
               bash -n ${./os/updater/sign-bundle.sh}
+              bash -n ${./platforms/rockchip-rv1126b/scripts/mk-rockchip-fit.sh}
+              bash -n ${./scripts/install-gl-rm1pe.sh}
+              python3 -m py_compile ${./platforms/rockchip-rv1126b/scripts/mk-resource-img.py}
               touch $out
             '';
           };
@@ -213,6 +265,104 @@
 
               printf '%s\n' ${lib.escapeShellArg toplevelDrv} > "$out"
             '';
+          glRm1peFitVerify =
+            let
+              armPkgs = self.packages.${system};
+            in
+            pkgs.runCommand "gl-rm1pe-fit-verify" {
+              nativeBuildInputs = [ pkgs.bash pkgs.binutils pkgs.coreutils pkgs.gnugrep pkgs.jq ];
+            } ''
+              set -euo pipefail
+
+              # 1. Confirm kvmkitd --features rkmpp dynamically linked against real librockchip_mpp.so.
+              readelf -d ${armPkgs.kvmkit-daemon-rkmpp}/bin/kvmkitd | grep -Fq "librockchip_mpp.so"
+
+              # 2. Verify the real GL-RM1PE FIT image with the real rm1pe-bootctl binary.
+              verify_json=$(${armPkgs.rm1pe-bootctl}/bin/rm1pe-bootctl verify-fit ${armPkgs.gl-rm1pe-fit}/boot.img)
+              # shellcheck disable=SC1091
+              . ${armPkgs.gl-rm1pe-rootfs}/verity.env
+              actual_hash=$(printf '%s\n' "$verify_json" | jq -r '.verity_roothash')
+              [ "$actual_hash" = "$ROOT_HASH" ]
+              [ "$(printf '%s\n' "$verify_json" | jq -r '.dtb_matches_resource')" = "true" ]
+
+              # 3. Verify the generated Rugix bundle contains both board-scoped slots.
+              test -s ${armPkgs.gl-rm1pe-bundle}/update.rugixb
+              grep -Fq '"gl-rm1pe"' ${armPkgs.gl-rm1pe-bundle}/metadata.json
+
+              # 4. Exercise install-gl-rm1pe.sh end-to-end on mock partitions with real FIT + bootctl.
+              work="$TMPDIR/install-test"
+              mkdir -p "$work/backup" "$work/dev"
+              for p in uboot misc boot recovery factory; do
+                printf 'mock-%s\n' "$p" > "$work/backup/$p.img"
+              done
+              (cd "$work/backup" && sha256sum uboot.img misc.img boot.img recovery.img factory.img > "$work/backup.sha256")
+
+              fit_size=$(stat -c '%s' ${armPkgs.gl-rm1pe-fit}/boot.img)
+              truncate -s $((32 * 1024 * 1024)) "$work/dev/boot" "$work/dev/recovery"
+              truncate -s $((4 * 1024 * 1024)) "$work/dev/misc"
+              # Place sentinel bytes right around misc + 16384..16416 to verify 32-byte isolation.
+              printf 'PRE!' | dd of="$work/dev/misc" bs=1 seek=16380 count=4 conv=notrunc status=none
+              printf 'POST' | dd of="$work/dev/misc" bs=1 seek=16416 count=4 conv=notrunc status=none
+              truncate -s $((600 * 1024 * 1024)) "$work/dev/rootfs"
+              printf 'fake-rootfs-payload\n' > "$work/rootfs.img"
+
+              # Trial recovery-only writes only rootfs Slot B + recovery (boot untouched).
+              bash ${./scripts/install-gl-rm1pe.sh} \
+                --confirm-board gl-rm1pe \
+                --backup-manifest "$work/backup.sha256" \
+                --backup-dir "$work/backup" \
+                --trial-recovery-only \
+                --rootfs "$work/rootfs.img" \
+                --fit ${armPkgs.gl-rm1pe-fit}/boot.img \
+                --rootfs-dev "$work/dev/rootfs" \
+                --recovery-dev "$work/dev/recovery" \
+                --bootctl ${armPkgs.rm1pe-bootctl}/bin/rm1pe-bootctl
+
+              # Promote copies verified recovery FIT -> boot with BCB ordering and clears only 32 B.
+              bash ${./scripts/install-gl-rm1pe.sh} \
+                --confirm-board gl-rm1pe \
+                --backup-manifest "$work/backup.sha256" \
+                --backup-dir "$work/backup" \
+                --promote-boot \
+                --fit ${armPkgs.gl-rm1pe-fit}/boot.img \
+                --boot-dev "$work/dev/boot" \
+                --recovery-dev "$work/dev/recovery" \
+                --misc-dev "$work/dev/misc" \
+                --bootctl ${armPkgs.rm1pe-bootctl}/bin/rm1pe-bootctl
+
+              ${armPkgs.rm1pe-bootctl}/bin/rm1pe-bootctl verify-fit "$work/dev/boot" >/dev/null
+              [ "$(dd if="$work/dev/misc" bs=1 skip=16380 count=4 status=none)" = "PRE!" ]
+              [ "$(dd if="$work/dev/misc" bs=1 skip=16416 count=4 status=none)" = "POST" ]
+              [ "$(dd if="$work/dev/misc" bs=1 skip=16384 count=32 status=none | tr -d '\0' | wc -c)" -eq 0 ]
+
+              # Confirm protected partitions (uboot, factory) are rejected.
+              if bash ${./scripts/install-gl-rm1pe.sh} \
+                --confirm-board gl-rm1pe \
+                --backup-manifest "$work/backup.sha256" \
+                --promote-boot \
+                --fit ${armPkgs.gl-rm1pe-fit}/boot.img \
+                --boot-dev "$work/dev/uboot" \
+                --recovery-dev "$work/dev/recovery" \
+                --misc-dev "$work/dev/misc" \
+                --dry-run 2>/dev/null; then
+                echo "ERROR: install script accepted uboot target" >&2
+                exit 1
+              fi
+              if bash ${./scripts/install-gl-rm1pe.sh} \
+                --confirm-board gl-rm1pe \
+                --backup-manifest "$work/backup.sha256" \
+                --promote-boot \
+                --fit ${armPkgs.gl-rm1pe-fit}/boot.img \
+                --boot-dev "$work/dev/factory" \
+                --recovery-dev "$work/dev/recovery" \
+                --misc-dev "$work/dev/misc" \
+                --dry-run 2>/dev/null; then
+                echo "ERROR: install script accepted factory target" >&2
+                exit 1
+              fi
+
+              printf '%s\n' "$verify_json" > "$out"
+            '';
         in
         baseChecks
         // lib.optionalAttrs pkgs.stdenv.hostPlatform.isLinux {
@@ -220,6 +370,7 @@
         }
         // lib.optionalAttrs (system == "aarch64-linux") {
           inherit (vmTests) vm-verity-boot vm-verity-corruption vm-persist-degraded rugix-bundle-check;
+          gl-rm1pe-fit-verify = glRm1peFitVerify;
         });
     };
 }

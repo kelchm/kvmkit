@@ -17,6 +17,7 @@ let
       ../../Cargo.toml
       ../../Cargo.lock
       ../../daemon
+      ../../boards/gl-rm1pe/bootctl
     ];
   };
 in
@@ -42,7 +43,12 @@ rustPlatform.buildRustPackage {
       rockchipMpp
     ];
 
-  buildFeatures = lib.optionals enableRkmpp [ "rkmpp" ];
+  cargoBuildFlags = [
+    "-p" "kvmkitd"
+    "-p" "kvmkitctl"
+  ];
+
+  buildFeatures = lib.optionals enableRkmpp [ "kvmkitd/rkmpp" ];
 
   # Populate web/dist from the built Svelte 5 bundle so daemon/crates/kvmkitd/build.rs
   # embeds the real production console via rust-embed.

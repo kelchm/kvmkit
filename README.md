@@ -6,7 +6,7 @@ An immutable, `dm-verity`-verified A/B operating system, Rust KVM daemon, and we
 
 ## Where it stands
 
-`kvmkit` is under active v1 development on its topic stack. Architecture boundaries, security design, engineering guardrails, and CI baselines are in place; real-hardware bring-up on GL-RM1PE remains unverified until physical recovery checks and a one-shot `recovery`-slot trial boot are run.
+`kvmkit` v1 is implemented across the daemon (`kvmkitd` + `kvmkitctl`), Svelte 5 web console, NixOS immutable `dm-verity` / `rugix-ctrl` OS base, and Rockchip RV1126B-P / GL-RM1PE platform, FIT, and `rm1pe-bootctl` stack. Static checks, Rust unit/integration suites, Playwright console tests, and `aarch64-linux` QEMU `dm-verity` / A/B commit / corruption-panic / degraded-`/persist` VM runs pass; real-hardware bring-up on a physical GL-RM1PE remains unverified (`[hardware]`) until physical recovery checks and a one-shot `recovery`-slot trial boot are executed.
 
 First target hardware: **GL.iNet Comet PoE (GL-RM1PE, Rockchip RV1126B-P)**, with multi-board abstractions designed from day one for additional 64-bit boards.
 
@@ -17,7 +17,7 @@ First target hardware: **GL.iNet Comet PoE (GL-RM1PE, Rockchip RV1126B-P)**, wit
 - `os/` — NixOS `image-based-appliance` (`perlless`) image definitions, minimal BusyBox + `veritysetup` initramfs, `dm-verity` packaging, `rugix-ctrl` integration, composable optional modules (`vpn-tailscale`, `vpn-netbird`, `vpn-wireguard`, `acme`, `metrics`), and QEMU VM verification tests.
 - `platforms/` — Per-SoC kernel recipes, config fragments, Rockchip MPP packaging, FIT tooling, and isolated Linux kernel patches (`GPL-2.0-only`).
 - `boards/` — Per-board device trees (`GPL-2.0-or-later OR MIT`), boot controllers, FIT/storage layouts, and safe install tooling.
-- `docs/` — Shipped subsystem guides (`docs/internals/`) and pre-implementation design notes (`docs/design/`).
+- `docs/` — Shipped subsystem guides ([`daemon.md`](docs/internals/daemon.md), [`hid-and-switch.md`](docs/internals/hid-and-switch.md), [`web-console.md`](docs/internals/web-console.md), [`os-and-updates.md`](docs/internals/os-and-updates.md), and [`boot-rm1pe.md`](docs/internals/boot-rm1pe.md)) and security design ([`security-architecture.md`](docs/design/security-architecture.md)).
 
 See [`ARCHITECTURE.md`](ARCHITECTURE.md) for system boundaries, core guarantees, and settled technical decisions, and [`AGENTS.md`](AGENTS.md) for engineering rules and review standards.
 

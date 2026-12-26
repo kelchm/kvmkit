@@ -1,0 +1,220 @@
+From: kvmkit contributors
+Subject: [PATCH] media: i2c: lt6911c: port dv_timings to pad ops and expose version sysfs
+
+SPDX-License-Identifier: GPL-2.0-only
+
+Linux 6.12 moved s_dv_timings, g_dv_timings, and query_dv_timings from
+v4l2_subdev_video_ops to v4l2_subdev_pad_ops with a pad argument. Port
+lt6911c so CONFIG_VIDEO_LT6911C compiles on Rockchip develop-6.12.
+
+Also read the 5-byte bridge firmware version from registers 0xD20C..0xD210
+and expose the read-only `version` sysfs attribute on the I2C device so
+booting this kernel against stock vendor userspace never triggers a
+destructive SPI firmware re-flash, and treat xvclk as optional for boards
+where the bridge uses a dedicated crystal oscillator.
+
+--- a/drivers/media/i2c/lt6911c.c
++++ b/drivers/media/i2c/lt6911c.c
+@@ -22,6 +22,7 @@
+ #include <linux/rk-camera-module.h>
+ #include <linux/rk_hdmirx_config.h>
+ #include <linux/slab.h>
++#include <linux/sysfs.h>
+ #include <linux/timer.h>
+ #include <linux/v4l2-dv-timings.h>
+ #include <linux/version.h>
+@@ -48,6 +49,8 @@
+ #define LT6911C_PIXEL_RATE	400000000
+ 
+ #define LT6911C_CHIPID	0x0516
++#define FW_VERSION_BASE	0xD20C
++#define FW_VERSION_LEN	5
+ #define CHIPID_REGH	0xA001
+ #define CHIPID_REGL	0xA000
+ #define I2C_EN_REG	0x80EE
+@@ -127,6 +130,7 @@
+ 	u8 csi_lanes_in_use;
+ 	u32 module_index;
+ 	u32 audio_sampling_rate;
++	u8 fw_version[FW_VERSION_LEN];
+ };
+ 
+ static const struct v4l2_dv_timings_cap lt6911c_timings_cap = {
+@@ -202,7 +206,7 @@
+ 
+ static void lt6911c_format_change(struct v4l2_subdev *sd);
+ static int lt6911c_s_ctrl_detect_tx_5v(struct v4l2_subdev *sd);
+-static int lt6911c_s_dv_timings(struct v4l2_subdev *sd,
++static int lt6911c_s_dv_timings(struct v4l2_subdev *sd, unsigned int pad,
+ 				struct v4l2_dv_timings *timings);
+ 
+ static inline struct lt6911c_state *to_state(struct v4l2_subdev *sd)
+@@ -606,7 +610,7 @@
+ 		if (!v4l2_match_dv_timings(&lt6911c->timings, &timings, 0, false)) {
+ 			enable_stream(sd, false);
+ 			/* automatically set timing rather than set by user */
+-			lt6911c_s_dv_timings(sd, &timings);
++			lt6911c_s_dv_timings(sd, 0, &timings);
+ 			v4l2_print_dv_timings(sd->name,
+ 					"Format_change: New format: ",
+ 					&timings, false);
+@@ -690,10 +694,13 @@
+ 	return 0;
+ }
+ 
+-static int lt6911c_s_dv_timings(struct v4l2_subdev *sd,
+-				 struct v4l2_dv_timings *timings)
+-{
+-	struct lt6911c_state *lt6911c = to_state(sd);
++static int lt6911c_s_dv_timings(struct v4l2_subdev *sd, unsigned int pad,
++				struct v4l2_dv_timings *timings)
++{
++	struct lt6911c_state *lt6911c = to_state(sd);
++
++	if (pad != 0)
++		return -EINVAL;
+ 
+ 	if (!timings)
+ 		return -EINVAL;
+@@ -720,10 +727,13 @@
+ 	return 0;
+ }
+ 
+-static int lt6911c_g_dv_timings(struct v4l2_subdev *sd,
++static int lt6911c_g_dv_timings(struct v4l2_subdev *sd, unsigned int pad,
+ 				struct v4l2_dv_timings *timings)
+ {
+ 	struct lt6911c_state *lt6911c = to_state(sd);
++
++	if (pad != 0)
++		return -EINVAL;
+ 
+ 	*timings = lt6911c->timings;
+ 
+@@ -740,10 +750,13 @@
+ 			&lt6911c_timings_cap, NULL, NULL);
+ }
+ 
+-static int lt6911c_query_dv_timings(struct v4l2_subdev *sd,
++static int lt6911c_query_dv_timings(struct v4l2_subdev *sd, unsigned int pad,
+ 				struct v4l2_dv_timings *timings)
+ {
+ 	struct lt6911c_state *lt6911c = to_state(sd);
++
++	if (pad != 0)
++		return -EINVAL;
+ 
+ 	*timings = lt6911c->timings;
+ 	if (debug)
+@@ -1091,9 +1104,6 @@
+ 
+ static const struct v4l2_subdev_video_ops lt6911c_video_ops = {
+ 	.g_input_status = lt6911c_g_input_status,
+-	.s_dv_timings = lt6911c_s_dv_timings,
+-	.g_dv_timings = lt6911c_g_dv_timings,
+-	.query_dv_timings = lt6911c_query_dv_timings,
+ 	.s_stream = lt6911c_s_stream,
+ };
+ 
+@@ -1103,6 +1113,9 @@
+ 	.enum_frame_interval = lt6911c_enum_frame_interval,
+ 	.set_fmt = lt6911c_set_fmt,
+ 	.get_fmt = lt6911c_get_fmt,
++	.s_dv_timings = lt6911c_s_dv_timings,
++	.g_dv_timings = lt6911c_g_dv_timings,
++	.query_dv_timings = lt6911c_query_dv_timings,
+ 	.enum_dv_timings = lt6911c_enum_dv_timings,
+ 	.dv_timings_cap = lt6911c_dv_timings_cap,
+ 	.get_mbus_config = lt6911c_g_mbus_config,
+@@ -1267,17 +1280,19 @@
+ 		goto free_endpoint;
+ 	}
+ 
+-	lt6911c->xvclk = devm_clk_get(dev, "xvclk");
++	lt6911c->xvclk = devm_clk_get_optional(dev, "xvclk");
+ 	if (IS_ERR(lt6911c->xvclk)) {
+ 		dev_err(dev, "failed to get xvclk\n");
+-		ret = -EINVAL;
++		ret = PTR_ERR(lt6911c->xvclk);
+ 		goto free_endpoint;
+ 	}
+ 
+-	ret = clk_prepare_enable(lt6911c->xvclk);
+-	if (ret) {
+-		dev_err(dev, "Failed! to enable xvclk\n");
+-		goto free_endpoint;
++	if (lt6911c->xvclk) {
++		ret = clk_prepare_enable(lt6911c->xvclk);
++		if (ret) {
++			dev_err(dev, "Failed! to enable xvclk\n");
++			goto free_endpoint;
++		}
+ 	}
+ 
+ 	lt6911c->csi_lanes_in_use = endpoint.bus.mipi_csi2.num_data_lanes;
+@@ -1326,6 +1341,33 @@
+ 	return ret;
+ }
+ 
++static void lt6911c_read_fw_version(struct lt6911c_state *lt6911c)
++{
++	struct v4l2_subdev *sd = &lt6911c->sd;
++
++	lt6911c_i2c_enable(sd);
++	i2c_rd(sd, FW_VERSION_BASE, lt6911c->fw_version, FW_VERSION_LEN);
++	lt6911c_i2c_disable(sd);
++}
++
++static ssize_t version_show(struct device *dev,
++			    struct device_attribute *attr, char *buf)
++{
++	struct i2c_client *client = to_i2c_client(dev);
++	struct v4l2_subdev *sd = i2c_get_clientdata(client);
++	struct lt6911c_state *lt6911c;
++
++	if (!sd)
++		return -ENODEV;
++
++	lt6911c = to_state(sd);
++	return sysfs_emit(buf, "%x.%x.%x.%x.%x\n",
++			  lt6911c->fw_version[0], lt6911c->fw_version[1],
++			  lt6911c->fw_version[2], lt6911c->fw_version[3],
++			  lt6911c->fw_version[4]);
++}
++static DEVICE_ATTR_RO(version);
++
+ static int lt6911c_probe(struct i2c_client *client)
+ {
+ 	struct lt6911c_state *lt6911c;
+@@ -1358,6 +1400,7 @@
+ 	if (err < 0)
+ 		return err;
+ 
++	lt6911c_read_fw_version(lt6911c);
+ 	lt6911c_reset(lt6911c);
+ 
+ 	mutex_init(&lt6911c->confctl_mutex);
+@@ -1437,6 +1480,10 @@
+ 		goto err_work_queues;
+ 	}
+ 
++	err = device_create_file(dev, &dev_attr_version);
++	if (err)
++		dev_warn(dev, "failed to create version sysfs attribute (%d)\n", err);
++
+ 	lt6911c_config_hpd(sd);
+ 	v4l2_info(sd, "%s found @ 0x%x (%s)\n", client->name,
+ 			client->addr << 1, client->adapter->name);
+@@ -1474,9 +1521,11 @@
+ #if defined(CONFIG_MEDIA_CONTROLLER)
+ 	media_entity_cleanup(&sd->entity);
+ #endif
++	device_remove_file(&client->dev, &dev_attr_version);
+ 	v4l2_ctrl_handler_free(&lt6911c->hdl);
+ 	mutex_destroy(&lt6911c->confctl_mutex);
+-	clk_disable_unprepare(lt6911c->xvclk);
++	if (lt6911c->xvclk)
++		clk_disable_unprepare(lt6911c->xvclk);
+ }
+ 
+ #if IS_ENABLED(CONFIG_OF)
