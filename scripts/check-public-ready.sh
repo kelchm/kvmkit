@@ -27,8 +27,12 @@ check_pattern() {
 check_pattern "local-user-path" '(/Users/[A-Za-z0-9._-]+|/home/[A-Za-z0-9._-]+|C:\\Users\\[A-Za-z0-9._-]+)' \
   -- . ':!AGENTS.md' ':!.agents/skills/**' ':!scripts/check-public-ready.sh'
 
-# RFC 1918 10/8 and Tailscale CGNAT literals
+# RFC 1918 private LAN ranges (10/8, 172.16/12, 192.168/16) and Tailscale CGNAT literals
 check_pattern "private-ip-10" '\b10\.[0-9]{1,3}\.[0-9]{1,3}\.[0-9]{1,3}\b' \
+  -- . ':!scripts/check-public-ready.sh'
+check_pattern "private-ip-172-16" '\b172\.(1[6-9]|2[0-9]|3[01])\.[0-9]{1,3}\.[0-9]{1,3}\b' \
+  -- . ':!scripts/check-public-ready.sh'
+check_pattern "private-ip-192-168" '\b192\.168\.[0-9]{1,3}\.[0-9]{1,3}\b' \
   -- . ':!scripts/check-public-ready.sh'
 check_pattern "tailscale-cgnat" '\b100\.(6[4-9]|[7-9][0-9]|1[01][0-9]|12[0-7])\.[0-9]{1,3}\.[0-9]{1,3}\b' \
   -- . ':!scripts/check-public-ready.sh'

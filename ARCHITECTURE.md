@@ -10,7 +10,7 @@
 +-------------------------------------------------------------------+
 |  web/  (Svelte 5 + TypeScript + Vite, embedded via rust-embed)    |
 +---------------------------------+---------------------------------+
-                                  | HTTPS / WebSocket / WebRTC (str0m)
+                                  | HTTPS / WSS / WebRTC (str0m)
 +---------------------------------v---------------------------------+
 |  daemon/  (kvmkitd + kvmkitctl, Rust + optional --features rkmpp) |
 |  - Video capture & H.264 encode   - USB HID & read-only media     |
