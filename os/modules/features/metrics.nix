@@ -6,10 +6,27 @@ let
   port = lib.toInt (lib.last parts);
   rawHost = lib.concatStringsSep ":" (lib.init parts);
   host = lib.toLower (lib.removePrefix "[" (lib.removeSuffix "]" rawHost));
+  isZeroGroup = g: builtins.match "0{1,4}" g != null;
+  isOneGroup = g: builtins.match "0{0,3}1" g != null;
   isIpv6Loopback =
-    builtins.match "(0{1,4}:){7}0{0,3}1" host != null
-    || builtins.match "(:|(0{1,4}:)+):0{0,3}1" host != null
-    || builtins.match "((0{1,4}:){5}|(:|(0{1,4}:)+):)ffff:127\\..*" host != null;
+    let
+      halves = lib.splitString "::" host;
+      groupsOf = s: if s == "" then [ ] else lib.splitString ":" s;
+    in
+    if builtins.length halves == 1 then
+      let gs = groupsOf host; in
+      (builtins.length gs == 8 && lib.all isZeroGroup (lib.init gs) && isOneGroup (lib.last gs))
+      || (builtins.length gs == 7 && lib.all isZeroGroup (lib.take 5 gs) && builtins.elemAt gs 5 == "ffff" && lib.hasPrefix "127." (builtins.elemAt gs 6))
+    else if builtins.length halves == 2 then
+      let
+        left = groupsOf (builtins.elemAt halves 0);
+        right = groupsOf (builtins.elemAt halves 1);
+        total = builtins.length left + builtins.length right;
+      in
+      (total <= 7 && right != [ ] && lib.all isZeroGroup (left ++ lib.init right) && isOneGroup (lib.last right))
+      || (total <= 6 && builtins.length right >= 2 && lib.all isZeroGroup (left ++ lib.take (builtins.length right - 2) right) && builtins.elemAt right (builtins.length right - 2) == "ffff" && lib.hasPrefix "127." (lib.last right))
+    else
+      false;
   isLoopback =
     host == "localhost"
     || lib.hasPrefix "127." host
