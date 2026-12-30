@@ -32,7 +32,9 @@ The `os/` tree and top-level `flake.nix` package the NixOS appliance base, compo
 
 ### Optional media mount
 
-The generic appliance defaults to ext4. The [GL-RM1PE board module](boot-rm1pe.md#virtual-media-storage) selects exFAT for factory media. With exFAT, the mount sets the daemon’s UID and GID and limits directory and file permissions to 0750 and 0600. There is no automatic format or repair. The daemon waits for the optional mount attempt using `WantsMountsFor`. If the mount fails, the console can still start and tmpfiles does not give the daemon a writable directory on the underlying temporary filesystem.
+The generic appliance defaults to ext4. The [GL-RM1PE board module](boot-rm1pe.md#virtual-media-storage) selects exFAT for factory media. With exFAT, the mount sets the daemon’s UID and GID and limits directory and file permissions to 0750 and 0600. There is no automatic format or repair. When media is enabled, `WantsMountsFor` orders the daemon after the optional mount attempt. If the exFAT mount fails, the console can still start and tmpfiles leaves the underlying directory unwritable by the daemon.
+
+During replacement, `MediaManager` keeps the previous image open until the upload finishes. This pins the inode number that Linux assigns to an exFAT file. A second lookup before publication still detects a file deleted or replaced during the transfer.
 
 ## Decisions
 
@@ -54,6 +56,8 @@ The generic appliance defaults to ext4. The [GL-RM1PE board module](boot-rm1pe.m
 
 ## Known limits
 
+- exFAT has no journal. A power loss during upload can require offline filesystem repair. Detach virtual media before a planned reboot so the USB gadget releases its backing file before unmount.
+- If the optional media mount fails, the free-space display can reflect the underlying temporary filesystem. On an ext4 override, check ownership after mounting because tmpfiles can run before an optional mount.
 - One GL-RM1PE completed a [one-shot recovery boot](boot-rm1pe.md#known-limits) with rootfs B verified by `dm-verity` (`[hardware]`). The USB gadget enumerated on a Linux host and exposed a staged ISO read-only. Live `rm1pe-bootctl` A/B promotion remains unverified. Corruption and fallback tests run in QEMU/KVM (`[vm]`).
 - On `aarch64-darwin`, the upstream Rugix `v1.5.1` release tarball ships only `rugix-bundler` (not `rugix-ctrl` or `rugix-util`); Linux packages ship all three binaries.
 - `os/modules/features/vpn-tailscale.nix`, `vpn-netbird.nix`, `vpn-wireguard.nix`, `acme.nix`, and `metrics.nix` are verified by full NixOS evaluation in `checks.<linux>.feature-modules-eval` (`[static]`) and do not yet have live network integration tests against external VPN or ACME servers.

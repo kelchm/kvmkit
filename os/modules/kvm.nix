@@ -447,7 +447,7 @@ in
       description = "kvmkit immutable IP-KVM daemon";
       wantedBy = [ "multi-user.target" ];
       # Wait for optional media before entering the service mount namespace.
-      unitConfig.WantsMountsFor = lib.mkIf (mediaMount != null) mediaMount.mountPoint;
+      unitConfig.WantsMountsFor = lib.mkIf (cfg.media.enabled && mediaMount != null) mediaMount.mountPoint;
       requires =
         [ "kvmkitd.socket" ]
         ++ lib.optional config.networking.nftables.enable "nftables.service"
