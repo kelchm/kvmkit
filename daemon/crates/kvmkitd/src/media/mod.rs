@@ -263,6 +263,8 @@ impl MediaManager {
             return Err(HardwareError::Conflict("principal revoked".into()));
         }
         fs::rename(&staging.0, &target).map_err(io_error)?;
+        // Let exFAT reclaim the replaced image before syncing the directory.
+        drop(initial);
         File::open(dir)
             .and_then(|file| file.sync_all())
             .map_err(io_error)?;
@@ -624,7 +626,7 @@ mod tests {
     #[tokio::test]
     async fn replacement_pins_the_destination_until_publication() {
         let (temp, media, _) = setup();
-        let path = temp.path().join("one.img");
+        let path = temp.path().canonicalize().unwrap().join("one.img");
         fs::write(&path, b"old").unwrap();
         let (tx, mut rx) = tokio::sync::mpsc::channel(1);
         let stream = stream::poll_fn(|cx| rx.poll_recv(cx));
