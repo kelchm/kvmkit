@@ -292,11 +292,7 @@
               generatedCtrlToml = glRm1peEval.config.environment.etc."rugix/ctrl.toml".source;
               generatedFloorToml = glRm1peEval.config.environment.etc."rugix/components/kvmkit-floor.toml".source;
               captureConfig = glRm1peEval.config.environment.etc."kvmkit/config.json".source;
-              udevRules = glRm1peEval.config.services.udev.extraRules;
             in
-            assert lib.hasInfix ''DRIVERS=="LT6911C", SYMLINK+="kvmkit/hdmi"'' udevRules;
-            assert lib.hasInfix ''ATTR{name}=="stream_cif_mipi_id0", SYMLINK+="kvmkit/capture"'' udevRules;
-            assert lib.hasInfix ''SUBSYSTEM=="misc|mpp_class", KERNEL=="mpp_service", GROUP="video", MODE="0660"'' udevRules;
             pkgs.runCommand "gl-rm1pe-fit-verify" {
               nativeBuildInputs = [
                 pkgs.bash

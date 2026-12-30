@@ -1928,8 +1928,8 @@ mod linux_capture {
                         frame.flags |= VIDEO_FLAG_CONFIG;
                         first_frame = false;
                     }
-                    let est_kbps =
-                        ((frame.payload.len() as u64 * 8 * u64::from(max_fps)) / 1000) as u32;
+                    let frame_bits = frame.payload.len() as u64 * 8;
+                    let est_kbps = (frame_bits * u64::from(source_fps.min(max_fps)) / 1000) as u32;
                     {
                         let mut st = inner.state.lock().expect("v4l2 state lock poisoned");
                         st.bitrate_kbps = est_kbps;
@@ -1950,8 +1950,16 @@ mod linux_capture {
             }
 
             let probe_inner = Arc::clone(&inner);
-            let probe_res =
-                tokio::task::spawn_blocking(move || probe_inner.probe_and_update()).await;
+            let probe_res = tokio::task::spawn_blocking(move || {
+                // Serialize mode changes with idle snapshots. Otherwise a capture
+                // started in the old mode can repopulate a just-cleared cache.
+                let _guard = probe_inner
+                    .device_lock
+                    .lock()
+                    .expect("v4l2 device lock poisoned");
+                probe_inner.probe_and_update()
+            })
+            .await;
             let signal_locked = matches!(probe_res, Ok(Ok(_)));
 
             if signal_locked && inner.video_tx.receiver_count() > 0 && !cancel.is_cancelled() {

@@ -121,6 +121,12 @@ in
       SUBSYSTEM=="video4linux", KERNEL=="video*", DRIVERS=="rkcif", ATTR{name}=="stream_cif_mipi_id0", SYMLINK+="kvmkit/capture"
     '';
 
+    # Apply permissions before systemd resolves the encoder's DeviceAllow path.
+    systemd.services.kvmkitd = lib.mkIf config.services.kvmkit.enable {
+      wants = [ "systemd-udev-settle.service" ];
+      after = [ "systemd-udev-settle.service" ];
+    };
+
     environment.systemPackages = [ cfg.bootctlPackage ];
 
     # Idempotently reconcile any interrupted misc+16 KiB BCB promotion on every boot
