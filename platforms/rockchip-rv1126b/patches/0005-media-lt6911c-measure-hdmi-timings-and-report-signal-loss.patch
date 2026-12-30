@@ -11,7 +11,7 @@ Use the same checked transfers as the firmware version reader.
 
 Keep the configured format available to G_DV_TIMINGS but return ENOLINK
 from QUERY_DV_TIMINGS after a failed or inconsistent measurement.
-Sample once at probe and periodically in addition to IRQ-driven changes.
+Sample at probe and on IRQs. Poll without a lock or an IRQ.
 Notify on transitions only. Include the board EDID's preferred 1440p
 mode, also verified through the four-lane CSI path.
 
@@ -338,7 +338,7 @@ diff --git a/drivers/media/i2c/lt6911c.c b/drivers/media/i2c/lt6911c.c
  }
  
  static int get_audio_sampling_rate(struct v4l2_subdev *sd)
-@@ -403,117 +331,76 @@
+@@ -403,117 +331,78 @@
  	return code_to_rate[2];
  }
  
@@ -413,28 +413,7 @@ diff --git a/drivers/media/i2c/lt6911c.c b/drivers/media/i2c/lt6911c.c
 -	clk_l = i2c_rd8(sd, FREQ_METER_L);
 -	halt_pix_clk = (((clk_h & 0xf) << 16) | (clk_m << 8) | clk_l);
 -	pixel_clock = halt_pix_clk * 2 * 1000;
-+	/*
-+	 * Leave the bridge in control while the first partial frame and a
-+	 * full one pass, even at 24 Hz. The frequency selector can change
-+	 * during this time, so program it only in the readout window.
-+	 */
-+	msleep(100);
-+	ret = lt6911c_i2c_wr8_checked(lt, I2C_EN_REG, I2C_ENABLE);
-+	if (ret)
-+		return ret;
-+	ret = lt6911c_i2c_wr8_checked(lt, FM_CLK_SEL, AD_HALF_PIX_CLK);
-+	if (ret)
-+		goto disable;
-+	usleep_range(10000, 12000);
-+	ret = lt6911c_i2c_rd_checked(lt, FREQ_METER_H, clock, sizeof(clock));
-+	if (ret)
-+		goto disable;
-+	ret = lt6911c_i2c_rd_checked(lt, VS, video, sizeof(video));
-+disable:
-+	dis_ret = lt6911c_i2c_wr8_checked(lt, I2C_EN_REG, I2C_DISABLE);
-+	if (ret || dis_ret)
-+		return ret ? ret : dis_ret;
- 
+-
 -	i2c_wr8(sd, RG_MK_PRESET_SEL, SOURCE_DP_RX);
 -	mdelay(10);
 -	val_h = i2c_rd8(sd, HTOTAL_H);
@@ -464,7 +443,28 @@ diff --git a/drivers/media/i2c/lt6911c.c b/drivers/media/i2c/lt6911c.c
 -	hbp = ((val_h << 8) | val_l) * 2;
 -	value = i2c_rd8(sd, VBP);
 -	vbp = value;
--
++	/*
++	 * Leave the bridge in control while the first partial frame and a
++	 * full one pass, even at 24 Hz. The frequency selector can change
++	 * during this time, so program it only in the readout window.
++	 */
++	msleep(100);
++	ret = lt6911c_i2c_wr8_checked(lt, I2C_EN_REG, I2C_ENABLE);
++	if (ret)
++		return ret;
++	ret = lt6911c_i2c_wr8_checked(lt, FM_CLK_SEL, AD_HALF_PIX_CLK);
++	if (ret)
++		goto disable;
++	usleep_range(10000, 12000);
++	ret = lt6911c_i2c_rd_checked(lt, FREQ_METER_H, clock, sizeof(clock));
++	if (ret)
++		goto disable;
++	ret = lt6911c_i2c_rd_checked(lt, VS, video, sizeof(video));
++disable:
++	dis_ret = lt6911c_i2c_wr8_checked(lt, I2C_EN_REG, I2C_DISABLE);
++	if (ret || dis_ret)
++		return ret ? ret : dis_ret;
+ 
 -	lt6911c_i2c_disable(sd);
 -
 -	if (!lt6911c_rcv_supported_res(sd, hact, vact)) {
@@ -506,6 +506,8 @@ diff --git a/drivers/media/i2c/lt6911c.c b/drivers/media/i2c/lt6911c.c
 -			bt->hfrontporch, bt->hsync, bt->hbackporch,
 -			bt->vfrontporch, bt->vsync, bt->vbackporch);
 -	v4l2_info(sd, "inerlaced:%d,\n", bt->interlaced);
++	v4l2_dbg(1, debug, sd, "measured %ux%u total %ux%u clock %llu\n",
++		 bt->width, bt->height, htotal, vtotal, bt->pixelclock);
 +	if (!lt6911c_supported_size(bt->width, bt->height) ||
 +	    htotal != V4L2_DV_BT_FRAME_WIDTH(bt) ||
 +	    vtotal != V4L2_DV_BT_FRAME_HEIGHT(bt) ||
@@ -514,7 +516,7 @@ diff --git a/drivers/media/i2c/lt6911c.c b/drivers/media/i2c/lt6911c.c
  
  	return 0;
  }
-@@ -526,12 +413,7 @@
+@@ -526,12 +415,7 @@
  	plugin = tx_5v_power_present(sd);
  	v4l2_dbg(2, debug, sd, "%s: plugin: %d\n", __func__, plugin);
  
@@ -528,17 +530,21 @@ diff --git a/drivers/media/i2c/lt6911c.c b/drivers/media/i2c/lt6911c.c
  }
  
  static void lt6911c_delayed_work_enable_hotplug(struct work_struct *work)
-@@ -552,6 +434,9 @@
+@@ -552,6 +436,13 @@
  	struct v4l2_subdev *sd = &lt6911c->sd;
  
  	lt6911c_format_change(sd);
-+	/* Also cover input present at probe, missed edges and unsettled modes. */
-+	schedule_delayed_work(&lt6911c->delayed_work_res_change,
-+			      msecs_to_jiffies(POLL_INTERVAL_MS));
++	/*
++	 * Keep trying until lock. On IRQ boards a steady source must not
++	 * have its receiver meter reprogrammed by a periodic poll.
++	 */
++	if (!lt6911c->i2c_client->irq || no_signal(sd))
++		schedule_delayed_work(&lt6911c->delayed_work_res_change,
++				      msecs_to_jiffies(POLL_INTERVAL_MS));
  }
  
  static int lt6911c_s_ctrl_detect_tx_5v(struct v4l2_subdev *sd)
-@@ -603,22 +488,33 @@
+@@ -603,22 +494,33 @@
  		.type = V4L2_EVENT_SOURCE_CHANGE,
  		.u.src_change.changes = V4L2_EVENT_SRC_CH_RESOLUTION,
  	};
@@ -583,7 +589,7 @@ diff --git a/drivers/media/i2c/lt6911c.c b/drivers/media/i2c/lt6911c.c
  	if (sd->devnode)
  		v4l2_subdev_notify_event(sd, &lt6911c_ev_fmt);
  }
-@@ -627,7 +523,7 @@
+@@ -627,7 +529,7 @@
  {
  	struct lt6911c_state *lt6911c = to_state(sd);
  
@@ -592,7 +598,7 @@ diff --git a/drivers/media/i2c/lt6911c.c b/drivers/media/i2c/lt6911c.c
  	*handled = true;
  
  	return 0;
-@@ -656,23 +552,6 @@
+@@ -656,23 +558,6 @@
  	return IRQ_HANDLED;
  }
  
@@ -616,7 +622,7 @@ diff --git a/drivers/media/i2c/lt6911c.c b/drivers/media/i2c/lt6911c.c
  static int lt6911c_subscribe_event(struct v4l2_subdev *sd, struct v4l2_fh *fh,
  				    struct v4l2_event_subscription *sub)
  {
-@@ -711,18 +590,15 @@
+@@ -711,18 +596,15 @@
  		v4l2_print_dv_timings(sd->name, "s_dv_timings: ",
  				timings, false);
  
@@ -637,7 +643,7 @@ diff --git a/drivers/media/i2c/lt6911c.c b/drivers/media/i2c/lt6911c.c
  
  	enable_stream(sd, false);
  
-@@ -737,7 +613,9 @@
+@@ -737,7 +619,9 @@
  	if (pad != 0)
  		return -EINVAL;
  
@@ -647,7 +653,7 @@ diff --git a/drivers/media/i2c/lt6911c.c b/drivers/media/i2c/lt6911c.c
  
  	return 0;
  }
-@@ -760,18 +638,13 @@
+@@ -760,18 +644,13 @@
  	if (pad != 0)
  		return -EINVAL;
  
@@ -672,7 +678,7 @@ diff --git a/drivers/media/i2c/lt6911c.c b/drivers/media/i2c/lt6911c.c
  
  	return 0;
  }
-@@ -933,9 +806,11 @@
+@@ -933,9 +812,11 @@
  	if (format->which == V4L2_SUBDEV_FORMAT_TRY)
  		return 0;
  
@@ -685,7 +691,7 @@ diff --git a/drivers/media/i2c/lt6911c.c b/drivers/media/i2c/lt6911c.c
  	enable_stream(sd, false);
  
  	return 0;
-@@ -946,10 +821,12 @@
+@@ -946,10 +827,12 @@
  				    struct v4l2_subdev_frame_interval *fi)
  {
  	struct lt6911c_state *lt6911c = to_state(sd);
@@ -700,7 +706,7 @@ diff --git a/drivers/media/i2c/lt6911c.c b/drivers/media/i2c/lt6911c.c
  	mutex_unlock(&lt6911c->confctl_mutex);
  
  	return 0;
-@@ -991,7 +868,7 @@
+@@ -991,7 +874,7 @@
  			"sensor get dphy param\n");
  		break;
  	case RK_HDMIRX_CMD_GET_SIGNAL_STABLE_STATUS:
@@ -709,7 +715,7 @@ diff --git a/drivers/media/i2c/lt6911c.c b/drivers/media/i2c/lt6911c.c
  		break;
  	default:
  		ret = -ENOIOCTLCMD;
-@@ -1322,17 +1199,19 @@
+@@ -1322,17 +1205,19 @@
  static int lt6911c_check_chip_id(struct lt6911c_state *lt6911c)
  {
  	struct device *dev = &lt6911c->i2c_client->dev;
@@ -737,7 +743,7 @@ diff --git a/drivers/media/i2c/lt6911c.c b/drivers/media/i2c/lt6911c.c
  	if (chipid != LT6911C_CHIPID) {
  		dev_err(dev, "chipid err, read:%#x, expect:%#x\n",
  				chipid, LT6911C_CHIPID);
-@@ -1340,73 +1219,9 @@
+@@ -1340,73 +1225,9 @@
  	}
  	dev_info(dev, "check chipid ok, id:%#x", chipid);
  
@@ -811,7 +817,7 @@ diff --git a/drivers/media/i2c/lt6911c.c b/drivers/media/i2c/lt6911c.c
  static int lt6911c_read_fw_version(struct lt6911c_state *lt6911c)
  {
  	struct device *dev = &lt6911c->i2c_client->dev;
-@@ -1486,6 +1301,7 @@
+@@ -1486,6 +1307,7 @@
  
  	sd = &lt6911c->sd;
  	lt6911c->i2c_client = client;
@@ -819,7 +825,7 @@ diff --git a/drivers/media/i2c/lt6911c.c b/drivers/media/i2c/lt6911c.c
  	lt6911c->cur_mode = &supported_modes[0];
  	lt6911c->mbus_fmt_code = MEDIA_BUS_FMT_UYVY8_2X8;
  
-@@ -1534,17 +1350,17 @@
+@@ -1534,17 +1356,17 @@
  	snprintf(sd->name, sizeof(sd->name), "m%02d_%s_%s %s",
  		 lt6911c->module_index, facing,
  		 LT6911C_NAME, dev_name(sd->dev));
@@ -842,7 +848,7 @@ diff --git a/drivers/media/i2c/lt6911c.c b/drivers/media/i2c/lt6911c.c
  	if (lt6911c->i2c_client->irq) {
  		v4l2_dbg(1, debug, sd, "cfg lt6911c irq!\n");
  		err = devm_request_threaded_irq(dev,
-@@ -1557,13 +1373,6 @@
+@@ -1557,13 +1379,6 @@
  			goto err_work_queues;
  		}
  		lt6911c->client_irq_requested = true;
@@ -856,7 +862,7 @@ diff --git a/drivers/media/i2c/lt6911c.c b/drivers/media/i2c/lt6911c.c
  	}
  
  	lt6911c->plugin_irq = gpiod_to_irq(lt6911c->plugin_det_gpio);
-@@ -1593,6 +1402,7 @@
+@@ -1593,6 +1408,7 @@
  	}
  
  	lt6911c_config_hpd(sd);
@@ -864,7 +870,7 @@ diff --git a/drivers/media/i2c/lt6911c.c b/drivers/media/i2c/lt6911c.c
  	v4l2_info(sd, "%s found @ 0x%x (%s)\n", client->name,
  			client->addr << 1, client->adapter->name);
  
-@@ -1600,12 +1410,8 @@
+@@ -1600,12 +1416,8 @@
  
  err_work_queues:
  	lt6911c_quiesce_irqs(lt6911c);
@@ -878,7 +884,7 @@ diff --git a/drivers/media/i2c/lt6911c.c b/drivers/media/i2c/lt6911c.c
  	v4l2_async_unregister_subdev(sd);
  	v4l2_device_unregister_subdev(sd);
  err_clean_entity:
-@@ -1628,12 +1434,8 @@
+@@ -1628,12 +1440,8 @@
  
  	device_remove_file(&client->dev, &dev_attr_version);
  	lt6911c_quiesce_irqs(lt6911c);
