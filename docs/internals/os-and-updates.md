@@ -50,6 +50,6 @@ The `os/` tree and top-level `flake.nix` package the NixOS appliance base, compo
 
 ## Known limits
 
-- All boot, `dm-verity`, `nftables`, `kvmkitd`, `rugix-ctrl`, and `rugix-bundler` checks are verified in `aarch64-linux` QEMU/KVM (`[vm]`) or build-time (`[static]`) checks; physical board bring-up, `kvmkit-usb-gadget.service` with real UDC hardware, and live `rm1pe-bootctl` A/B slot promotion remain unverified on hardware (`[hardware]`).
+- One GL-RM1PE completed a [one-shot recovery boot](boot-rm1pe.md#known-limits) with rootfs B verified by `dm-verity` (`[hardware]`). Full USB gadget operation and live `rm1pe-bootctl` A/B promotion remain unverified on hardware. Corruption and fallback tests run in QEMU/KVM (`[vm]`).
 - On `aarch64-darwin`, the upstream Rugix `v1.5.1` release tarball ships only `rugix-bundler` (not `rugix-ctrl` or `rugix-util`); Linux packages ship all three binaries.
 - `os/modules/features/vpn-tailscale.nix`, `vpn-netbird.nix`, `vpn-wireguard.nix`, `acme.nix`, and `metrics.nix` are verified by full NixOS evaluation in `checks.<linux>.feature-modules-eval` (`[static]`) and do not yet have live network integration tests against external VPN or ACME servers.

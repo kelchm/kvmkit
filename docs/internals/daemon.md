@@ -33,8 +33,8 @@ The `daemon/` Cargo workspace implements `kvmkit-core`, `kvmkitd`, and `kvmkitct
 
 ## Known limits
 
-- A GL-RM1PE trial sustained 1080p60 V4L2 MMAP capture and Rockchip MPP encoding over the direct video WebSocket (`[hardware]`). It required selecting the LT6911C subdevice, granting the daemon access to the MPP device and setting 1080p60 timings explicitly. This test did not isolate `SO_PEERCRED` or systemd FD 3 activation.
-- Changing `max_fps` during a stream adjusts frame selection. MPP keeps the rate control and GOP length set when the stream opened, so lowering the cap can reduce bitrate and extend the time between periodic keyframes.
+- On one GL-RM1PE, a direct WebSocket client decoded all 3,600 received H.264 frames at 59.98 fps over 60 seconds with 1080p60 input (`[hardware]`). V4L2 MMAP capture and Rockchip MPP encoding required selecting the LT6911C subdevice, granting the daemon access to the MPP device and setting 1080p60 timings explicitly. The trial used uncached DMA buffers. Cached heap synchronization has only been checked statically (`[static]`).
+- Changing `max_fps` during a stream adjusts frame selection. MPP keeps the rate control and GOP length set when the stream opened, so lowering the cap can reduce bitrate and lengthen the interval between keyframes. Raising it can increase bitrate and shorten that interval.
 - If capture or encoding fails after consuming a keyframe request, the viewer may need to request another keyframe or wait for the next GOP.
 - Linux hardware HDMI audio (`capture::alsa`) currently reports `has_audio() == false` until ALSA PCM→Opus encoding is wired and tested on target hardware (mock mode streams silent Opus DTX frames over WebRTC).
 - `h264_mock` and `SoftwareIpcmEncoder` emit `I_PCM` macroblocks for deterministic zero-dependency decoding; frame size scales linearly with resolution and hardware appliances use `--features rkmpp`.

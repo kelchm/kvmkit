@@ -77,7 +77,8 @@ A Linux `gpio-leds` node for the board's status LED is intentionally omitted fro
 
 ## Known limits
 
-- `[static]` only for physical GL-RM1PE bring-up: `rockchip-mpp.nix`, `kernel.nix` (`Image` + `rv1126bp-gl-rm1pe.dtb` + all four kernel patches + Kconfig assertions), `mk-resource-img.py`, and `fit.nix` / `mk-rockchip-fit.sh` are compiled and verified on `aarch64-linux` (`[static]`), while live boot under stock GL-RM1PE U-Boot, `lt6911c` HDMI capture, H.264 MPP encoding, DWC3 USB gadget enumeration, HS200 eMMC tuning, `&wdt` reset behavior, and live `install-gl-rm1pe.sh` flashing remain unverified on physical hardware (`[hardware]`).
+- `[hardware]` One GL-RM1PE entered both physical recovery modes and booted a one-shot trial staged by `install-gl-rm1pe.sh --trial-recovery-only`. The trial used HS200 eMMC and verified rootfs B with `dm-verity`. Direct HDMI capture and MPP encoding required [temporary setup](daemon.md#known-limits). Full USB HID operation, watchdog reset, primary-slot promotion and restoration from backup remain unverified.
+- On the trial unit, USB loader reads returned `0xCC` filler starting 32 MiB into the disk. The full backup used stock Linux. Verify the backup against the device before staging a trial.
 - Unsigned stock U-Boot cannot defend against physical flash replacement or root-level eMMC writes; `dm-verity` and signed Rugix bundles protect against update-channel tampering, unprivileged daemon persistence, and storage corruption.
 - Default images ship without baked CMS trust anchors (`kvmkit.appliance.rugixRootCerts = []`), so `rugix-ctrl` fails closed on updates unless an operator configures trusted root certificates or supplies an explicit `--bundle-hash`.
 - `daemon/crates/kvmkitd/src/capture/v4l2.rs` currently uses V4L2 MMAP capture (including `V4L2_CAP_VIDEO_CAPTURE_MPLANE` for `rkcif`) copied into aligned Rockchip MPP buffers rather than DMABUF zero-copy export.
