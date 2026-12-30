@@ -4,6 +4,7 @@ let
   cfg = config.services.kvmkit;
   hasAppliance = options ? kvmkit && options.kvmkit ? appliance;
   applianceCfg = if hasAppliance then config.kvmkit.appliance else { };
+  mediaMount = config.fileSystems."/var/lib/kvmkit/media" or null;
   defaultDaemonPkg = pkgs.callPackage ../packages/daemon.nix {
     kvmkitWeb = pkgs.callPackage ../packages/web.nix { };
   };
@@ -406,8 +407,10 @@ in
       "d /persist/kvmkit/state 0700 kvmkit kvmkit -"
       "d /persist/kvmkit/tls 0750 root kvmkit -"
       "d /var/lib/kvmkit 0750 root kvmkit -"
-      "d /var/lib/kvmkit/media 0750 kvmkit kvmkit -"
-    ];
+    ] ++ lib.optional (mediaMount == null || mediaMount.fsType != "exfat")
+      # exFAT supplies ownership at mount time. Leave the underlying tmpfs
+      # directory unwritable by the daemon if the optional mount fails.
+      "d /var/lib/kvmkit/media 0750 kvmkit kvmkit -";
 
     services.udev.extraRules = ''
       SUBSYSTEM=="hidg", KERNEL=="hidg*", OWNER="kvmkit", GROUP="kvmkit", MODE="0660"
@@ -443,6 +446,8 @@ in
     systemd.services.kvmkitd = {
       description = "kvmkit immutable IP-KVM daemon";
       wantedBy = [ "multi-user.target" ];
+      # Wait for optional media before entering the service mount namespace.
+      unitConfig.WantsMountsFor = lib.mkIf (mediaMount != null) mediaMount.mountPoint;
       requires =
         [ "kvmkitd.socket" ]
         ++ lib.optional config.networking.nftables.enable "nftables.service"

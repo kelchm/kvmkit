@@ -41,6 +41,7 @@ let
     "EROFS_FS_ZIP_ZSTD"
     "OVERLAY_FS"
     "EXT4_FS"
+    "EXFAT_FS"
     "BLK_DEV_INITRD"
     "RD_ZSTD"
     "CGROUPS"

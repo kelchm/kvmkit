@@ -288,11 +288,23 @@
                   })
                 ];
               };
-              generatedSystemToml = glRm1peEval.config.environment.etc."rugix/system.toml".source;
-              generatedCtrlToml = glRm1peEval.config.environment.etc."rugix/ctrl.toml".source;
-              generatedFloorToml = glRm1peEval.config.environment.etc."rugix/components/kvmkit-floor.toml".source;
-              captureConfig = glRm1peEval.config.environment.etc."kvmkit/config.json".source;
+              cfg = glRm1peEval.config;
+              generatedSystemToml = cfg.environment.etc."rugix/system.toml".source;
+              generatedCtrlToml = cfg.environment.etc."rugix/ctrl.toml".source;
+              generatedFloorToml = cfg.environment.etc."rugix/components/kvmkit-floor.toml".source;
+              captureConfig = cfg.environment.etc."kvmkit/config.json".source;
+              media = cfg.fileSystems."/var/lib/kvmkit/media";
             in
+            assert media.device == "PARTLABEL=media" && media.fsType == "exfat";
+            assert !media.autoFormat && media.noCheck;
+            assert lib.all (option: lib.elem option media.options) [
+              "nosuid" "nodev" "noexec" "nofail"
+              "uid=${toString cfg.users.users.kvmkit.uid}"
+              "gid=${toString cfg.users.groups.kvmkit.gid}"
+              "dmask=0027" "fmask=0177"
+            ];
+            assert cfg.systemd.services.kvmkitd.unitConfig.WantsMountsFor == media.mountPoint;
+            assert !(lib.any (lib.hasPrefix "d ${media.mountPoint} ") cfg.systemd.tmpfiles.rules);
             pkgs.runCommand "gl-rm1pe-fit-verify" {
               nativeBuildInputs = [
                 pkgs.bash
