@@ -242,10 +242,12 @@ impl HidEngine {
     // Attempt every applicable endpoint, even when another is disconnected.
     // Mark pending before awaiting so an interrupted release also fails closed.
     async fn neutral(&self) -> Result<()> {
-        self.neutral_with_timeout(REPORT_TIMEOUT).await
+        let result = self.write_neutral(REPORT_TIMEOUT).await;
+        self.changed();
+        result
     }
 
-    async fn neutral_with_timeout(&self, per_report: Duration) -> Result<()> {
+    async fn write_neutral(&self, per_report: Duration) -> Result<()> {
         let last_abs_pos = {
             let mut state = self.state();
             state.keyboard = Keyboard::default();
@@ -279,7 +281,6 @@ impl HidEngine {
             .await;
         let result = keyboard.and(absolute).and(relative);
         self.state().pending_neutral = result.is_err();
-        self.changed();
         result
     }
 
@@ -378,8 +379,8 @@ impl HidEngine {
             self.state().invalidate();
             // A stalled keyboard must leave time for both mouse endpoints.
             let budget = deadline.saturating_duration_since(tokio::time::Instant::now());
-            self.neutral_with_timeout(REPORT_TIMEOUT.min(budget / 3))
-                .await
+            let _ = self.write_neutral(REPORT_TIMEOUT.min(budget / 3)).await;
+            self.changed();
         })
         .await;
     }
@@ -721,7 +722,7 @@ impl HidEngine {
         match tokio::spawn(async move {
             let _gate = gate;
             let engine = job.engine;
-            let outcome = engine.change_gadget(action).await;
+            let outcome = engine.change_gadget(action, &job.cancel).await;
             engine.state().invalidate();
             engine.changed();
             outcome
@@ -739,23 +740,18 @@ impl HidEngine {
     // The nodes can reopen while the host is still enumerating, even with a
     // stale "configured" UDC state. Only retry releases, under the USB gate.
     async fn neutral_after_rebind(&self, deadline: Instant) -> Result<()> {
-        const RETRY: Duration = Duration::from_millis(50);
-        loop {
+        let mut result = self.neutral().await;
+        while matches!(result, Err(HardwareError::HidDisconnected)) {
             let left = deadline.saturating_duration_since(self.clock.now_monotonic());
             if left.is_zero() {
-                self.state().pending_neutral = true;
-                return Err(HardwareError::HidDisconnected);
+                break;
             }
-            let result = self
-                .neutral_with_timeout(REPORT_TIMEOUT.min(left / 3))
-                .await;
-            if !matches!(result, Err(HardwareError::HidDisconnected)) || self.state().shutting_down
-            {
-                return result;
-            }
-            let left = deadline.saturating_duration_since(self.clock.now_monotonic());
-            tokio::time::sleep(RETRY.min(left)).await;
+            tokio::time::sleep(Duration::from_millis(50).min(left)).await;
+            // Job completion publishes the final state. Avoid a status
+            // notification on every retry while the host is absent.
+            result = self.write_neutral(REPORT_TIMEOUT).await;
         }
+        result
     }
 
     /// Perform a USB gadget transition and report `(result, storage_detached)`.
@@ -763,7 +759,11 @@ impl HidEngine {
     /// `storage_detached` is `true` only when the mass-storage function was confirmed
     /// detached or rolled back to pure HID; a post-rebind HID neutral-write failure
     /// preserves the attached image and reports `storage_detached = false`.
-    async fn change_gadget(&self, action: UsbAction) -> (Result<()>, bool) {
+    async fn change_gadget(
+        &self,
+        action: UsbAction,
+        cancel: &CancellationToken,
+    ) -> (Result<()>, bool) {
         if let Err(err) = self.state().ensure_running() {
             return (Err(err), !self.gadget.storage_attached());
         }
@@ -790,7 +790,16 @@ impl HidEngine {
         if reopened.is_err() {
             self.state().pending_neutral = true;
         } else if rollback || !matches!(action, UsbAction::Attach(_)) {
-            reopened = self.neutral_after_rebind(deadline).await;
+            // Finish rebind and storage rollback even during shutdown. Only
+            // the release can yield to shutdown's own bounded final release.
+            reopened = tokio::select! {
+                biased;
+                _ = cancel.cancelled() => {
+                    self.state().pending_neutral = true;
+                    Err(HardwareError::HidDisconnected)
+                }
+                result = self.neutral_after_rebind(deadline) => result,
+            };
         }
         (result.and(reopened), !self.gadget.storage_attached())
     }
