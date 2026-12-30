@@ -84,23 +84,21 @@ pub(crate) fn pack_nv12_for_mpp(
         )));
     }
 
-    dst[..total_dst].fill(0);
-
-    // Y plane: `height` rows of `width` bytes written at stride `hor_stride`.
-    for row in 0..h {
-        let src_off = row * w;
-        let dst_off = row * hor_stride;
-        dst[dst_off..dst_off + w].copy_from_slice(&src[src_off..src_off + w]);
-    }
-
-    // Interleaved UV plane: `height / 2` rows of `width` bytes starting at `hor_stride * ver_stride`.
-    let src_uv_base = w * h;
-    let dst_uv_base = hor_stride * ver_stride;
-    let uv_rows = h / 2;
-    for row in 0..uv_rows {
-        let src_off = src_uv_base + row * w;
-        let dst_off = dst_uv_base + row * hor_stride;
-        dst[dst_off..dst_off + w].copy_from_slice(&src[src_off..src_off + w]);
+    // A recycled buffer may contain the previous frame. Overwrite active pixels
+    // once and clear only row and plane padding, including the gap before UV.
+    let (y, uv) = src[..expected_src].split_at(w * h);
+    let (dst_y, dst_uv) = dst[..total_dst].split_at_mut(hor_stride * ver_stride);
+    for (src, dst) in [(y, dst_y), (uv, dst_uv)] {
+        let (rows, padding) = dst.split_at_mut(src.len() / w * hor_stride);
+        padding.fill(0);
+        if w == hor_stride {
+            rows.copy_from_slice(src);
+        } else {
+            for (row, input) in rows.chunks_exact_mut(hor_stride).zip(src.chunks_exact(w)) {
+                row[..w].copy_from_slice(input);
+                row[w..].fill(0);
+            }
+        }
     }
 
     Ok((hor_stride, ver_stride))
@@ -127,6 +125,9 @@ mod imp {
     pub type MppPacket = *mut c_void;
     pub type MppMeta = *mut c_void;
     pub type MppBuffer = *mut c_void;
+    type MppBufferGroup = *mut c_void;
+    const MPP_BUFFER_TYPE_DMA_HEAP: c_int = 4;
+    const MPP_BUFFER_INTERNAL: c_int = 0;
     pub type MppEncCfg = *mut c_void;
 
     /// Backing buffer size for synchronous SPS/PPS retrieval via `MPP_ENC_GET_HDR_SYNC`.
@@ -188,8 +189,18 @@ mod imp {
         fn mpp_packet_get_meta(pkt: MppPacket) -> MppMeta;
         fn mpp_meta_get_s32(meta: MppMeta, key: u32, val: *mut i32) -> c_int;
 
+        fn mpp_buffer_group_get(
+            group: *mut MppBufferGroup,
+            kind: c_int,
+            mode: c_int,
+            tag: *const libc::c_char,
+            caller: *const libc::c_char,
+        ) -> c_int;
+        fn mpp_buffer_group_limit_config(group: MppBufferGroup, size: usize, count: c_int)
+        -> c_int;
+        fn mpp_buffer_group_put(group: MppBufferGroup) -> c_int;
         fn mpp_buffer_get_with_tag(
-            group: *mut c_void,
+            group: MppBufferGroup,
             buf: *mut MppBuffer,
             size: usize,
             tag: *const libc::c_char,
@@ -213,11 +224,12 @@ mod imp {
         fn mpp_enc_cfg_set_s32(cfg: MppEncCfg, name: *const libc::c_char, val: i32) -> c_int;
     }
 
-    /// Zero-copy Rockchip MPP H.264 hardware encoder.
+    /// Rockchip MPP H.264 encoder with a bounded pool for copied NV12 input.
     pub struct RkmppEncoder {
         ctx: MppCtx,
         mpi: *const MppApi,
         cfg: MppEncCfg,
+        inputs: MppBufferGroup,
         width: u16,
         height: u16,
         bitrate_kbps: u32,
@@ -261,11 +273,36 @@ mod imp {
                 ctx,
                 mpi,
                 cfg,
+                inputs: ptr::null_mut(),
                 width,
                 height,
                 bitrate_kbps: clamp_bitrate_kbps(bitrate_kbps),
                 fps: fps.clamp(1, 60),
             };
+            // MPP recycles a buffer only after the encoder and caller both
+            // release their references, including on failed packet retrieval.
+            let tag = c"kvmkitd".as_ptr();
+            // SAFETY: enc owns the returned group until after context teardown.
+            unsafe {
+                let rc = mpp_buffer_group_get(
+                    &mut enc.inputs,
+                    MPP_BUFFER_TYPE_DMA_HEAP,
+                    MPP_BUFFER_INTERNAL,
+                    tag,
+                    tag,
+                );
+                if rc != 0 || enc.inputs.is_null() {
+                    return Err(HardwareError::Io(format!(
+                        "mpp_buffer_group_get failed: {rc}"
+                    )));
+                }
+                let rc = mpp_buffer_group_limit_config(enc.inputs, 0, 4);
+                if rc != 0 {
+                    return Err(HardwareError::Io(format!(
+                        "mpp_buffer_group_limit_config failed: {rc}"
+                    )));
+                }
+            }
             enc.apply_config()?;
             Ok(enc)
         }
@@ -541,11 +578,11 @@ mod imp {
             let (_hor_stride, _ver_stride, aligned_size) = nv12_aligned_layout(width, height);
             let mut buf: MppBuffer = ptr::null_mut();
             let tag = c"kvmkitd";
-            // SAFETY: Allocates MPP buffer of 16-aligned `hor_stride * ver_stride * 3 / 2` bytes,
-            // packs Y and UV planes row-by-row, and releases before return.
+            // SAFETY: The group returns an exclusively writable buffer of at least
+            // aligned_size bytes. Release our reference on both success and error.
             let rc = unsafe {
                 mpp_buffer_get_with_tag(
-                    ptr::null_mut(),
+                    self.inputs,
                     &mut buf,
                     aligned_size,
                     tag.as_ptr(),
@@ -569,14 +606,8 @@ mod imp {
                     pack_nv12_for_mpp(nv12, width, height, dst_slice).map(|_| ())
                 }
             };
-            if let Err(err) = pack_res {
-                unsafe {
-                    mpp_buffer_put_with_caller(buf, tag.as_ptr());
-                }
-                return Err(err);
-            }
-
-            let res = self.encode_buffer(buf, width, height, pts_us, force_idr);
+            let res =
+                pack_res.and_then(|()| self.encode_buffer(buf, width, height, pts_us, force_idr));
             unsafe {
                 mpp_buffer_put_with_caller(buf, tag.as_ptr());
             }
@@ -600,6 +631,9 @@ mod imp {
                 if !self.ctx.is_null() {
                     mpp_destroy(self.ctx);
                     self.ctx = ptr::null_mut();
+                }
+                if !self.inputs.is_null() {
+                    mpp_buffer_group_put(self.inputs);
                 }
             }
         }
@@ -754,6 +788,32 @@ mod tests {
                     .iter()
                     .all(|&b| b == 0)
             );
+        }
+    }
+
+    #[test]
+    fn recycled_input_overwrites_active_pixels_and_all_padding() {
+        for (width, height) in [(16, 16), (16, 18), (18, 16), (18, 18)] {
+            let (stride, rows, size) = nv12_aligned_layout(width, height);
+            let (w, h) = (usize::from(width), usize::from(height));
+            let mut dst = vec![0xff; size + 1];
+            for value in [0x55, 0xaa] {
+                let mut src = vec![value; w * h * 3 / 2];
+                src[w * h..].fill(!value);
+                pack_nv12_for_mpp(&src, width, height, &mut dst).unwrap();
+                for (i, row) in dst[..size].chunks_exact(stride).enumerate() {
+                    let pixel = if i < h {
+                        value
+                    } else if (rows..rows + h / 2).contains(&i) {
+                        !value
+                    } else {
+                        0
+                    };
+                    assert!(row[..w].iter().all(|&b| b == pixel));
+                    assert!(row[w..].iter().all(|&b| b == 0));
+                }
+                assert_eq!(dst[size], 0xff);
+            }
         }
     }
 
