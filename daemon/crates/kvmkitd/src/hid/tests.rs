@@ -369,6 +369,7 @@ struct ControlledSink {
     presses: Mutex<VecDeque<Result<()>>>,
     fail_next_reopen: AtomicBool,
     stall_on_reopen: bool,
+    disconnect_on_reopen: bool,
 }
 
 #[async_trait::async_trait]
@@ -401,7 +402,7 @@ impl HidSink for ControlledSink {
             return Err(HardwareError::HidTimeout);
         }
         self.inner.set_stalled(self.stall_on_reopen);
-        self.inner.set_disconnected(false);
+        self.inner.set_disconnected(self.disconnect_on_reopen);
         self.inner.reopen_handles(timeout).await
     }
 
@@ -548,6 +549,84 @@ async fn principal_revocation_releases_running_paste_hold_and_hotkeys() {
         .expect("revoked hotkey sequence still running");
     assert!(matches!(result, Err(HardwareError::Conflict(_))));
     assert!(sink.reports().ends_with(&neutral()));
+}
+
+#[tokio::test]
+async fn rebind_waits_for_neutral_delivery_after_nodes_reappear() {
+    for detach in [false, true] {
+        let sink = Arc::new(ControlledSink {
+            disconnect_on_reopen: true,
+            ..Default::default()
+        });
+        let gadget = Arc::new(MockGadgetManager::new());
+        let hid = HidEngine::new(sink.clone(), gadget.clone(), Arc::new(SystemClock));
+        let image = Path::new("one.iso");
+        hid.attach_media_image(image).await.unwrap();
+        sink.inner.set_disconnected(false);
+        let generation = hid.acquire_capture("one", 1).await.unwrap();
+        hid.send_key_event(1, generation, "Shift", true, 0)
+            .await
+            .unwrap();
+        let before = sink.inner.reports().len();
+        let mut change = std::pin::pin!(async {
+            if detach {
+                hid.detach_media_image().await
+            } else {
+                hid.reconnect_usb().await
+            }
+        });
+        tokio::select! {
+            result = &mut change => panic!("returned before host configuration: {result:?}"),
+            () = until(&hid, || hid.status().pending_neutral && hid.status().active_job.is_some()) => {}
+        }
+        assert!(!sink.inner.handles_closed());
+        assert!(matches!(
+            hid.acquire_capture("two", 2).await,
+            Err(HardwareError::Conflict(_))
+        ));
+        sink.inner.set_disconnected(false);
+        tokio::time::timeout(Duration::from_secs(3), change)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(&sink.inner.reports()[before..], neutral().repeat(2));
+        assert!(!hid.status().pending_neutral);
+        assert_eq!(
+            gadget.attached_path().as_deref(),
+            (!detach).then_some(image)
+        );
+        assert!(
+            hid.send_key_event(1, generation, "KeyA", true, 0)
+                .await
+                .is_err()
+        );
+    }
+}
+
+#[tokio::test]
+async fn absent_host_leaves_release_pending_and_media_attached() {
+    let (hid, sink, gadget) = setup();
+    let image = Path::new("one.iso");
+    hid.attach_media_image(image).await.unwrap();
+    sink.set_disconnected(true);
+    let (result, detached) = tokio::time::timeout(
+        REOPEN_TIMEOUT + Duration::from_secs(2),
+        hid.reconnect_usb_checked(),
+    )
+    .await
+    .expect("USB reconnect did not finish with an absent host");
+    assert!(matches!(result, Err(HardwareError::HidDisconnected)));
+    assert!(!detached);
+    assert_eq!(gadget.attached_path().as_deref(), Some(image));
+    assert!(hid.status().pending_neutral);
+    assert!(hid.status().active_job.is_none());
+    assert!(matches!(
+        hid.acquire_capture("one", 1).await,
+        Err(HardwareError::PendingNeutral)
+    ));
+    sink.set_disconnected(false);
+    hid.acquire_capture("one", 1).await.unwrap();
+    assert!(!hid.status().pending_neutral);
 }
 
 #[tokio::test]

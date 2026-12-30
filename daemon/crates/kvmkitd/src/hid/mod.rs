@@ -10,7 +10,7 @@ pub mod mock;
 use std::{
     path::{Path, PathBuf},
     sync::{Arc, Mutex, MutexGuard},
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 use kvmkit_core::{
@@ -736,6 +736,28 @@ impl HidEngine {
         }
     }
 
+    // The nodes can reopen while the host is still enumerating, even with a
+    // stale "configured" UDC state. Only retry releases, under the USB gate.
+    async fn neutral_after_rebind(&self, deadline: Instant) -> Result<()> {
+        const RETRY: Duration = Duration::from_millis(50);
+        loop {
+            let left = deadline.saturating_duration_since(self.clock.now_monotonic());
+            if left.is_zero() {
+                self.state().pending_neutral = true;
+                return Err(HardwareError::HidDisconnected);
+            }
+            let result = self
+                .neutral_with_timeout(REPORT_TIMEOUT.min(left / 3))
+                .await;
+            if !matches!(result, Err(HardwareError::HidDisconnected)) || self.state().shutting_down
+            {
+                return result;
+            }
+            let left = deadline.saturating_duration_since(self.clock.now_monotonic());
+            tokio::time::sleep(RETRY.min(left)).await;
+        }
+    }
+
     /// Perform a USB gadget transition and report `(result, storage_detached)`.
     ///
     /// `storage_detached` is `true` only when the mass-storage function was confirmed
@@ -748,39 +770,29 @@ impl HidEngine {
         if let Err(err) = self.sink.close_handles().await {
             return (Err(err), !self.gadget.storage_attached());
         }
-        let result = match &action {
+        let mut result = match &action {
             UsbAction::Attach(path) => self.gadget.attach_readonly_image(path).await,
             UsbAction::Detach => self.gadget.detach_image().await,
             UsbAction::Reconnect => self.gadget.soft_reconnect().await,
         };
-        // GadgetManager rolls back failed attaches and reconnects itself. Also undo
-        // storage attachment if the new HID endpoints never become usable after bind.
-        let reopened = self.sink.reopen_handles(REOPEN_TIMEOUT).await;
-        if result.is_ok()
+        // Roll back a failure to reopen local nodes. A host that has not
+        // configured those endpoints yet must never cause a storage detach.
+        let mut deadline = self.clock.now_monotonic() + REOPEN_TIMEOUT;
+        let mut reopened = self.sink.reopen_handles(REOPEN_TIMEOUT).await;
+        let rollback = result.is_ok()
             && reopened.is_err()
-            && matches!(action, UsbAction::Attach(_) | UsbAction::Reconnect)
-        {
-            let rollback = self.gadget.detach_image().await;
-            if self.sink.reopen_handles(REOPEN_TIMEOUT).await.is_ok() {
-                // neutral records pending_neutral even if a write fails.
-                let _ = self.neutral().await;
-            } else {
-                self.state().pending_neutral = true;
-            }
-            let storage_detached = !self.gadget.storage_attached();
-            if let Err(err) = rollback {
-                return (Err(err), storage_detached);
-            }
-            return (reopened, storage_detached);
-        } else if reopened.is_err() {
-            self.state().pending_neutral = true;
-        } else if !matches!(action, UsbAction::Attach(_)) {
-            // A reopened descriptor alone does not prove the host accepts input.
-            let storage_detached = !self.gadget.storage_attached();
-            return (result.and(self.neutral().await), storage_detached);
+            && matches!(action, UsbAction::Attach(_) | UsbAction::Reconnect);
+        if rollback {
+            result = self.gadget.detach_image().await.and(reopened);
+            deadline = self.clock.now_monotonic() + REOPEN_TIMEOUT;
+            reopened = self.sink.reopen_handles(REOPEN_TIMEOUT).await;
         }
-        let storage_detached = !self.gadget.storage_attached();
-        (result.and(reopened), storage_detached)
+        if reopened.is_err() {
+            self.state().pending_neutral = true;
+        } else if rollback || !matches!(action, UsbAction::Attach(_)) {
+            reopened = self.neutral_after_rebind(deadline).await;
+        }
+        (result.and(reopened), !self.gadget.storage_attached())
     }
 
     pub async fn attach_media_image(&self, path: &Path) -> Result<()> {
