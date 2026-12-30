@@ -217,6 +217,16 @@ mod imp {
             buf: MppBuffer,
             caller: *const libc::c_char,
         ) -> *mut c_void;
+        fn mpp_buffer_sync_begin_f(
+            buf: MppBuffer,
+            read_only: i32,
+            caller: *const libc::c_char,
+        ) -> c_int;
+        fn mpp_buffer_sync_end_f(
+            buf: MppBuffer,
+            read_only: i32,
+            caller: *const libc::c_char,
+        ) -> c_int;
         fn mpp_buffer_put_with_caller(buf: MppBuffer, caller: *const libc::c_char) -> c_int;
 
         fn mpp_enc_cfg_init(cfg: *mut MppEncCfg) -> c_int;
@@ -595,19 +605,36 @@ mod imp {
                 )));
             }
 
-            let pack_res = unsafe {
-                let dst = mpp_buffer_get_ptr_with_caller(buf, tag.as_ptr()).cast::<u8>();
+            // The DMA heap can fall back to cached memory. Pair every successful
+            // CPU write begin with an end, even when packing fails. MPP skips
+            // the cache operations on uncached heaps.
+            let res = (|| {
+                // SAFETY: buf is live and exclusively held until the put below.
+                let dst = unsafe { mpp_buffer_get_ptr_with_caller(buf, tag.as_ptr()) }.cast::<u8>();
                 if dst.is_null() {
-                    Err(HardwareError::Io(
+                    return Err(HardwareError::Io(
                         "mpp_buffer_get_ptr_with_caller returned null".to_string(),
-                    ))
-                } else {
-                    let dst_slice = std::slice::from_raw_parts_mut(dst, aligned_size);
-                    pack_nv12_for_mpp(nv12, width, height, dst_slice).map(|_| ())
+                    ));
                 }
-            };
-            let res =
-                pack_res.and_then(|()| self.encode_buffer(buf, width, height, pts_us, force_idr));
+                let rc = unsafe { mpp_buffer_sync_begin_f(buf, 0, tag.as_ptr()) };
+                if rc != 0 {
+                    return Err(HardwareError::Io(format!(
+                        "mpp_buffer_sync_begin failed: {rc}"
+                    )));
+                }
+                // SAFETY: The CPU owns the requested extent for the duration of this copy.
+                let packed = pack_nv12_for_mpp(nv12, width, height, unsafe {
+                    std::slice::from_raw_parts_mut(dst, aligned_size)
+                });
+                let rc = unsafe { mpp_buffer_sync_end_f(buf, 0, tag.as_ptr()) };
+                packed?;
+                if rc != 0 {
+                    return Err(HardwareError::Io(format!(
+                        "mpp_buffer_sync_end failed: {rc}"
+                    )));
+                }
+                self.encode_buffer(buf, width, height, pts_us, force_idr)
+            })();
             unsafe {
                 mpp_buffer_put_with_caller(buf, tag.as_ptr());
             }

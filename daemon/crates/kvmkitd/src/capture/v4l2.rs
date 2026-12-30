@@ -1822,40 +1822,6 @@ mod linux_capture {
         }
     }
 
-    #[test]
-    fn pacing_tracks_source_cadence_despite_dequeue_jitter() {
-        let start = Instant::now();
-        for cap in [1, 24, 30, 50, 59, 60] {
-            let mut pacer = FramePacer::default();
-            let accepted = (0..600)
-                .filter(|i| {
-                    let jitter = [0, 900, 200, 1_300][i % 4];
-                    let now = start + Duration::from_micros(*i as u64 * 1_000_000 / 60 + jitter);
-                    pacer.accept(now, 60, cap, false)
-                })
-                .count();
-            assert_eq!(accepted, usize::from(cap) * 10, "cap {cap}");
-        }
-    }
-
-    #[test]
-    fn pacing_restarts_on_idr_cap_change_and_stall() {
-        let start = Instant::now();
-        let mut pacer = FramePacer::default();
-        let mut accept =
-            |ms, cap, idr| pacer.accept(start + Duration::from_millis(ms), 60, cap, idr);
-        assert!(accept(0, 10, false));
-        assert!(!accept(17, 10, false));
-        assert!(accept(33, 10, true));
-        assert!(!accept(100, 10, false));
-        assert!(accept(117, 30, false));
-        assert!(!accept(133, 30, false));
-        assert!(accept(150, 60, false));
-        assert!(accept(167, 30, false));
-        assert!(accept(900, 30, false));
-        assert!(!accept(917, 30, false));
-    }
-
     fn stream_while_subscribed(inner: &V4l2Inner, cancel: &CancellationToken) {
         let _guard = StreamDeviceGuard {
             guard: Some(inner.device_lock.lock().expect("v4l2 device lock poisoned")),
@@ -2168,6 +2134,40 @@ mod linux_capture {
             st.edid_mode = mode.to_string();
             Ok(())
         }
+    }
+
+    #[test]
+    fn pacing_tracks_source_cadence_despite_dequeue_jitter() {
+        let start = Instant::now();
+        for cap in [1, 24, 30, 50, 59, 60] {
+            let mut pacer = FramePacer::default();
+            let accepted = (0..600)
+                .filter(|i| {
+                    let jitter = [0, 900, 200, 1_300][i % 4];
+                    let now = start + Duration::from_micros(*i as u64 * 1_000_000 / 60 + jitter);
+                    pacer.accept(now, 60, cap, false)
+                })
+                .count();
+            assert_eq!(accepted, usize::from(cap) * 10, "cap {cap}");
+        }
+    }
+
+    #[test]
+    fn pacing_restarts_on_idr_cap_change_and_stall() {
+        let start = Instant::now();
+        let mut pacer = FramePacer::default();
+        let mut accept =
+            |ms, cap, idr| pacer.accept(start + Duration::from_millis(ms), 60, cap, idr);
+        assert!(accept(0, 10, false));
+        assert!(!accept(17, 10, false));
+        assert!(accept(33, 10, true));
+        assert!(!accept(100, 10, false));
+        assert!(accept(117, 30, false));
+        assert!(!accept(133, 30, false));
+        assert!(accept(150, 60, false));
+        assert!(accept(167, 30, false));
+        assert!(accept(900, 30, false));
+        assert!(!accept(917, 30, false));
     }
 }
 

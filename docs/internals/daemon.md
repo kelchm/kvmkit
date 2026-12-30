@@ -17,6 +17,10 @@ The `daemon/` Cargo workspace implements `kvmkit-core`, `kvmkitd`, and `kvmkitct
 
 ## Decisions
 
+**Frame pacing.** At the source rate, V4L2 paces capture. For a lower `max_fps`, `FramePacer` selects frames against successive deadlines so small variations in dequeue time do not accumulate. A forced keyframe starts a new schedule.
+
+**Encoder buffer ownership.** `RkmppEncoder` uses an internal MPP group limited to four input buffers. MPP recycles each buffer once all references are released. The CPU writes both active planes and clears only padding before submission. After the encoder finishes borrowing the captured NV12 frame, `SnapshotCache` takes ownership of it without another full-frame copy.
+
 **Bearer precedence over browser cookies.** When both `Authorization: Bearer` and `kvmkit_session` arrive on a request, Bearer authentication is evaluated exclusively and cookie auth is ignored (including on `POST /api/auth/logout`) so API automation never collides with browser CSRF checks.
 
 **No daemon-side remote media fetch.** `kvmkitd` exposes `POST /api/media/upload` (serialized single transfer, free-space floor enforced on streamed bytes, `O_NOFOLLOW` regular-file validation, cancelable on principal revocation) and omits remote URL pulling so UID `kvmkit` never initiates outbound network or DNS traffic.
@@ -29,6 +33,8 @@ The `daemon/` Cargo workspace implements `kvmkit-core`, `kvmkitd`, and `kvmkitct
 
 ## Known limits
 
-- Linux V4L2 MMAP capture (`capture::v4l2`), Rockchip MPP FFI (`capture::rkmpp`), `SO_PEERCRED`, and systemd FD 3 socket activation are compiled or unit-tested statically (`[static]`) and remain unverified on physical GL-RM1PE hardware (`[hardware]`).
+- A GL-RM1PE trial sustained 1080p60 V4L2 MMAP capture and Rockchip MPP encoding over the direct video WebSocket (`[hardware]`). It required selecting the LT6911C subdevice, granting the daemon access to the MPP device and setting 1080p60 timings explicitly. This test did not isolate `SO_PEERCRED` or systemd FD 3 activation.
+- Changing `max_fps` during a stream adjusts frame selection. MPP keeps the rate control and GOP length set when the stream opened, so lowering the cap can reduce bitrate and extend the time between periodic keyframes.
+- If capture or encoding fails after consuming a keyframe request, the viewer may need to request another keyframe or wait for the next GOP.
 - Linux hardware HDMI audio (`capture::alsa`) currently reports `has_audio() == false` until ALSA PCM→Opus encoding is wired and tested on target hardware (mock mode streams silent Opus DTX frames over WebRTC).
 - `h264_mock` and `SoftwareIpcmEncoder` emit `I_PCM` macroblocks for deterministic zero-dependency decoding; frame size scales linearly with resolution and hardware appliances use `--features rkmpp`.
