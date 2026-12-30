@@ -81,6 +81,7 @@ A Linux `gpio-leds` node for the board's status LED is intentionally omitted fro
 ## Known limits
 
 - `[hardware]` One GL-RM1PE entered both physical recovery modes and booted a one-shot trial staged by `install-gl-rm1pe.sh --trial-recovery-only`. The trial used HS200 eMMC and verified rootfs B with `dm-verity`. See [direct video verification](daemon.md#known-limits) for the capture test conditions. Full USB HID operation, watchdog reset, primary-slot promotion and restoration from backup remain unverified.
+- Once locked, the GL-RM1PE relies on the LT6911C interrupt to detect signal loss or a mode change. A missed interrupt can leave the previous status visible until the next edge.
 - On the trial unit, USB loader reads returned `0xCC` filler starting 32 MiB into the disk. The full backup used stock Linux. Verify the backup against the device before staging a trial.
 - Unsigned stock U-Boot cannot defend against physical flash replacement or root-level eMMC writes; `dm-verity` and signed Rugix bundles protect against update-channel tampering, unprivileged daemon persistence, and storage corruption.
 - Default images ship without baked CMS trust anchors (`kvmkit.appliance.rugixRootCerts = []`), so `rugix-ctrl` fails closed on updates unless an operator configures trusted root certificates or supplies an explicit `--bundle-hash`.
