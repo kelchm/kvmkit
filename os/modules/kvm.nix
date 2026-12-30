@@ -413,7 +413,7 @@ in
       SUBSYSTEM=="hidg", KERNEL=="hidg*", OWNER="kvmkit", GROUP="kvmkit", MODE="0660"
       SUBSYSTEM=="video4linux", GROUP="video", MODE="0660"
       SUBSYSTEM=="media", GROUP="video", MODE="0660"
-      SUBSYSTEM=="misc", KERNEL=="mpp_service", GROUP="video", MODE="0660"
+      SUBSYSTEM=="misc|mpp_class", KERNEL=="mpp_service", GROUP="video", MODE="0660"
       SUBSYSTEM=="misc", KERNEL=="rga", GROUP="video", MODE="0660"
       SUBSYSTEM=="dma_heap", GROUP="video", MODE="0660"
     '';
