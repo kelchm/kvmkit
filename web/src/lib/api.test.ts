@@ -30,6 +30,9 @@ it('marks every fetch mutation and keeps credentials on origin', async () => {
   for (const [path, opts] of fetch.mock.calls) {
     expect(path).toMatch(/^\/api\//)
     expect(opts.credentials).toBe('same-origin')
+    expect(opts.mode).toBe('same-origin')
+    expect(opts.redirect).toBe('error')
+    expect(opts.referrerPolicy).toBe('strict-origin')
     expect(opts.method).toMatch(/^(POST|DELETE|PATCH)$/)
     expect(new Headers(opts.headers).get('X-KVMKit-Request')).toBe('1')
   }

@@ -106,6 +106,23 @@ async function watchBrowser(page: Page, expectedRejection = false) {
   return errors
 }
 
+test('same-origin sign-in and sign-out', { tag: '@auth' }, async ({ page, daemon }) => {
+  await page.goto(daemon.url + '/?view=console')
+  const password = page.getByLabel('Password')
+  await password.fill(daemon.password)
+  const login = page.waitForResponse((r) => r.url().endsWith('/auth/login'))
+  await page.getByRole('button', { name: 'Sign in' }).click()
+  const response = await login
+  expect(response.status()).toBe(200)
+  expect(await response.request().headerValue('origin')).toBe(daemon.url)
+  expect(await response.request().headerValue('referer')).toBe(daemon.url + '/')
+  await page.locator('#systemBtn').click()
+  const logout = page.waitForResponse((r) => r.url().endsWith('/auth/logout'))
+  await page.getByRole('button', { name: 'Sign out' }).click()
+  expect((await logout).status()).toBe(204)
+  await expect(password).toBeVisible()
+})
+
 test('rejected password', async ({ page, daemon }) => {
   const errors = await watchBrowser(page, true)
   await page.goto(daemon.url)

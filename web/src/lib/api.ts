@@ -65,6 +65,9 @@ async function request<T>(
     credentials: 'same-origin',
     mode: 'same-origin',
     redirect: 'error',
+    // WebKit sends Origin: null on same-origin mutations under no-referrer.
+    // Send only the origin, never the console path or query string.
+    referrerPolicy: method === 'GET' ? 'no-referrer' : 'strict-origin',
     body: JSON.stringify(body),
     signal,
   })
