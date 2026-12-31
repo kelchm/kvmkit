@@ -23,7 +23,7 @@ The following credits and commit IDs come from the patch headers. Both checked-i
 
 ### Adapted third-party files
 
-Any file that adapts code from another permissively licensed project (MIT, Apache 2.0, or BSD) or bundles a font (SIL Open Font License 1.1) must record its source, copyright lines, and licence text here and in `REUSE.toml`.
+For adapted code (MIT, Apache 2.0 or BSD) or bundled fonts (SIL Open Font License 1.1), record the source and copyright notices in this guide and link to the full licence text in [`LICENSES/`](../../LICENSES/). Add matching SPDX annotations for the affected files in [`REUSE.toml`](../../REUSE.toml).
 
 ## Known limits
 
