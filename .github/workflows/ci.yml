@@ -193,3 +193,17 @@ jobs:
 
       - name: Evaluate flake outputs
         run: nix flake show --all-systems
+
+      - name: Evaluate a downstream GL-RM1PE image
+        run: |
+          upstream=$PWD
+          work=$(mktemp -d)
+          trap 'rm -rf "$work"' EXIT
+          ssh-keygen -q -t ed25519 -N '' -C template-test -f "$work/key"
+          mkdir "$work/site"
+          cd "$work/site"
+          nix flake init --template "$upstream#gl-rm1pe"
+          cp ../key.pub operator.pub
+          custom=$(nix eval --raw --override-input kvmkit "$upstream" .#packages.aarch64-linux.image.drvPath)
+          default=$(nix eval --raw "$upstream#packages.aarch64-linux.gl-rm1pe-image.drvPath")
+          test "$custom" != "$default"

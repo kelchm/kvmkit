@@ -1,16 +1,18 @@
 # kvmkit
 
-An immutable, `dm-verity`-verified A/B operating system, Rust KVM daemon, and web console for ARM64 and x86_64 IP-KVM appliances.
+Turn a GL.iNet Comet PoE (GL-RM1PE) into a self-hosted IP-KVM. The web console streams HDMI video, sends keyboard and pointer input, mounts read-only virtual media and operates downstream switches through keyboard shortcuts. The appliance runs a Rust daemon on a NixOS image with a read-only, `dm-verity`-verified root filesystem.
 
-`kvmkit` splits an IP-KVM cleanly into two halves: a small Rust KVM daemon (`kvmkitd` + `kvmkitctl`) that owns video capture, encoding, USB HID/read-only virtual media, audio, and KVM switch hotkeys, and an immutable NixOS appliance image with `dm-verity` root verification and `rugix-ctrl` A/B updates that owns networking, firewalling, SSH, VPN overlays, TLS certificates, and updates.
+## Try it
 
-## Where it stands
+- **Build for your board.** [Build a GL-RM1PE image](docs/guide/how-to/build-gl-rm1pe.md) with your own SSH public key, network settings and optional services. Keep the site configuration in a separate flake.
+- **Work on the console.** See [Contributing](CONTRIBUTING.md) and the [web console guide](docs/internals/web-console.md).
+- **Review the boot path.** Read the [board and recovery contract](docs/internals/boot-rm1pe.md) before writing any storage. The build produces two matched files. They are not a whole-disk image.
 
-`kvmkit` v1 is implemented across the daemon (`kvmkitd` + `kvmkitctl`), Svelte 5 web console, NixOS immutable `dm-verity` / `rugix-ctrl` OS base, and Rockchip RV1126B-P / GL-RM1PE platform, FIT, and `rm1pe-bootctl` stack. Static checks, Rust unit/integration suites, Playwright console tests, and `aarch64-linux` QEMU `dm-verity` / A/B commit / corruption-panic / degraded-`/persist` VM runs pass.
+## Hardware support
 
-A physical GL-RM1PE booted the one-shot `recovery` slot under stock U-Boot with a verified root filesystem. The GL-RM1PE image includes automatic HDMI timing detection and device selection. See [board verification limits](docs/internals/boot-rm1pe.md#known-limits) and [capture test conditions](docs/internals/daemon.md#known-limits).
+GL.iNet Comet PoE (GL-RM1PE, Rockchip RV1126B-P) is the first hardware target. One unit completed a recovery trial, primary installation and normal reboots with a committed, verified root filesystem. On that unit we tested automatic HDMI detection, [direct video capture](docs/internals/daemon.md#known-limits), USB input, read-only virtual media and a downstream hotkey switch.
 
-First target hardware: **GL.iNet Comet PoE (GL-RM1PE, Rockchip RV1126B-P)**, with multi-board abstractions designed from day one for additional 64-bit boards.
+This is a pre-release project. A full restore from backup and an in-service A/B update with physical power loss still need hardware verification. See [board verification limits](docs/internals/boot-rm1pe.md#known-limits). Other hardware has no supported installation procedure here.
 
 ## Layout
 

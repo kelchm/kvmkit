@@ -6,6 +6,8 @@ The `platforms/rockchip-rv1126b/` tree, `boards/gl-rm1pe/` board definition, and
 
 GL-RM1PE keeps stock vendor U-Boot and the stock eMMC GPT layout untouched. Each OS build produces an `aarch64-linux` kernel `Image`, a compiled `rv1126bp-gl-rm1pe.dtb`, a deterministic `dm-verity`-protected EROFS `/nix/store` image (`<= 512 MiB`), and a minimal Zstd initramfs with baked `dm-verity` metadata, then packages the kernel, DTB, initramfs, and a Rockchip `RSCE` `resource.img` into a single external-data FIT image (`<= 32 MiB`) for the `boot` and `recovery` partitions.
 
+The [image build guide](../guide/how-to/build-gl-rm1pe.md) covers downstream configuration and provisioning the first SSH public key. The generic package has no built-in operator key.
+
 ### Stock GPT layout
 
 | Partition | Start LBA | Size | `kvmkit` role |
@@ -86,7 +88,7 @@ A Linux `gpio-leds` node for the board's status LED is intentionally omitted fro
 
 ## Known limits
 
-- `[hardware]` One GL-RM1PE entered both physical recovery modes and booted a one-shot trial staged by `install-gl-rm1pe.sh --trial-recovery-only`. The trial used HS200 eMMC and verified rootfs B with `dm-verity`. See [direct video verification](daemon.md#known-limits) for the capture test conditions. A Linux target received keyboard and both pointer reports and mounted a staged ISO read-only. Firmware setup screens, watchdog reset, primary-slot promotion and restoration from backup remain unverified.
+- `[hardware]` One GL-RM1PE entered both physical recovery modes and booted a one-shot trial staged by `install-gl-rm1pe.sh --trial-recovery-only`. The trial used HS200 eMMC and verified rootfs B with `dm-verity`. See [direct video verification](daemon.md#known-limits) for the capture test conditions. A Linux target received keyboard and both pointer reports and mounted a staged ISO read-only. After explicit promotion, both FITs matched the verified trial. The board rebooted normally with rootfs B committed. This first installation did not populate the other half with a second kvmkit system. Firmware setup screens, watchdog reset, a later A/B update and restoration from backup remain unverified on hardware.
 - Once locked, the GL-RM1PE relies on the LT6911C interrupt to detect signal loss or a mode change. A missed interrupt can leave the previous status visible until the next edge.
 - On the trial unit, USB loader reads returned `0xCC` filler starting 32 MiB into the disk. The full backup used stock Linux. Verify the backup against the device before staging a trial.
 - Unsigned stock U-Boot cannot defend against physical flash replacement or root-level eMMC writes; `dm-verity` and signed Rugix bundles protect against update-channel tampering, unprivileged daemon persistence, and storage corruption.

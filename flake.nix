@@ -11,10 +11,20 @@
       devSystems = [ "aarch64-darwin" "aarch64-linux" "x86_64-linux" ];
       forAllSystems = lib.genAttrs devSystems;
       mkAppliance = import ./os/image/mk-appliance.nix { inherit nixpkgs; };
+      mkGlRm1pe = import ./os/image/mk-gl-rm1pe.nix {
+        inherit nixpkgs mkAppliance;
+        packages = self.packages.aarch64-linux;
+      };
+      glRm1pe = mkGlRm1pe { };
     in
     {
       lib = {
-        inherit mkAppliance;
+        inherit mkAppliance mkGlRm1pe;
+      };
+
+      templates.gl-rm1pe = {
+        path = ./examples/gl-rm1pe;
+        description = "Customize a GL-RM1PE image with a NixOS module";
       };
 
       nixosModules = {
@@ -42,50 +52,19 @@
             let
               rockchip-mpp = pkgs.callPackage ./platforms/rockchip-rv1126b/rockchip-mpp.nix { };
               rv1126b-kernel = pkgs.callPackage ./platforms/rockchip-rv1126b/kernel.nix { };
-              mkRockchipFit = pkgs.callPackage ./platforms/rockchip-rv1126b/fit.nix { };
               kvmkit-daemon-rkmpp = pkgs.callPackage ./os/packages/daemon.nix {
                 kvmkitWeb = kvmkit-web;
                 enableRkmpp = true;
                 rockchipMpp = rockchip-mpp;
               };
-              kernelImage = "${rv1126b-kernel}/Image";
-              boardDtb = "${rv1126b-kernel}/dtbs/rockchip/rv1126bp-gl-rm1pe.dtb";
-              glRm1peAppliance = mkAppliance {
-                inherit system;
-                boardId = "gl-rm1pe";
-                rootfsDev = "PARTLABEL=rootfs";
-                persistDev = "PARTLABEL=userdata";
-                failPanic = true;
-                fitKernel = kernelImage;
-                fitDtb = boardDtb;
-                boardModules = [
-                  ./boards/gl-rm1pe/board.nix
-                  ({ ... }: {
-                    kvmkit.glRm1pe.bootctlPackage = rm1pe-bootctl;
-                    services.kvmkit.package = kvmkit-daemon-rkmpp;
-                  })
-                ];
-              };
-              gl-rm1pe-fit = mkRockchipFit {
-                name = "gl-rm1pe-fit";
-                inherit kernelImage;
-                dtb = boardDtb;
-                initramfs = "${glRm1peAppliance.initramfs}/initramfs.cpio.zst";
-              };
-              gl-rm1pe-bundle = glRm1peAppliance.mkBundle {
-                fitImage = "${gl-rm1pe-fit}/boot.img";
-                version = "0.1.0";
-              };
             in
             {
-              inherit
-                rockchip-mpp
-                rv1126b-kernel
-                kvmkit-daemon-rkmpp
-                gl-rm1pe-fit
-                gl-rm1pe-bundle;
-              gl-rm1pe-rootfs = glRm1peAppliance.rootfsImage;
-              gl-rm1pe-initramfs = glRm1peAppliance.initramfs;
+              inherit rockchip-mpp rv1126b-kernel kvmkit-daemon-rkmpp;
+              gl-rm1pe-fit = glRm1pe.fit;
+              gl-rm1pe-initramfs = glRm1pe.initramfs;
+              gl-rm1pe-rootfs = glRm1pe.rootfsImage;
+              gl-rm1pe-bundle = glRm1pe.mkBundle { };
+              gl-rm1pe-image = glRm1pe.image;
             }
           );
         in
@@ -272,23 +251,7 @@
           glRm1peFitVerify =
             let
               armPkgs = self.packages.${system};
-              glRm1peEval = mkAppliance {
-                inherit system;
-                boardId = "gl-rm1pe";
-                rootfsDev = "PARTLABEL=rootfs";
-                persistDev = "PARTLABEL=userdata";
-                failPanic = true;
-                fitKernel = "${armPkgs.rv1126b-kernel}/Image";
-                fitDtb = "${armPkgs.rv1126b-kernel}/dtbs/rockchip/rv1126bp-gl-rm1pe.dtb";
-                boardModules = [
-                  ./boards/gl-rm1pe/board.nix
-                  ({ ... }: {
-                    kvmkit.glRm1pe.bootctlPackage = armPkgs.rm1pe-bootctl;
-                    services.kvmkit.package = armPkgs.kvmkit-daemon-rkmpp;
-                  })
-                ];
-              };
-              cfg = glRm1peEval.config;
+              cfg = glRm1pe.config;
               generatedSystemToml = cfg.environment.etc."rugix/system.toml".source;
               generatedCtrlToml = cfg.environment.etc."rugix/ctrl.toml".source;
               generatedFloorToml = cfg.environment.etc."rugix/components/kvmkit-floor.toml".source;
@@ -325,6 +288,10 @@
               ];
             } ''
               set -euo pipefail
+
+              (cd ${armPkgs.gl-rm1pe-image} && sha256sum -c SHA256SUMS)
+              cmp ${armPkgs.gl-rm1pe-image}/boot.img ${armPkgs.gl-rm1pe-fit}/boot.img
+              cmp ${armPkgs.gl-rm1pe-image}/rootfs.verity.img ${armPkgs.gl-rm1pe-rootfs}/rootfs.verity.img
 
               # 1. Confirm kvmkitd --features rkmpp dynamically linked against real librockchip_mpp.so.
               readelf -d ${armPkgs.kvmkit-daemon-rkmpp}/bin/kvmkitd | grep -Fq "librockchip_mpp.so"
