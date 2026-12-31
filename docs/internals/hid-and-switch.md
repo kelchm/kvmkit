@@ -6,18 +6,22 @@
 
 ### Generation-tracked HID ownership (`HidEngine`)
 
-Every interactive control WebSocket lease, special-key chord, paste job, BIOS POST key-hold job, switch hotkey sequence, media attach/detach, USB soft-reconnect, and `kvmkitctl` command goes through `HidEngine`:
+The CLI and web console share the same input state.
 
-- **Monotonic `owner_gen`:** Calling `acquire_capture` rejects with `Conflict` if an exclusive job is running; otherwise it advances `owner_gen`, writes neutral all-zero keyboard, absolute mouse, and relative mouse reports before granting the lease, and returns the new generation. Late keyboard/mouse frames or disconnect cleanups carrying an older generation are ignored without disturbing the new owner.
-- **Deterministic release transitions:** Browser blur (`ReleaseAll`), WebSocket disconnect, principal revocation (`release_for_principal`), explicit `POST /api/hid/release`, job completion/cancellation, and switch/gadget transitions all advance `owner_gen`, clear held keys/modifiers, and write neutral reports. `shutdown_bounded` runs a bounded 500 ms best-effort neutral release during `SIGTERM`.
-- **`PendingNeutral` recovery:** If delivering a neutral report fails due to a temporary USB stall or host disconnect, `HidEngine` sets `pending_neutral = true`. Subsequent non-release input attempts retry neutral keyboard and mouse reports first and remain rejected with `PendingNeutral` until neutral delivery succeeds, allowing recovery from transient stalls without requiring a physical cable replug.
-- **Mutually exclusive jobs:** `Paste` (max 16 KiB UTF-8, paced via `ascii_char_to_hid`, never logging text content), `BiosHold` (reasserting 400 ms down / 100 ms up for 1–120 s across target USB re-enumeration), `Switch`, and `UsbReconnect` occupy one exclusive job slot; conflicting requests receive `409 Conflict`.
+- **Capture ownership** advances with the monotonic `owner_gen`. An exclusive job blocks `acquire_capture` with `Conflict`. Otherwise the engine advances the generation and releases the keyboard and relative mouse before granting the lease. If an absolute mouse release is pending, it uses the last coordinates so releasing buttons does not move the pointer. Late input and disconnect cleanup from an older generation leave the new owner undisturbed.
+- **Release triggers** include browser blur (`ReleaseAll`), WebSocket disconnect, principal revocation, explicit `POST /api/hid/release`, job completion or cancellation, and switch or gadget transitions. On `SIGTERM`, `shutdown_bounded` has 500 ms for a best-effort final release.
+- **A failed release** sets `pending_neutral`. Later input retries the release first and is rejected with `PendingNeutral` until it succeeds.
+- **Exclusive jobs** share one slot. These include `Paste` (up to 16 KiB, paced via `ascii_char_to_hid` without logging text), `BiosHold` (400 ms down and 100 ms up for 1–120 s across USB re-enumeration), `Switch` and `UsbReconnect`. Conflicting requests receive `409 Conflict`.
 
 ### Raw nonblocking Linux HID and pure-HID gadget (`linux_hidg`, `linux_gadget`)
 
 On Linux, `LinuxHidSink` opens `/dev/hidg0..2` with `O_WRONLY | O_CLOEXEC | O_NONBLOCK | O_NOFOLLOW` and runs raw `libc::write` + `libc::poll` loops inside `spawn_blocking` under bounded per-report (250 ms) and cumulative deadlines. `EAGAIN` timeouts increment `write_stalls_total`; `ESHUTDOWN` / `ENODEV` / `EPIPE` closes the cached descriptor cleanly without spinning.
 
-`LinuxGadgetManager` defaults to pure HID (`00/00/00`) with `mass_storage.0` unlinked. When attaching a validated regular `.iso`/`.img` file, it opens the file with `O_NOFOLLOW | O_NONBLOCK` and passes `/proc/self/fd/<fd>` to `functions/mass_storage.0/lun.0/file` while leaving `lun.0/ro` untouched (locked to `1` and owned `root:root` by the boot-time gadget unit). Before unbinding `UDC`, `HidEngine` delivers neutral reports and closes `/dev/hidgN` handles; on any partial attach or UDC rebind error, `LinuxGadgetManager` unlinks `mass_storage.0`, clears `lun.0/file`, and rebinds pure HID before `HidEngine` reopens `/dev/hidgN`.
+`LinuxGadgetManager` defaults to pure HID (`00/00/00`) with `mass_storage.0` unlinked. When attaching a validated regular `.iso`/`.img` file, it opens the file with `O_NOFOLLOW | O_NONBLOCK` and passes `/proc/self/fd/<fd>` to `functions/mass_storage.0/lun.0/file` while leaving `lun.0/ro` untouched (locked to `1` and owned `root:root` by the boot-time gadget unit).
+
+Before unbinding `UDC`, `HidEngine` attempts a neutral release and closes the HID handles. If an attach or reconnect fails during rebind, the gadget manager attempts to unlink storage, clear the backing file and restore pure HID. If the local HID nodes fail to reopen after a successful attach or reconnect, the engine also attempts to detach storage.
+
+After reconnect, detach or a rollback following a failed reopen, `neutral_after_rebind` always attempts a release when the nodes reopen, unless shutdown takes over. It retries only on `HidDisconnected`. Reopening and waiting for the host share a two-second window. The final attempt retains the normal 250 ms deadline per report. The coordinator holds the USB job throughout. A failed release keeps input blocked until a release succeeds. The media manager continues tracking any image still attached.
 
 ### Honest switch state (`SwitchCoordinator`)
 
@@ -35,5 +39,7 @@ On Linux, `LinuxHidSink` opens `/dev/hidg0..2` with `O_WRONLY | O_CLOEXEC | O_NO
 
 ## Known limits
 
-- Raw Linux `/dev/hidgN` writes, configfs UDC rebinding, and `udev` node recreation are verified in Linux container tests against synthetic files and FIFOs (`[static]` / container) and remain unverified on physical GL-RM1PE USB OTG hardware (`[hardware]`).
+- `[hardware]` On one GL-RM1PE recovery trial, the HID nodes reopened and the UDC still showed `configured` about 450 ms before the Linux host completed enumeration. With the updated daemon running from RAM, ten reconnects took 674–752 ms each over HTTP. The target received keyboard, absolute mouse and relative mouse events after every cycle. Physical USB disconnect and recovery, read-only ISO reconnect and return to pure HID also passed. This test used a staged ISO and did not exercise firmware setup screens or persistent uploads.
+- Status requests that read media state can wait for the current USB transition to complete. If the target stops polling a previously queued release, a repeated write can time out and leave a release pending.
+- A successful HID write queues a report at the USB endpoint. The daemon cannot confirm that the target application consumed it.
 - External hotkey KVM switches provide no port readback; when switching to the already-active port, `SwitchCoordinator` reports `no_transition_observed` rather than claiming confirmed port truth.
