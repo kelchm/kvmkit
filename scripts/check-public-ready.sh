@@ -67,8 +67,10 @@ for d in daemon web os docs scripts; do
   [ -d "$d" ] && mit_dirs+=("$d/")
 done
 if [ "${#mit_dirs[@]}" -gt 0 ]; then
+  # REUSE-IgnoreStart
   check_pattern "gpl-in-mit-dir" 'SPDX-License-Identifier:[[:space:]]*GPL-' \
     -- "${mit_dirs[@]}" ':!scripts/check-public-ready.sh'
+  # REUSE-IgnoreEnd
   check_pattern "polyform-reference" 'PolyForm-Shield|PolyForm Shield' \
     -- "${mit_dirs[@]}" ':!scripts/check-public-ready.sh'
 fi

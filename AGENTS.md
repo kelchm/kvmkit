@@ -16,7 +16,7 @@ Read the matching skill under `.agents/skills/` before starting work in its area
 Treat this repository as public-ready even while it is private on GitHub.
 
 - **No private environment data:** Never commit real homelab hostnames, private LAN or tailnet IPs, MAC addresses, real rack/port labels, credentials, personal machine names, local user paths (`/Users/...`, `/home/...`), or private operational notes into code, comments, fixtures, docs, commits, issues, or PRs. All test fixtures and UI port names are invented.
-- **Clean-room MIT boundary:** `daemon/`, `web/`, `os/`, `docs/`, and `scripts/` are strictly MIT-licensed and written clean-room. Never copy or port code from GPL-only KVM userspace projects (`skvmd`, PiKVM) or non-OSI/source-available projects (`Rackside-RM10`, PolyForm Shield). Linux kernel patches live only under `platforms/*/patches/**` (`GPL-2.0-only`), and Linux device trees live only under `boards/*/dts/**` (`GPL-2.0-or-later OR MIT`), tracked in [`REUSE.toml`](REUSE.toml) and [`LICENSES/README.md`](LICENSES/README.md).
+- **Clean-room MIT boundary:** `daemon/`, `web/`, `os/`, `docs/`, and `scripts/` are strictly MIT-licensed and written clean-room. Never copy or port code from GPL-only KVM userspace projects (`skvmd`, PiKVM) or non-OSI/source-available projects (`Rackside-RM10`, PolyForm Shield). Linux kernel patches live only under `platforms/*/patches/**` (`GPL-2.0-only`), and Linux device trees live only under `boards/*/dts/**` (`GPL-2.0-or-later OR MIT`), tracked in [`REUSE.toml`](REUSE.toml) and [`docs/internals/licensing.md`](docs/internals/licensing.md).
 
 ## Hardware and boot safety
 

@@ -5,10 +5,34 @@ path = "**"
 SPDX-FileCopyrightText = "2026 Matthew Kelch"
 SPDX-License-Identifier = "MIT"
 
+# Override in every patch entry so diff context cannot supply the patch's licence or copyright.
 [[annotations]]
 path = "platforms/*/patches/**"
 precedence = "override"
+SPDX-License-Identifier = "GPL-2.0-only"
+
+[[annotations]]
+path = [
+    "platforms/rockchip-rv1126b/patches/0001-media-lt6911c-port-dv-timings-to-pad-ops-and-version-sysfs.patch",
+    "platforms/rockchip-rv1126b/patches/0002-media-rkcif-guard-null-format-in-queue-setup.patch",
+    "platforms/rockchip-rv1126b/patches/0005-media-lt6911c-measure-hdmi-timings-and-report-signal-loss.patch",
+]
+precedence = "override"
 SPDX-FileCopyrightText = "2026 Matthew Kelch"
+SPDX-License-Identifier = "GPL-2.0-only"
+
+[[annotations]]
+path = "platforms/rockchip-rv1126b/patches/0003-media-rkcif-vicap-buffer-init-fix.patch"
+precedence = "override"
+SPDX-FileContributor = "Zefa Chen"
+SPDX-FileCopyrightText = "NOASSERTION"
+SPDX-License-Identifier = "GPL-2.0-only"
+
+[[annotations]]
+path = "platforms/rockchip-rv1126b/patches/0004-usb-gadget-f_hid-fix-get-report-reply-buffer-on-disable.patch"
+precedence = "override"
+SPDX-FileContributor = "Keisuke Tsukuda"
+SPDX-FileCopyrightText = "NOASSERTION"
 SPDX-License-Identifier = "GPL-2.0-only"
 
 [[annotations]]
