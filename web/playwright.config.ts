@@ -18,6 +18,7 @@ export default defineConfig({
       testMatch: 'system.spec.ts',
       use: { ...use, browserName: 'webkit' as const },
     })),
+    { name: 'webkit-video', grep: /@video/, use: { ...sizes[2].use, browserName: 'webkit' } },
     { name: 'webkit', grep: /@auth/, use: { browserName: 'webkit' } },
   ],
 })

@@ -13,11 +13,11 @@ function wsUrl(path: string): string {
 export function directVideo(
   canvas: HTMLCanvasElement,
   stats: (value: StreamStats) => void,
-  fallback: () => void,
+  fallback: (played: boolean) => void,
   connected: (ready: boolean) => void,
 ) {
   if (!canvas.transferControlToOffscreen || !window.VideoDecoder) {
-    fallback()
+    fallback(false)
     return
   }
   const surface = canvas.transferControlToOffscreen()
@@ -26,6 +26,8 @@ export function directVideo(
   let socket: WebSocket | undefined
   let retry: number | undefined
   let stopped = false
+  let played = false
+  let lastIdr = -Infinity
   let delay = 500
   let bytes = 0,
     frames = 0,
@@ -56,14 +58,19 @@ export function directVideo(
   function triggerFallback() {
     if (stopped) return
     stop()
-    fallback()
+    fallback(played)
   }
   worker.onerror = triggerFallback
   worker.onmessage = ({ data }) => {
     if (stopped) return
     if (data === 'fallback') return triggerFallback()
-    if (data === 'idr') void forceIdr().catch(() => {})
+    // Limit keyframe requests from a slow viewer. The encoder also sends periodic IDRs.
+    if (data === 'idr' && performance.now() - lastIdr >= 1000) {
+      lastIdr = performance.now()
+      void forceIdr().catch(() => {})
+    }
     if (data === 'drawn') {
+      played = true
       frames++
       delay = 500
       connected(true)

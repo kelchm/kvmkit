@@ -17,7 +17,9 @@ A `totp_required` response retains the password and focuses the empty code field
 | Direct | `directVideo` transfers the canvas and each binary WebSocket message to `webcodecs-worker.ts`. The worker reads the 24-byte big-endian `KVMV` header, checks the payload length and waits for `VIDEO_FLAG_KEYFRAME`. It derives the AVC codec string from the Annex-B SPS, decodes the access unit, draws to `OffscreenCanvas` and closes each `VideoFrame` in a `finally` block. |
 | WebRTC | `webRtcVideo` creates receive-only transceivers for video and any advertised audio. It gathers host candidates for up to three seconds, posts the SDP to `/api/webrtc/offer` and plays incoming tracks through a `MediaStream`. |
 
-Direct requests hardware acceleration first. A decoder failure requests an IDR and lets the browser choose acceleration on retry. Repeated failures or missing browser support select WebRTC when available. Changing transports tears down the previous video session. Audio uses WebRTC. The snapshot action downloads the daemon’s PNG independently of zoom and transport.
+Direct requests hardware acceleration first. A decoder failure requests an IDR and lets the browser choose acceleration on retry. When six frames are already queued, the worker lets them finish, skips dependent frames and resumes at a keyframe. Queue pressure does not count as decoder failure. The client requests at most one IDR per second per Direct session.
+
+Only automatic startup can switch from Direct to WebRTC after missing browser support or repeated failures before the first drawn frame. Once Direct has worked, a fatal error offers an explicit retry. A manual transport selection stays selected. Changing transports tears down the previous video session. WebRTC reports failed ICE or a missing playback start after 20 seconds of HDMI signal and offers Direct when available. Audio uses WebRTC. The snapshot action downloads the daemon’s PNG independently of zoom and transport.
 
 ### Input and switching
 

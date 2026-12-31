@@ -23,6 +23,7 @@ export function webRtcVideo(
   audio: boolean,
   stats: (value: StreamStats) => void,
   failed: (error: unknown) => void,
+  hasSignal: () => boolean,
 ) {
   const peer = new RTCPeerConnection({ iceServers: [] })
   const controller = new AbortController()
@@ -30,9 +31,20 @@ export function webRtcVideo(
   const stream = new MediaStream()
   video.srcObject = stream
   peer.ontrack = ({ track }) => stream.addTrack(track)
-  peer.onconnectionstatechange = () => {
-    if (peer.connectionState === 'failed') fail(new Error('WebRTC connection failed'))
+  function connectionFailed() {
+    fail(new Error('WebRTC unavailable. Check UDP access.'))
   }
+  peer.onconnectionstatechange = () => {
+    if (peer.connectionState === 'failed') connectionFailed()
+  }
+  peer.oniceconnectionstatechange = () => {
+    if (peer.iceConnectionState === 'failed') connectionFailed()
+  }
+  // The daemon gives ICE 15 s. Allow time for gathering and the first frame.
+  // A peer can remain in "connecting" when its UDP route is blocked.
+  let playing = false
+  let waitingSince = hasSignal() ? performance.now() : undefined
+  video.addEventListener('playing', () => (playing = true), { signal })
   async function negotiate() {
     peer.addTransceiver('video', { direction: 'recvonly' })
     if (audio) peer.addTransceiver('audio', { direction: 'recvonly' })
@@ -47,6 +59,11 @@ export function webRtcVideo(
     bytes = 0,
     frames = 0
   const timer = window.setInterval(async () => {
+    if (!playing) {
+      const now = performance.now()
+      if (!hasSignal()) waitingSince = undefined
+      else if (now - (waitingSince ??= now) >= 20000) return connectionFailed()
+    }
     const report = await peer.getStats().catch(() => null)
     if (signal.aborted) return
     report?.forEach((row) => {
@@ -67,10 +84,12 @@ export function webRtcVideo(
     })
   }, 1000)
   function close() {
+    if (signal.aborted) return
     controller.abort()
     clearInterval(timer)
     peer.ontrack = null
     peer.onconnectionstatechange = null
+    peer.oniceconnectionstatechange = null
     peer.onicegatheringstatechange = null
     for (const track of stream.getTracks()) track.stop()
     peer.close()
