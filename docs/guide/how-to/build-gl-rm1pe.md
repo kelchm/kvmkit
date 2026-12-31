@@ -56,40 +56,6 @@ The template calls `kvmkit.lib.mkGlRm1pe { extraModules = [ ./configuration.nix 
 
 The build runs `rm1pe-bootctl verify-trial-pair` over both files. Keep the pair together. A checksum lists the contents of this build and does not authenticate its source. The builder also exposes `fit`, `rootfsImage`, `initramfs`, `config`, `toplevel` and `mkBundle { }` for an [unsigned update bundle](../../internals/os-and-updates.md).
 
-## Plan the first connection
+## Next step
 
-**Never write either output to the whole disk.** The board keeps the vendor partition table, bootloader and factory data. The [boot contract](../../internals/boot-rm1pe.md) explains the recovery slot, root filesystem halves and primary promotion. Check both physical recovery modes, a working serial console and a complete verified backup before attempting an installation. The [installer](../../../scripts/install-gl-rm1pe.sh) requires GNU/Linux, Bash 4+, GNU coreutils, `blockdev`, a backup manifest and a matching `rm1pe-bootctl`. The normal Nix package needs its Nix store closure. Copying just that executable to stock Linux leaves it without its dynamic loader.
-
-For a standalone controller, run the following in a kvmkit source checkout at the revision recorded in the site lock file. This path uses rustup and Rust’s bundled linker.
-
-```sh
-rustup target add aarch64-unknown-linux-musl
-CARGO_TARGET_AARCH64_UNKNOWN_LINUX_MUSL_LINKER=rust-lld \
-  cargo build --locked --release -p rm1pe-bootctl --target aarch64-unknown-linux-musl
-file target/aarch64-unknown-linux-musl/release/rm1pe-bootctl
-```
-
-Check that the result is a statically linked ARM64 Linux executable. Supply that file with the installer's `--bootctl` option when staging from stock Linux. Start with a dry run. The kvmkit trial already includes the controller. Keep your backup and a tested recovery route available.
-
-After a one-shot recovery boot, find the appliance in your DHCP leases. Verify its SSH host fingerprint independently if possible. For trust on first use, use an isolated network you control and record the host key before connecting the appliance to a shared network. Connect as root using the key corresponding to `operator.pub`. A web password cannot log in over SSH.
-
-```sh
-ssh root@YOUR_APPLIANCE_ADDRESS
-```
-
-In the appliance shell, inspect the boot and set the first web password interactively.
-
-```sh
-kvmkitctl status
-kvmkitctl auth set-password
-```
-
-Confirm the expected trial slot and verified root, then check HTTPS, video and USB input. The default TLS certificate is self-signed. From your workstation, use the trusted SSH connection to display the public certificate fingerprint. The fallback file also contains private material, so keep it on the device.
-
-```sh
-ssh root@YOUR_APPLIANCE_ADDRESS \
-  "sed -n '/^-----BEGIN .*KEY-----/q; /^-----BEGIN CERTIFICATE-----/,/^-----END CERTIFICATE-----/p' /persist/kvmkit/state/tls/fallback.pem" |
-  openssl x509 -noout -fingerprint -sha256
-```
-
-Compare that fingerprint to the browser's certificate before entering credentials. A first recovery trial leaves the stock primary in place until explicit promotion. An ordinary reboot after that promotion boots kvmkit. See [BCB ordering](../../internals/boot-rm1pe.md#bcb-ordering) for the conditions that protect the primary write.
+Read the [GL-RM1PE installation guide](install-gl-rm1pe.md) before transferring the files to a board. It covers the standalone controller required on stock Linux, verified backups, the first SSH connection and the separate promotion decision.
