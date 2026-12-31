@@ -1,25 +1,34 @@
 <script lang="ts">
+  import { onMount, tick } from 'svelte'
   import { login, ApiError } from '../lib/api'
   import type { SessionInfo } from '../lib/types'
   import Icon from './Icon.svelte'
   let { session, signedIn }: { session: SessionInfo; signedIn: (s: SessionInfo) => void } = $props()
-  let password = $state(''),
-    code = $state(''),
-    error = $state('')
+  let password = $state<HTMLInputElement>()!
+  let code = $state<HTMLInputElement>()
+  let error = $state('')
   let busy = $state(false),
     needsCode = $state(false)
+
+  onMount(() => password?.focus())
+
   async function submit(event: SubmitEvent) {
     event.preventDefault()
     if (busy) return
     busy = true
     error = ''
     try {
-      signedIn(await login(password, code || undefined))
+      // Autofill can change the DOM without dispatching an input event.
+      signedIn(await login(password.value, code?.value || undefined))
     } catch (e) {
-      if (e instanceof ApiError && e.code === 'totp_required') needsCode = true
-      else password = ''
+      const challenge = e instanceof ApiError && e.code === 'totp_required'
+      if (challenge) needsCode = true
+      else password.value = ''
+      if (code) code.value = ''
       error = e instanceof ApiError ? e.message : 'Unable to connect'
-      code = ''
+      await tick()
+      if (challenge) code?.focus()
+      else password.focus()
     } finally {
       busy = false
     }
@@ -27,31 +36,50 @@
 </script>
 
 <div class="center">
-  <form class="card" onsubmit={submit}>
+  <div class="card">
     <h1><Icon name="system" size={27} />kvmkit</h1>
     {#if !session.configured}
       <h2>Password required</h2>
       <p>Run <code>kvmkitctl auth set-password</code> on the appliance.</p>
     {:else}
-      <label>
-        Password<input type="password" required autocomplete="current-password" bind:value={password} />
-      </label>
-      {#if needsCode || session.totp_required}
+      <form id="login" method="post" action="/api/auth/login" onsubmit={submit}>
         <label>
-          6-digit code<input
+          Username
+          <input id="username" name="username" autocomplete="username" value="admin" readonly />
+        </label>
+        <label>
+          Password
+          <input
+            id="password"
+            name="password"
+            type="password"
             required
-            inputmode="numeric"
-            pattern="[0-9]{6}"
-            maxlength="6"
-            autocomplete="one-time-code"
-            bind:value={code}
+            autocomplete="current-password"
+            bind:this={password}
           />
         </label>
-      {/if}
-      {#if error}<p role="alert">{error}</p>{/if}
-      <button class="primary" disabled={busy}>Sign in</button>
+        <p role="alert">{error}</p>
+        <div class="actions">
+          {#if needsCode || session.totp_required}
+            <label>
+              6-digit code
+              <input
+                id="totp_code"
+                name="totp_code"
+                required
+                inputmode="numeric"
+                pattern={'[0-9]{6}'}
+                maxlength="6"
+                autocomplete="one-time-code"
+                bind:this={code}
+              />
+            </label>
+          {/if}
+          <button type="submit" class="primary" disabled={busy}>Sign in</button>
+        </div>
+      </form>
     {/if}
-  </form>
+  </div>
 </div>
 
 <style>
@@ -70,7 +98,30 @@
   button {
     height: 40px;
   }
+  input[readonly] {
+    color: var(--second);
+    background: var(--panel);
+  }
+  form > label + label {
+    margin-top: 16px;
+  }
   [role='alert'] {
+    min-height: 1lh;
+    margin: 8px 0;
     color: var(--amber);
+  }
+  .actions {
+    display: flex;
+    gap: 16px;
+  }
+  .actions label {
+    display: flex;
+    align-items: center;
+    white-space: nowrap;
+    min-width: 0;
+  }
+  button {
+    margin-left: auto;
+    min-width: 96px;
   }
 </style>
