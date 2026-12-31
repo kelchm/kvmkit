@@ -13,7 +13,9 @@ Keep the configured format available to G_DV_TIMINGS but return ENOLINK
 from QUERY_DV_TIMINGS after a failed or inconsistent measurement.
 Sample at probe and on IRQs. Poll without a lock or an IRQ.
 Notify on transitions only. Include the board EDID's preferred 1440p
-mode, also verified through the four-lane CSI path.
+mode, also verified through the four-lane CSI path. Accept 640x480
+console output with 800x525 totals as well. Keep the pixel-clock floor
+and reject inconsistent measurements even for a known active size.
 
 ---
 diff --git a/drivers/media/i2c/lt6911c.c b/drivers/media/i2c/lt6911c.c
@@ -97,7 +99,7 @@ diff --git a/drivers/media/i2c/lt6911c.c b/drivers/media/i2c/lt6911c.c
  	.type = V4L2_DV_BT_656_1120,
  	.reserved = { 0 },
 -	V4L2_INIT_BT_TIMINGS(1, 10000, 1, 10000, 0, 400000000,
-+	/* The slowest supported SD modes use a 27 MHz pixel clock. */
++	/* Allow the 25.175 MHz VGA pixel clock as well as 27 MHz SD. */
 +	V4L2_INIT_BT_TIMINGS(1, 10000, 1, 10000, 25000000, 400000000,
  			V4L2_DV_BT_STD_CEA861 | V4L2_DV_BT_STD_DMT |
  			V4L2_DV_BT_STD_GTF | V4L2_DV_BT_STD_CVT,
@@ -118,7 +120,19 @@ diff --git a/drivers/media/i2c/lt6911c.c b/drivers/media/i2c/lt6911c.c
  		.width = 1280,
  		.height = 720,
  		.max_fps = {
-@@ -208,147 +207,76 @@
+@@ -206,149 +205,87 @@
+-	},
++	}, {
++		.width = 640,
++		.height = 480,
++		.max_fps = {
++			.numerator = 10000,
++			.denominator = 600000,
++		},
++		.hts_def = 800,
++		.vts_def = 525,
++	},
+ };
  
  static void lt6911c_format_change(struct v4l2_subdev *sd);
  static int lt6911c_s_ctrl_detect_tx_5v(struct v4l2_subdev *sd);
@@ -318,7 +332,7 @@ diff --git a/drivers/media/i2c/lt6911c.c b/drivers/media/i2c/lt6911c.c
  static inline bool tx_5v_power_present(struct v4l2_subdev *sd)
  {
  	bool ret;
-@@ -378,16 +306,16 @@
+@@ -378,16 +315,16 @@
  	struct lt6911c_state *lt6911c = to_state(sd);
  
  	v4l2_dbg(1, debug, sd, "%s no signal:%d\n", __func__,
@@ -338,7 +352,7 @@ diff --git a/drivers/media/i2c/lt6911c.c b/drivers/media/i2c/lt6911c.c
  }
  
  static int get_audio_sampling_rate(struct v4l2_subdev *sd)
-@@ -403,117 +331,78 @@
+@@ -403,117 +340,78 @@
  	return code_to_rate[2];
  }
  
@@ -516,7 +530,7 @@ diff --git a/drivers/media/i2c/lt6911c.c b/drivers/media/i2c/lt6911c.c
  
  	return 0;
  }
-@@ -526,12 +415,7 @@
+@@ -526,12 +424,7 @@
  	plugin = tx_5v_power_present(sd);
  	v4l2_dbg(2, debug, sd, "%s: plugin: %d\n", __func__, plugin);
  
@@ -530,7 +544,7 @@ diff --git a/drivers/media/i2c/lt6911c.c b/drivers/media/i2c/lt6911c.c
  }
  
  static void lt6911c_delayed_work_enable_hotplug(struct work_struct *work)
-@@ -552,6 +436,13 @@
+@@ -552,6 +445,13 @@
  	struct v4l2_subdev *sd = &lt6911c->sd;
  
  	lt6911c_format_change(sd);
@@ -544,7 +558,7 @@ diff --git a/drivers/media/i2c/lt6911c.c b/drivers/media/i2c/lt6911c.c
  }
  
  static int lt6911c_s_ctrl_detect_tx_5v(struct v4l2_subdev *sd)
-@@ -603,22 +494,33 @@
+@@ -603,22 +503,33 @@
  		.type = V4L2_EVENT_SOURCE_CHANGE,
  		.u.src_change.changes = V4L2_EVENT_SRC_CH_RESOLUTION,
  	};
@@ -589,7 +603,7 @@ diff --git a/drivers/media/i2c/lt6911c.c b/drivers/media/i2c/lt6911c.c
  	if (sd->devnode)
  		v4l2_subdev_notify_event(sd, &lt6911c_ev_fmt);
  }
-@@ -627,7 +529,7 @@
+@@ -627,7 +538,7 @@
  {
  	struct lt6911c_state *lt6911c = to_state(sd);
  
@@ -598,7 +612,7 @@ diff --git a/drivers/media/i2c/lt6911c.c b/drivers/media/i2c/lt6911c.c
  	*handled = true;
  
  	return 0;
-@@ -656,23 +558,6 @@
+@@ -656,23 +567,6 @@
  	return IRQ_HANDLED;
  }
  
@@ -622,7 +636,7 @@ diff --git a/drivers/media/i2c/lt6911c.c b/drivers/media/i2c/lt6911c.c
  static int lt6911c_subscribe_event(struct v4l2_subdev *sd, struct v4l2_fh *fh,
  				    struct v4l2_event_subscription *sub)
  {
-@@ -711,18 +596,15 @@
+@@ -711,18 +605,15 @@
  		v4l2_print_dv_timings(sd->name, "s_dv_timings: ",
  				timings, false);
  
@@ -643,7 +657,7 @@ diff --git a/drivers/media/i2c/lt6911c.c b/drivers/media/i2c/lt6911c.c
  
  	enable_stream(sd, false);
  
-@@ -737,7 +619,9 @@
+@@ -737,7 +628,9 @@
  	if (pad != 0)
  		return -EINVAL;
  
@@ -653,7 +667,7 @@ diff --git a/drivers/media/i2c/lt6911c.c b/drivers/media/i2c/lt6911c.c
  
  	return 0;
  }
-@@ -760,18 +644,13 @@
+@@ -760,18 +653,13 @@
  	if (pad != 0)
  		return -EINVAL;
  
@@ -678,7 +692,7 @@ diff --git a/drivers/media/i2c/lt6911c.c b/drivers/media/i2c/lt6911c.c
  
  	return 0;
  }
-@@ -933,9 +812,11 @@
+@@ -933,9 +821,11 @@
  	if (format->which == V4L2_SUBDEV_FORMAT_TRY)
  		return 0;
  
@@ -691,7 +705,7 @@ diff --git a/drivers/media/i2c/lt6911c.c b/drivers/media/i2c/lt6911c.c
  	enable_stream(sd, false);
  
  	return 0;
-@@ -946,10 +827,12 @@
+@@ -946,10 +836,12 @@
  				    struct v4l2_subdev_frame_interval *fi)
  {
  	struct lt6911c_state *lt6911c = to_state(sd);
@@ -706,7 +720,7 @@ diff --git a/drivers/media/i2c/lt6911c.c b/drivers/media/i2c/lt6911c.c
  	mutex_unlock(&lt6911c->confctl_mutex);
  
  	return 0;
-@@ -991,7 +874,7 @@
+@@ -991,7 +883,7 @@
  			"sensor get dphy param\n");
  		break;
  	case RK_HDMIRX_CMD_GET_SIGNAL_STABLE_STATUS:
@@ -715,7 +729,7 @@ diff --git a/drivers/media/i2c/lt6911c.c b/drivers/media/i2c/lt6911c.c
  		break;
  	default:
  		ret = -ENOIOCTLCMD;
-@@ -1322,17 +1205,19 @@
+@@ -1322,17 +1214,19 @@
  static int lt6911c_check_chip_id(struct lt6911c_state *lt6911c)
  {
  	struct device *dev = &lt6911c->i2c_client->dev;
@@ -743,7 +757,7 @@ diff --git a/drivers/media/i2c/lt6911c.c b/drivers/media/i2c/lt6911c.c
  	if (chipid != LT6911C_CHIPID) {
  		dev_err(dev, "chipid err, read:%#x, expect:%#x\n",
  				chipid, LT6911C_CHIPID);
-@@ -1340,73 +1225,9 @@
+@@ -1340,73 +1234,9 @@
  	}
  	dev_info(dev, "check chipid ok, id:%#x", chipid);
  
@@ -817,7 +831,7 @@ diff --git a/drivers/media/i2c/lt6911c.c b/drivers/media/i2c/lt6911c.c
  static int lt6911c_read_fw_version(struct lt6911c_state *lt6911c)
  {
  	struct device *dev = &lt6911c->i2c_client->dev;
-@@ -1486,6 +1307,7 @@
+@@ -1486,6 +1316,7 @@
  
  	sd = &lt6911c->sd;
  	lt6911c->i2c_client = client;
@@ -825,7 +839,7 @@ diff --git a/drivers/media/i2c/lt6911c.c b/drivers/media/i2c/lt6911c.c
  	lt6911c->cur_mode = &supported_modes[0];
  	lt6911c->mbus_fmt_code = MEDIA_BUS_FMT_UYVY8_2X8;
  
-@@ -1534,17 +1356,17 @@
+@@ -1534,17 +1365,17 @@
  	snprintf(sd->name, sizeof(sd->name), "m%02d_%s_%s %s",
  		 lt6911c->module_index, facing,
  		 LT6911C_NAME, dev_name(sd->dev));
@@ -848,7 +862,7 @@ diff --git a/drivers/media/i2c/lt6911c.c b/drivers/media/i2c/lt6911c.c
  	if (lt6911c->i2c_client->irq) {
  		v4l2_dbg(1, debug, sd, "cfg lt6911c irq!\n");
  		err = devm_request_threaded_irq(dev,
-@@ -1557,13 +1379,6 @@
+@@ -1557,13 +1388,6 @@
  			goto err_work_queues;
  		}
  		lt6911c->client_irq_requested = true;
@@ -862,7 +876,7 @@ diff --git a/drivers/media/i2c/lt6911c.c b/drivers/media/i2c/lt6911c.c
  	}
  
  	lt6911c->plugin_irq = gpiod_to_irq(lt6911c->plugin_det_gpio);
-@@ -1593,6 +1408,7 @@
+@@ -1593,6 +1417,7 @@
  	}
  
  	lt6911c_config_hpd(sd);
@@ -870,7 +884,7 @@ diff --git a/drivers/media/i2c/lt6911c.c b/drivers/media/i2c/lt6911c.c
  	v4l2_info(sd, "%s found @ 0x%x (%s)\n", client->name,
  			client->addr << 1, client->adapter->name);
  
-@@ -1600,12 +1416,8 @@
+@@ -1600,12 +1425,8 @@
  
  err_work_queues:
  	lt6911c_quiesce_irqs(lt6911c);
@@ -884,7 +898,7 @@ diff --git a/drivers/media/i2c/lt6911c.c b/drivers/media/i2c/lt6911c.c
  	v4l2_async_unregister_subdev(sd);
  	v4l2_device_unregister_subdev(sd);
  err_clean_entity:
-@@ -1628,12 +1440,8 @@
+@@ -1628,12 +1449,8 @@
  
  	device_remove_file(&client->dev, &dev_attr_version);
  	lt6911c_quiesce_irqs(lt6911c);
