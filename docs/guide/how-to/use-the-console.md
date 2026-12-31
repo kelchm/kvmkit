@@ -40,7 +40,7 @@ Some hotkey controllers accept only keyboards and mice. Use a direct target USB 
 
 | Symptom | First checks |
 | --- | --- |
-| No HDMI signal | Wake the target and confirm the cable goes to HD IN. Check the actual HDMI output mode. A scaled desktop can use a different wire resolution. Try 1920×1080 at 60 Hz. |
+| No HDMI signal | Wake the target and confirm the cable goes to HD IN. Check the actual HDMI output against the [recognized input sizes](../../internals/daemon.md#known-limits). A scaled desktop can use a different wire resolution. Try 1920×1080 at 60 Hz. |
 | Picture works, input does not | Run `kvmkitctl status` over SSH. A configured USB device controller (UDC) means the USB host has selected a configuration. Check the data cable and the target’s USB device list if it has not. |
 | Input works directly but fails through a switch | Check the switch’s USB hub and keyboard controller on the selected computer. If the controller itself fails to enumerate, changing the appliance’s key sequence cannot help. Arrange a console interruption before restarting the switch. |
 | Direct freezes after a burst | Give the decoder a moment to catch up at the next keyframe. If playback stops, choose **Retry video** to reconnect over Direct. |
