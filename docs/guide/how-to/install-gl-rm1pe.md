@@ -61,8 +61,10 @@ sha256sum --version
 stat --version
 blockdev --version
 ls -l /dev/disk/by-partlabel/
-lsblk -b -o NAME,SIZE,START,PARTLABEL,FSTYPE,MOUNTPOINTS
+lsblk -b -o NAME,SIZE,START,PARTLABEL,FSTYPE,MOUNTPOINT
 ```
+
+If an older `lsblk` lacks a column, read `start` and `size` under `/sys/class/block/<partition>/` for each resolved partition. Both sysfs values count 512-byte sectors. Verify the label against `PARTNAME` in `uevent`.
 
 Make the new pair, `SHA256SUMS`, `install-gl-rm1pe.sh` and the executable standalone `rm1pe-bootctl` available in one working directory. Run the following there as root. Set `BACKUP` to the actual directory containing the verified backup files. Do not place the files on a partition you are about to replace.
 
@@ -126,7 +128,9 @@ cat /run/kvmkit-boot/active-slot
 cat /run/kvmkit-boot/boot-fingerprint
 cat /run/kvmkit-boot/verity-roothash
 findmnt /persist
-test ! -e /run/kvmkit-boot/persist-degraded
+if test -e /run/kvmkit-boot/persist-degraded; then
+  echo "STOP. Appliance state is temporary."
+fi
 systemctl is-active kvmkitd.service
 kvmkitctl status
 ```

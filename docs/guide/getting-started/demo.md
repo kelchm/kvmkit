@@ -29,7 +29,7 @@ Build the web bundle first. The daemon embeds the files present in `web/dist` at
 ## Explore
 
 1. Open [http://127.0.0.1:8080/](http://127.0.0.1:8080/) in a current Chromium browser and use the demo password `local-demo`.
-2. Open **Select port** and choose a different input. The test pattern changes. The port indicator records your request. A real hotkey switch cannot confirm its current position.
+2. Open the port picker and choose a different input. Before the first request the button reads **Select port**. The test pattern changes. The port indicator records your request. A real hotkey switch cannot confirm its current position.
 3. Try **Snapshot** to download the generated frame. Click the video to capture input, then press **Shift+Escape** to release it.
 4. Open the appliance name to view **System** and sign out. Stop the daemon with Ctrl+C in the terminal.
 

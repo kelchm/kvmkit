@@ -15,7 +15,7 @@ With a KVM switch, use its shared HDMI output and keyboard or hotkey socket in p
 
 ## See and control a computer
 
-- **Video.** Start with Direct in a browser with H.264 WebCodecs support. Direct uses the same HTTPS connection origin for its WebSocket. WebRTC is an alternative when the browser has a UDP path to the appliance. The NixOS appliance defaults to UDP port 3478. Hardware audio capture is unavailable.
+- **Video.** Start with Direct in a browser with H.264 WebCodecs support. Direct uses the same HTTPS connection origin for its WebSocket. WebRTC is an alternative when the browser has a UDP path to the appliance. The NixOS appliance defaults to UDP port 3478. The [hardware frame-rate measurements](../../internals/daemon.md#known-limits) use Direct. Hardware audio capture is unavailable.
 - **Input.** Click the video to request control. Wait for **Captured** before typing. Press **Shift+Escape** to release control. The **Keys** menu can send combinations the browser normally handles. Use **Release all keys** if a key appears stuck.
 - **Mouse.** Absolute mode sends a position. Relative mode sends motion. If the HDMI screen is part of an extended desktop, the computer may map absolute positions across the entire desktop. Try Relative or temporarily mirror the displays.
 - **Display.** Use **Fit** to keep the full picture visible. **Shift+F11** toggles focus mode. **Snapshot** downloads a PNG of the current frame.
