@@ -13,11 +13,11 @@ function wsUrl(path: string): string {
 export function directVideo(
   canvas: HTMLCanvasElement,
   stats: (value: StreamStats) => void,
-  fallback: () => void,
+  fallback: (played: boolean) => void,
   connected: (ready: boolean) => void,
 ) {
   if (!canvas.transferControlToOffscreen || !window.VideoDecoder) {
-    fallback()
+    fallback(false)
     return
   }
   const surface = canvas.transferControlToOffscreen()
@@ -26,11 +26,19 @@ export function directVideo(
   let socket: WebSocket | undefined
   let retry: number | undefined
   let stopped = false
+  let played = false
+  let lastIdr = -Infinity
+  let stalledTicks = 0
   let delay = 500
   let bytes = 0,
     frames = 0,
     last = performance.now()
   const timer = window.setInterval(() => {
+    // Backpressure can be brief, but a decoder can also stop producing
+    // output without raising an error. Count only visible, busy seconds.
+    stalledTicks = bytes > 0 && frames === 0 && !document.hidden ? stalledTicks + 1 : 0
+    if (stalledTicks === 5) worker.postMessage('retry')
+    if (stalledTicks === 10) return triggerFallback()
     const now = performance.now()
     const dt = now - last
     if (dt > 0) {
@@ -56,14 +64,19 @@ export function directVideo(
   function triggerFallback() {
     if (stopped) return
     stop()
-    fallback()
+    fallback(played)
   }
   worker.onerror = triggerFallback
   worker.onmessage = ({ data }) => {
     if (stopped) return
     if (data === 'fallback') return triggerFallback()
-    if (data === 'idr') void forceIdr().catch(() => {})
+    // Limit keyframe requests from a slow viewer. The encoder also sends periodic IDRs.
+    if (data === 'idr' && performance.now() - lastIdr >= 1000) {
+      lastIdr = performance.now()
+      void forceIdr().catch(() => {})
+    }
     if (data === 'drawn') {
+      played = true
       frames++
       delay = 500
       connected(true)
@@ -80,6 +93,7 @@ export function directVideo(
     }
     ws.onclose = () => {
       if (stopped) return
+      stalledTicks = bytes = frames = 0
       connected(false)
       worker.postMessage('reset')
       retry = window.setTimeout(connect, delay)

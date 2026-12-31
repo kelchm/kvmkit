@@ -5,6 +5,7 @@
   import type { Rect } from '../lib/hid-input'
   let {
     direct,
+    signal,
     hasAudio,
     muted,
     rect,
@@ -14,12 +15,13 @@
     ready = $bindable(),
   }: {
     direct: boolean
+    signal: boolean
     hasAudio: boolean
     muted: boolean
     rect: Rect
     stats: (s: StreamStats) => void
     failed: (e: unknown) => void
-    fallback: () => void
+    fallback: (played: boolean) => void
     ready: boolean
   } = $props()
   let canvas = $state<HTMLCanvasElement>()!,
@@ -29,13 +31,19 @@
     stats({ mbps: 0, fps: 0 })
     try {
       if (direct) return directVideo(canvas, stats, fallback, (value) => (ready = value))
-      return webRtcVideo(video, hasAudio, stats, (e) => {
-        ready = false
-        failed(e)
-      })
+      return webRtcVideo(
+        video,
+        hasAudio,
+        stats,
+        (e) => {
+          ready = false
+          failed(e)
+        },
+        () => signal,
+      )
     } catch (e) {
       ready = false
-      if (direct) fallback()
+      if (direct) fallback(false)
       else failed(e)
     }
   })

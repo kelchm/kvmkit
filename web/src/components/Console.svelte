@@ -46,6 +46,8 @@
   let zoom = $state<Scale>('Fit'),
     pan = $state({ x: 0, y: 0 })
   let transport = $state(untrack(() => (caps.transports.includes('direct') ? 'direct' : 'webrtc')))
+  let allowInitialFallback = true
+  let videoError = $state('')
   let muted = $state(true),
     ready = $state(false),
     restart = $state(0)
@@ -176,13 +178,19 @@
   function selectTransport(value: string) {
     menu = undefined
     muted = true
+    allowInitialFallback = false
     transport = value
+    videoError = ''
     error = ''
     restart++
   }
-  function fallback() {
-    if (caps.transports.includes('webrtc')) selectTransport('webrtc')
-    else error = 'Direct video unavailable'
+  function fallback(played: boolean) {
+    if (allowInitialFallback && !played && caps.transports.includes('webrtc')) selectTransport('webrtc')
+    else videoError = played ? 'Direct video stopped.' : 'Direct video unavailable.'
+  }
+  function videoFailed(e: unknown) {
+    if (e instanceof api.ApiError && e.status === 401) return signedOut()
+    videoError = e instanceof Error ? e.message : 'Video unavailable'
   }
   function audio() {
     menu = undefined
@@ -193,6 +201,8 @@
     if (result.warning && sw.last_requested_port && (signal || sw.evidence === 'timeout'))
       void request(sw.last_requested_port)
     else {
+      allowInitialFallback = false
+      videoError = ''
       restart++
       void run(api.forceIdr)
     }
@@ -447,25 +457,36 @@
       {#key restart}
         <Video
           direct={transport === 'direct'}
+          {signal}
           hasAudio={caps.has_audio}
           {muted}
           {rect}
           stats={(value) => (stats = value)}
-          failed={report}
+          failed={videoFailed}
           {fallback}
           bind:ready
         />
       {/key}
       {#if !signal || !ready}
         <span id="blank">
-          <Icon name="blank" size={34} />{signal ? 'Connecting video…' : 'No HDMI signal'}
+          <Icon name="blank" size={34} />{!signal ? 'No HDMI signal' : videoError ? 'Video unavailable' : 'Connecting video…'}
         </span>
       {/if}
     </button>
     <div class="overlay">
-      {#if error || !online || fault || job || status.hid.held_modifiers.length || status.hid.pending_neutral}
+      {#if videoError || error || !online || fault || job || status.hid.held_modifiers.length || status.hid.pending_neutral}
         <div id="alerts" role="status">
           {#if !online}<span>Control disconnected</span>{/if}
+          {#if videoError}
+            <div>
+              {videoError}
+              {#if transport === 'webrtc' && caps.transports.includes('direct')}
+                <button onclick={() => selectTransport('direct')}>Try Direct</button>
+              {:else}
+                <button onclick={() => selectTransport(transport)}>Retry video</button>
+              {/if}
+            </div>
+          {/if}
           {#if error}<div>
               {error}<button aria-label="Dismiss" onclick={() => (error = '')}>
                 <Icon name="close" />

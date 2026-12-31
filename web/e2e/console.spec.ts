@@ -165,6 +165,106 @@ test('rejected password', async ({ page, daemon }) => {
   expect(errors).toEqual([])
 })
 
+test('a failed decoder after playback stays on Direct until the viewer retries', async ({
+  page,
+  daemon,
+}) => {
+  let rejectStream = (): void => {
+    throw new Error('No video connection')
+  }
+  let offers = 0
+  page.on('request', (r) => {
+    if (r.url().endsWith('/api/webrtc/offer')) offers++
+  })
+  await page.routeWebSocket('**/api/ws/video', (client) => {
+    const server = client.connectToServer()
+    let forwarding = true
+    server.onMessage((frame) => {
+      if (forwarding) client.send(frame)
+    })
+    rejectStream = () => {
+      forwarding = false
+      client.send(Buffer.alloc(4))
+      client.send(Buffer.alloc(4))
+    }
+  })
+  await page.goto(daemon.url)
+  await page.getByLabel('Password').fill(daemon.password)
+  await page.getByRole('button', { name: 'Sign in' }).click()
+  const picture = page.locator('canvas#video')
+  await expect(picture).toHaveAttribute('data-rendered', 'true')
+  rejectStream()
+  await expect(page.getByText('Direct video stopped.')).toBeVisible()
+  await expect(page.getByRole('button', { name: 'Transport' })).toHaveText('Direct')
+  await page.getByRole('button', { name: 'Retry video' }).click()
+  await expect(picture).toHaveAttribute('data-rendered', 'true')
+  expect(offers).toBe(0)
+})
+
+test('automatic fallback does not override a manual Direct selection', { tag: '@video' }, async ({
+  page,
+  daemon,
+}) => {
+  await page.addInitScript(() => {
+    Object.defineProperty(window, 'VideoDecoder', { value: undefined })
+  })
+  await page.goto(daemon.url)
+  await page.getByLabel('Password').fill(daemon.password)
+  await page.getByRole('button', { name: 'Sign in' }).click()
+  const transport = page.getByRole('button', { name: 'Transport' })
+  await expect(transport).toHaveText('WebRTC')
+  await transport.click()
+  await page.getByRole('button', { name: 'Direct · WebCodecs' }).click()
+  await expect(page.getByText('Direct video unavailable.')).toBeVisible()
+  await expect(transport).toHaveText('Direct')
+  await expect(page.locator('video#video')).toHaveCount(0)
+})
+
+test('silent WebRTC can be retried over Direct', { tag: '@video' }, async ({ page, daemon }, info) => {
+  const errors = await watchBrowser(page)
+  await page.clock.install()
+  await page.addInitScript(() => {
+    // Model a peer that never delivers media and never emits a failed ICE state.
+    Object.defineProperty(window, 'RTCPeerConnection', {
+      value: class {
+        iceConnectionState = 'checking'
+        addTransceiver() {}
+        createOffer() {
+          return new Promise(() => {})
+        }
+        async getStats() {
+          return new Map()
+        }
+        close() {}
+      },
+    })
+  })
+  await page.goto(daemon.url)
+  await page.getByLabel('Password').fill(daemon.password)
+  await page.getByRole('button', { name: 'Sign in' }).click()
+  const transport = page.getByRole('button', { name: 'Transport' })
+  await transport.click()
+  await page.getByRole('button', { name: 'WebRTC', exact: true }).click()
+  await expect(page.locator('video#video')).toBeAttached()
+  await expect(page.locator('#blank')).toContainText('Connecting video')
+  await page.clock.fastForward(21000)
+  await expect(page.locator('#blank')).toContainText('Video unavailable')
+  await expect(page.getByText('WebRTC unavailable.')).toBeVisible()
+  const direct = page.getByRole('button', { name: 'Try Direct' })
+  await expect(direct).toBeInViewport({ ratio: 1 })
+  expect(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth)).toBe(true)
+  if (info.project.use.browserName === 'chromium') {
+    await page.screenshot({ path: info.outputPath('transport-error.png') })
+  }
+  await direct.click()
+  await expect(transport).toHaveText('Direct')
+  await expect(page.locator('video#video')).toHaveCount(0)
+  if (info.project.use.browserName === 'chromium') {
+    await expect(page.locator('canvas#video')).toHaveAttribute('data-rendered', 'true')
+  }
+  expect(errors).toEqual([])
+})
+
 test('embedded console', async ({ page, daemon }, info) => {
   const errors = await watchBrowser(page)
   const messages: string[] = []
