@@ -255,7 +255,7 @@ impl Controller {
         let bcb = self.bcb()?;
         ensure!(
             !bcb.armed()?,
-            "recovery armed; run rm1pe-bootctl reconcile first"
+            "recovery armed; inspect both images before running rm1pe-bootctl reconcile"
         );
         Ok(bcb)
     }

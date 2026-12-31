@@ -60,7 +60,7 @@ A bare `commit` verifies the active group, primary and BCB under lock. It never 
 
 The controller verifies the recovery FIT against the selected root mapping during `post_install`, `set_try_next` and a managed one-shot reboot. Raw staging and Rugix installation refuse an outstanding one-shot selection. Each controller operation uses the `misc` lock. Keep other installers stopped across the entire operation because the lock does not span Rugix’s own writes between callbacks.
 
-The raw root partition and the `dm-linear` halves have separate page caches. An open mapping can return stale bytes after a raw write, and raw reads can miss writes through the mapping. Before inspecting fallback data, verifying root blocks or reading back a raw write, the controller refreshes the block device being read with Linux `BLKFLSBUF`. This requires administrative privileges. Regular image files need no such operation. The [QEMU check](../../boards/gl-rm1pe/verify-trial.nix) keeps both paths open and tests corruption and repair in each direction.
+The raw root partition and the `dm-linear` halves have separate page caches. An open mapping can return stale bytes after a raw write, and raw reads can miss writes through the mapping. Before inspecting fallback data, verifying root blocks or reading back a raw root filesystem write, the controller refreshes the block device being read with Linux `BLKFLSBUF`. This requires administrative privileges. Regular image files need no such operation. The [QEMU check](../../boards/gl-rm1pe/verify-trial.nix) keeps both paths open and tests corruption and repair in each direction.
 
 ### Kernel, device tree, and MPP
 

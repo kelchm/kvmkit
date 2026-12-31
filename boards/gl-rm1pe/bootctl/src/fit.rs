@@ -51,8 +51,14 @@ pub fn refresh_block_cache(file: &File) -> Result<()> {
         use std::os::fd::AsRawFd;
 
         // Linux UAPI <linux/fs.h>: BLKFLSBUF = _IO(0x12, 97).
-        // SAFETY: the borrowed descriptor is live, and this ioctl takes no pointer.
-        let rc = unsafe { libc::ioctl(file.as_raw_fd(), libc::_IO(0x12, 97), 0) };
+        // SAFETY: the file owns this descriptor and BLKFLSBUF has no data argument.
+        let rc = unsafe {
+            libc::ioctl(
+                file.as_raw_fd(),
+                libc::_IO(0x12, 97),
+                std::ptr::null_mut::<libc::c_void>(),
+            )
+        };
         if rc < 0 {
             return Err(std::io::Error::last_os_error()).context("refreshing block device cache");
         }

@@ -479,7 +479,9 @@ let
       cp ${appliance.initramfs}/size.txt "$out/initramfs-size.txt"
 
       ${lib.optionalString operatorTrial ''
-        grep -Fxq VM_CONFIRM_PASS "$out/serial.log" || { tail -n 100 "$out/serial.log" >&2; exit 1; }
+        for marker in VM_BLOCK_READBACK_PASS VM_CONFIRM_PASS; do
+          grep -Fxq "$marker" "$out/serial.log" || { tail -n 100 "$out/serial.log" >&2; exit 1; }
+        done
       ''}
       if ! grep -q '^VM_VERIFY_PASS$' "$out/serial.log"; then
         echo "ERROR: vm-verity-boot failed (qemu_rc=$qemu_rc)! Non-blank serial log tail:" >&2
