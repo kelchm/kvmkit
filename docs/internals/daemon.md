@@ -15,6 +15,12 @@ The `daemon/` Cargo workspace implements `kvmkit-core`, `kvmkitd`, and `kvmkitct
 5. **Local IPC and CLI (`ipc`, `kvmkitctl`):** On Linux, `kvmkitd` adopts systemd socket-activated FD 3 (`LISTEN_PID` / `LISTEN_FDS`, checking `S_IFSOCK`, `SOCK_STREAM`, and `AF_UNIX`) and validates `SO_PEERCRED` `uid == 0` on every connection; on non-Linux hosts, IPC binds only in `--mock` mode with `0600` permissions. `kvmkitctl` sends line-delimited JSON requests (`<= 64 KiB`) for `status`, `switch`, `type` (US-ANSI ASCII), `hold`, `cancel`, `release`, `snapshot`, `media`, and `usb`, and manages `/persist/kvmkit/auth.json` directly as root (`auth set-password`, `totp-init`, `totp-disable`, `token-create`, `token-list`, `token-revoke`, `session-revoke`) while notifying a running `kvmkitd` to reload and revoke invalidated sessions or tokens.
 6. **Metrics (`metrics`):** An optional separate listener serves unauthenticated read-only Prometheus metrics on `GET /metrics` from a fixed numeric allowlist (`MetricsSnapshot`, exporting `kvmkit_tls_cert_expiry_seconds` as seconds remaining from the daemon clock and honest OS slot/commit status from `/run/kvmkit-boot/{active-slot,committed}`, reporting `0` for both slots when unknown), excluding switch port labels, usernames, client IPs, tokens, and pasted text.
 
+### Display controls
+
+`AppState::capabilities` gets `has_edid` from `CaptureSource` and `has_usb_reconnect` from `GadgetManager` through `HidEngine`. Mock backends advertise both. V4L2 leaves EDID presets unadvertised because the shipped LT6911C driver exposes DV timings but lacks a `set_edid` pad operation. An explicit admin request can still try `VIDIOC_SUBDEV_S_EDID` on a configured subdevice.
+
+At startup, `LinuxGadgetManager` checks that it can open the configfs `UDC` attribute for reading and writing and read a bound controller name or fall back to a configured name. It never writes during discovery. The flag stays stable across temporary unbinds and does not indicate whether a host is attached.
+
 ### System identity
 
 The System panel and `kvmkitctl status` read the same `SystemStatus.os` snapshot as authenticated `GET /api/status` and the control WebSocket.

@@ -22,6 +22,7 @@ use super::Result;
 #[derive(Clone)]
 pub struct LinuxGadgetManager {
     root: PathBuf,
+    has_usb_reconnect: bool,
     udc: Arc<Mutex<Option<String>>>,
 }
 
@@ -42,7 +43,18 @@ fn set(path: &Path, value: &str) -> io::Result<()> {
 
 impl LinuxGadgetManager {
     pub fn new(cfg: &HardwareConfig) -> Self {
+        // Check delegation once, before any transition can temporarily unbind UDC.
+        // Open without creating, truncating or writing the attribute.
+        let configured = cfg.udc_name.as_deref().unwrap_or_default().trim();
+        let has_usb_reconnect = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+            .open(cfg.gadget_root.join("UDC"))
+            .and_then(io::read_to_string)
+            .is_ok_and(|current| !current.trim().is_empty() || !configured.is_empty());
         Self {
+            has_usb_reconnect,
             root: cfg.gadget_root.clone(),
             udc: Arc::new(Mutex::new(cfg.udc_name.clone())),
         }
@@ -133,6 +145,9 @@ impl GadgetManager for LinuxGadgetManager {
     async fn detach_image(&self) -> Result<()> {
         self.change(Change::Detach).await
     }
+    fn has_usb_reconnect(&self) -> bool {
+        self.has_usb_reconnect
+    }
     async fn soft_reconnect(&self) -> Result<()> {
         self.change(Change::Reconnect).await
     }
@@ -151,6 +166,27 @@ impl GadgetManager for LinuxGadgetManager {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn reconnect_needs_delegated_udc_and_a_controller_name() {
+        let temp = tempfile::tempdir().unwrap();
+        let udc = temp.path().join("UDC");
+        let mut cfg = HardwareConfig {
+            gadget_root: temp.path().into(),
+            udc_name: Some("controller".into()),
+            ..Default::default()
+        };
+        assert!(!LinuxGadgetManager::new(&cfg).has_usb_reconnect());
+        assert!(!udc.exists());
+        fs::write(&udc, "\n").unwrap();
+        assert!(LinuxGadgetManager::new(&cfg).has_usb_reconnect());
+        assert_eq!(fs::read_to_string(&udc).unwrap(), "\n");
+        cfg.udc_name = None;
+        assert!(!LinuxGadgetManager::new(&cfg).has_usb_reconnect());
+        fs::write(&udc, "controller\n").unwrap();
+        assert!(LinuxGadgetManager::new(&cfg).has_usb_reconnect());
+        assert_eq!(fs::read_to_string(&udc).unwrap(), "controller\n");
+    }
 
     #[test]
     fn rollback_clears_backing_but_never_rebinds_with_storage_link_present() {

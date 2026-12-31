@@ -149,6 +149,9 @@ impl GadgetManager for MockGadgetManager {
         *self.image.lock().unwrap() = None;
         Ok(())
     }
+    fn has_usb_reconnect(&self) -> bool {
+        true
+    }
     async fn soft_reconnect(&self) -> Result<(), HardwareError> {
         if self.fail_reconnect.load(Relaxed) {
             *self.image.lock().unwrap() = None;
