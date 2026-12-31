@@ -38,7 +38,7 @@ The GL-RM1PE recipe (`boards/gl-rm1pe/image.nix`, also exposed as `lib.mkGlRm1pe
 
 The GL-RM1PE supplies an immutable board helper to `kvmkit.appliance.healthCommit.trialControl`. Other boards keep automatic health commitment by default. A healthy trial leaves `kvmkit-health-commit.service` active with the commitment marker at zero. Failed local checks never authorize a primary write. See [managed trials](boot-rm1pe.md#managed-trials).
 
-The optional `kvmkit-confirm-trial@.service` template has no boot target. It requires the health unit to be active without starting it, repeats the same checks and passes the approved digest to the board helper. After the helper verifies primary, the normal Rugix path records commitment. `checks.aarch64-linux.vm-confirm-trial` exercises these units with a file-backed test controller. `checks.aarch64-linux.gl-rm1pe-fit-verify` exercises actual Rugix and the GL-RM1PE controller on regular files.
+The optional `kvmkit-confirm-trial@.service` template has no boot target. It requires the health unit to be active without starting it, repeats the same checks and passes the approved digest to the board helper. After the helper verifies primary, the normal Rugix path records commitment. `checks.aarch64-linux.gl-rm1pe-vm-confirm-trial` exercises these units with a test controller. In the same VM the real RM1PE verifier checks a disposable block device through both raw and mapped paths. `checks.aarch64-linux.gl-rm1pe-fit-verify` exercises actual Rugix and the GL-RM1PE controller on regular files.
 
 ### Root filesystem slot size
 

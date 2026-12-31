@@ -16,7 +16,7 @@ use anyhow::{Context, Result, ensure};
 use serde_json::json;
 use sha2::{Digest, Sha256};
 
-use crate::{Controller, Group, RunningIdentity, fit, initramfs};
+use crate::{Controller, Group, RunningIdentity, State, fit, initramfs};
 
 const INITIAL_BOOT: &str = "boot does not hold a kvmkit FIT (initial trial boot); run install-gl-rm1pe.sh --promote-boot after verifying the trial";
 const OFFSET: u64 = 16 * 1024;
@@ -255,7 +255,7 @@ impl Controller {
         let bcb = self.bcb()?;
         ensure!(
             !bcb.armed()?,
-            "recovery armed; run rm1pe-bootctl reconcile before installing a trial"
+            "recovery armed; run rm1pe-bootctl reconcile first"
         );
         Ok(bcb)
     }
@@ -302,12 +302,13 @@ impl Controller {
         }
     }
 
-    fn reject_pending(&self) -> Result<()> {
+    fn staging_state(&self) -> Result<Option<State>> {
+        let state = self.state()?;
         ensure!(
-            self.state()?.and_then(|state| state.try_next).is_none(),
-            "one-shot request pending"
+            state.as_ref().and_then(|s| s.try_next).is_none(),
+            "one-shot request pending; complete or cancel it before staging"
         );
-        Ok(())
+        Ok(state)
     }
 
     pub fn stage_trial(
@@ -325,7 +326,7 @@ impl Controller {
             self.check_persist()?;
             ensure!(slot != self.active()?, "refusing to overwrite active slot");
         }
-        self.reject_pending()?;
+        let state = self.staging_state()?;
         let mut target = File::options().read(true).write(true).open(rootfs_dev)?;
         let mut recovery = File::options().write(true).open(&self.recovery_dev)?;
         let primary = File::open(&self.boot_dev)?;
@@ -335,7 +336,6 @@ impl Controller {
             (&bcb.0, TargetRole::Misc),
             (&target, TargetRole::Rootfs),
         ])?;
-        let state = self.state()?;
         let boot = if managed || state.is_some() {
             Some(
                 fit::read_file(&primary)
@@ -355,6 +355,7 @@ impl Controller {
                     "boot does not match running identity"
                 );
             }
+            fit::refresh_block_cache(&target)?;
             if boot.matches_slot(&target, slot.offset())? {
                 let other = slot.other().offset();
                 ensure!(
@@ -375,6 +376,7 @@ impl Controller {
             "short rootfs copy"
         );
         target.sync_all()?;
+        fit::refresh_block_cache(&target)?;
         target.seek(offset)?;
         let mut digest = Sha256::new();
         ensure!(
@@ -498,7 +500,7 @@ impl Controller {
         ensure!(group != running.active, "refusing install on active slot");
         self.check_persist()?;
         if !bcb.armed()? {
-            self.reject_pending()?;
+            self.staging_state()?;
         }
         self.reconcile_locked(&bcb)?;
         ensure!(!bcb.armed()?, "recovery still armed");

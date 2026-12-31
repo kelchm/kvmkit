@@ -266,10 +266,6 @@
               inherit (vmTests) vm-verity-boot vm-verity-corruption vm-persist-degraded vm-same-rootfs-fallback
                 vm-slot-size-mismatch rugix-bundle-check;
               vm-alternate-slot-size = alternateSlots.vm-verity-boot;
-              vm-confirm-trial = (import ./os/tests/vm-verity-boot.nix {
-                inherit pkgs nixpkgs;
-                operatorTrial = true;
-              }).vm-verity-boot;
             };
         in
         targets.checksFor {

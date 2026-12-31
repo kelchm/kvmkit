@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: MIT
 # Verify the default board build, including a file-backed trial update and promotion.
-{ pkgs, packages, appliance }:
+{ pkgs, packages, appliance, ... }:
 
 let
   inherit (pkgs) lib;

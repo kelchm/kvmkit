@@ -40,6 +40,28 @@ pub struct VerifiedFit {
     pub bytes: Vec<u8>,
 }
 
+// A raw partition and its dm-linear aliases can cache different pages.
+// Flushing the writer alone does not invalidate the reader's cached view.
+pub fn refresh_block_cache(file: &File) -> Result<()> {
+    if !file.metadata()?.file_type().is_block_device() {
+        return Ok(());
+    }
+    #[cfg(target_os = "linux")]
+    {
+        use std::os::fd::AsRawFd;
+
+        // Linux UAPI <linux/fs.h>: BLKFLSBUF = _IO(0x12, 97).
+        // SAFETY: the borrowed descriptor is live, and this ioctl takes no pointer.
+        let rc = unsafe { libc::ioctl(file.as_raw_fd(), libc::_IO(0x12, 97), 0) };
+        if rc < 0 {
+            return Err(std::io::Error::last_os_error()).context("refreshing block device cache");
+        }
+        Ok(())
+    }
+    #[cfg(not(target_os = "linux"))]
+    bail!("block device verification requires Linux")
+}
+
 pub fn read(path: &Path) -> Result<VerifiedFit> {
     verify(read_bytes(&File::open(path)?)?)
         .with_context(|| format!("invalid FIT in {}", path.display()))
@@ -210,6 +232,7 @@ impl VerifiedFit {
     }
 
     pub fn verify_rootfs_at(&self, file: &File, base: u64) -> Result<[u8; 32]> {
+        refresh_block_cache(file)?;
         let mut block = [0; BLOCK as usize];
         file.read_exact_at(&mut block, base + self.hash_offset)?;
         self.check_superblock(&block)?;

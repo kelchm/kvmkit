@@ -1,7 +1,8 @@
-{ pkgs, nixpkgs, rootfsSlotMiB ? 512, operatorTrial ? false }:
+{ pkgs, nixpkgs, rootfsSlotMiB ? 512, trial ? null }:
 
 let
   lib = pkgs.lib;
+  operatorTrial = trial != null;
   slotBytes = rootfsSlotMiB * 1024 * 1024;
   mkAppliance = import ../image/mk-appliance.nix { inherit nixpkgs; };
   mkBundleFn = pkgs.callPackage ../updater/mk-bundle.nix { inherit rugix; };
@@ -112,12 +113,7 @@ let
         networking.hostName = "kvm-vm-test";
         kvmkit.appliance.persistDevice = "/dev/vdb";
         kvmkit.appliance.rugixBootController = "${vmTestBootController}";
-        kvmkit.appliance.healthCommit.trialControl = lib.mkIf operatorTrial (
-          import ../../boards/gl-rm1pe/trial-control.nix {
-            inherit pkgs;
-            bootctl = vmTestBootController;
-          }
-        );
+        kvmkit.appliance.healthCommit.trialControl = lib.mkIf operatorTrial (trial.control vmTestBootController);
 
         # Exercise production auth permission checks, TLS on 443, socket activation,
         # and embedded Svelte 5 UI with mock video/HID backends inside QEMU.
@@ -270,6 +266,7 @@ let
               systemctl start "$unit" || fail "explicit confirmation failed"
               grep -Fxq 'promote --expected-fit-sha256=${approvedDigest}' "$state/test-bootctl/ops.log" \
                 || fail "approval did not name the tested image"
+              ${trial.verifyReadback}
               echo "VM_CONFIRM_PASS"
             ''}
 
@@ -461,6 +458,7 @@ let
         -append "console=ttyAMA0 panic=1 ${extraKernelArgs}" \
         -drive file=rootfs.img,format=raw,if=virtio \
         -drive file=persist.ext4,format=raw,if=virtio \
+        ${lib.optionalString operatorTrial trial.drives} \
         -netdev user,id=net0 \
         -device virtio-net-pci,netdev=net0 \
         </dev/null > serial.raw 2>&1 || qemu_rc=$?

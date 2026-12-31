@@ -154,6 +154,29 @@ let
         ;;
     esac
 
+    ${lib.optionalString kvmEnabled ''
+      # Wait for kvmkitd to serve /api/auth/session before committing the slot.
+      ready=0
+      i=0
+      while [ "$i" -lt 60 ]; do
+        # Allow a transient restart without waking a stopped socket service.
+        if ${pkgs.systemd}/bin/systemctl is-active --quiet kvmkitd.service; then
+          code=$(${pkgs.curl}/bin/curl -sSk -o /dev/null -w '%{http_code}' --max-time 2 ${lib.escapeShellArg cfg.healthCommit.probeUrl} || echo "000")
+          if [ "$code" = "200" ]; then
+            ready=1
+            break
+          fi
+        fi
+        sleep 0.5
+        i=$((i + 1))
+      done
+
+      if [ "$ready" -ne 1 ]; then
+        echo "kvmkit-health-commit: kvmkitd did not become healthy on ${cfg.healthCommit.probeUrl}" >&2
+        exit 1
+      fi
+    ''}
+
     ${lib.optionalString config.networking.nftables.enable ''
       if ! ${pkgs.systemd}/bin/systemctl is-active --quiet nftables.service; then
         echo "kvmkit-health-commit: nftables.service is not active; refusing to commit" >&2
@@ -168,31 +191,6 @@ let
       fi
     ''}
 
-    ${lib.optionalString kvmEnabled ''
-      if ! ${pkgs.systemd}/bin/systemctl is-active --quiet kvmkitd.service; then
-        echo "kvmkit-health-commit: kvmkitd is not active" >&2
-        exit 1
-      fi
-
-      # Wait for kvmkitd to serve /api/auth/session before committing the slot.
-      ready=0
-      i=0
-      while [ "$i" -lt 60 ]; do
-        code=$(${pkgs.curl}/bin/curl -sSk -o /dev/null -w '%{http_code}' --max-time 2 ${lib.escapeShellArg cfg.healthCommit.probeUrl} || echo "000")
-        if [ "$code" = "200" ]; then
-          ready=1
-          break
-        fi
-        sleep 0.5
-        i=$((i + 1))
-      done
-
-      if [ "$ready" -ne 1 ]; then
-        echo "kvmkit-health-commit: kvmkitd did not become healthy on ${cfg.healthCommit.probeUrl}" >&2
-        exit 1
-      fi
-    ''}
-
     ${if cfg.rugixBootController != null then ''
       committed_file="$boot_dir/committed"
       current=$(tr -d '[:space:]' < "$committed_file" 2>/dev/null || echo "0")
@@ -200,7 +198,7 @@ let
         # Only the confirmation unit supplies an argument. A failed board
         # check is a health failure, never a successful hold.
         if (( $# > 1 )) || { (( $# == 1 )) && ! [[ "$1" =~ ^[0-9a-f]{64}$ ]]; }; then
-          echo "Expected the approved FIT SHA-256" >&2
+          echo "Expected the approved image SHA-256" >&2
           exit 1
         fi
         state=$(${trialControl} "$@")

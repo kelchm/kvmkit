@@ -60,6 +60,8 @@ A bare `commit` verifies the active group, primary and BCB under lock. It never 
 
 The controller verifies the recovery FIT against the selected root mapping during `post_install`, `set_try_next` and a managed one-shot reboot. Raw staging and Rugix installation refuse an outstanding one-shot selection. Each controller operation uses the `misc` lock. Keep other installers stopped across the entire operation because the lock does not span Rugix’s own writes between callbacks.
 
+The raw root partition and the `dm-linear` halves have separate page caches. An open mapping can return stale bytes after a raw write, and raw reads can miss writes through the mapping. Before inspecting fallback data, verifying root blocks or reading back a raw write, the controller refreshes the block device being read with Linux `BLKFLSBUF`. This requires administrative privileges. Regular image files need no such operation. The [QEMU check](../../boards/gl-rm1pe/verify-trial.nix) keeps both paths open and tests corruption and repair in each direction.
+
 ### Kernel, device tree, and MPP
 
 `platforms/rockchip-rv1126b/kernel.nix` builds `Image` and `$out/dtbs/rockchip/rv1126bp-gl-rm1pe.dtb` from `rockchip-linux/kernel` `develop-6.12` (`470f9dccbdc42e7b8a824d0a5c5640a10e9457d2`), merging `platforms/rockchip-rv1126b/config/appliance-6.12.config` over `rv1126b_defconfig` and asserting at build time that required symbols resolve to `y` while `CONFIG_EMBEDDED`, `CONFIG_IO_URING`, and `CONFIG_WERROR` remain disabled. Five isolated `GPL-2.0-only` patches under `platforms/rockchip-rv1126b/patches/` apply cleanly:
