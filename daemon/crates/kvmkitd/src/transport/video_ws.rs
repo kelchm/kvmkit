@@ -10,7 +10,7 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use axum::extract::ws::{CloseFrame, Message, WebSocket, close_code};
-use futures_util::{SinkExt, StreamExt};
+use futures_util::{SinkExt, StreamExt, stream::SplitStream};
 use kvmkit_core::protocol::BinaryVideoFrame;
 use kvmkit_core::traits::CaptureSource;
 use tokio::sync::{Notify, broadcast};
@@ -147,6 +147,24 @@ fn client_msg_oversize(msg: &Message) -> bool {
     len > VIDEO_MAX_CLIENT_MSG_BYTES
 }
 
+enum End {
+    PeerClose,
+    Close(u16, &'static str),
+    Disconnected,
+}
+
+async fn read_client(rx: &mut SplitStream<WebSocket>) -> End {
+    while let Some(Ok(msg)) = rx.next().await {
+        if matches!(msg, Message::Close(_)) {
+            return End::PeerClose;
+        }
+        if client_msg_oversize(&msg) {
+            return End::Close(close_code::SIZE, "client message too large");
+        }
+    }
+    End::Disconnected
+}
+
 /// Serve an authenticated `/api/ws/video` connection until disconnect, error, write timeout,
 /// oversize client message, or principal cancellation.
 ///
@@ -203,101 +221,62 @@ pub async fn serve_video_ws(
     });
 
     let (mut ws_tx, mut ws_rx) = ws.split();
-    let (rx_done_tx, mut rx_done_rx) =
-        tokio::sync::oneshot::channel::<Option<(u16, &'static str)>>();
-    let rx_token = pump_cancel.child_token();
-
-    // Dedicated reader validates client message caps and close frames without cancelling
-    // an in-flight binary video frame write on `ws_tx`.
-    let rx_task = tokio::spawn(async move {
-        let mut close_reason = None;
-        loop {
-            let incoming = tokio::select! {
-                biased;
-                _ = rx_token.cancelled() => break,
-                msg = ws_rx.next() => msg,
-            };
-            match incoming {
-                Some(Ok(Message::Close(_))) | None | Some(Err(_)) => break,
-                Some(Ok(msg)) => {
-                    if client_msg_oversize(&msg) {
-                        close_reason = Some((close_code::SIZE, "client message too large"));
-                        break;
-                    }
-                }
+    // Poll both halves in one task so shutdown retains the reader for the close handshake.
+    // Ordinary inbound messages must not interrupt a partially written video frame.
+    let end = loop {
+        let frame = ring.lock().expect("video ring lock poisoned").pop_front();
+        let payload = frame.map(|frame| frame.encode());
+        let write = async {
+            if let Some(payload) = payload {
+                tokio::time::timeout(VIDEO_WRITE_DEADLINE, ws_tx.send(Message::Binary(payload)))
+                    .await
+            } else {
+                notify.notified().await;
+                Ok(Ok(()))
             }
-        }
-        let _ = rx_done_tx.send(close_reason);
-    });
-
-    let mut close_code_opt: Option<(u16, &'static str)> = None;
-
-    loop {
-        let next_frame = {
-            let mut guard = ring.lock().expect("video ring lock poisoned");
-            guard.pop_front()
         };
-
-        if let Some(frame) = next_frame {
-            let payload = frame.encode();
-            let send_outcome = tokio::select! {
-                biased;
-                _ = cancel.cancelled() => {
-                    close_code_opt = Some((close_code::POLICY, "session revoked"));
-                    break;
-                }
-                rx_res = &mut rx_done_rx => {
-                    close_code_opt = rx_res.ok().flatten();
-                    break;
-                }
-                res = tokio::time::timeout(VIDEO_WRITE_DEADLINE, ws_tx.send(Message::Binary(payload))) => res,
-            };
-
-            match send_outcome {
+        tokio::select! {
+            biased;
+            _ = cancel.cancelled() => break End::Close(close_code::POLICY, "session revoked"),
+            end = read_client(&mut ws_rx) => break end,
+            result = write => match result {
                 Ok(Ok(())) => {}
                 Ok(Err(e)) => {
                     debug!("video ws send failed: {e}");
-                    break;
+                    break End::Disconnected;
                 }
                 Err(_) => {
-                    debug!(
-                        "video ws write exceeded {:?} deadline",
-                        VIDEO_WRITE_DEADLINE
-                    );
-                    close_code_opt = Some((close_code::POLICY, "write timeout"));
-                    break;
+                    debug!("video ws write exceeded {:?} deadline", VIDEO_WRITE_DEADLINE);
+                    break End::Close(close_code::POLICY, "write timeout");
                 }
-            }
-        } else {
-            tokio::select! {
-                biased;
-                _ = cancel.cancelled() => {
-                    close_code_opt = Some((close_code::POLICY, "session revoked"));
-                    break;
-                }
-                rx_res = &mut rx_done_rx => {
-                    close_code_opt = rx_res.ok().flatten();
-                    break;
-                }
-                _ = notify.notified() => {}
             }
         }
-    }
+    };
 
     pump_cancel.cancel();
     let _ = pump_task.await;
-    let _ = rx_task.await;
 
-    if let Some((code, reason)) = close_code_opt {
-        let _ = tokio::time::timeout(
-            Duration::from_millis(250),
-            ws_tx.send(Message::Close(Some(CloseFrame {
-                code,
-                reason: reason.into(),
-            }))),
-        )
-        .await;
-    }
+    // Share the existing close budget between writing Close and reading its reply.
+    // Dropping TCP with an unread peer Close can reset an otherwise healthy connection.
+    let _ = tokio::time::timeout(Duration::from_millis(250), async {
+        match end {
+            End::PeerClose => {
+                // Tungstenite queued the reply when it read the peer's Close.
+                let _ = ws_tx.flush().await;
+            }
+            End::Close(code, reason) => {
+                let close = Message::Close(Some(CloseFrame {
+                    code,
+                    reason: reason.into(),
+                }));
+                if ws_tx.send(close).await.is_ok() {
+                    let _ = read_client(&mut ws_rx).await;
+                }
+            }
+            End::Disconnected => {}
+        }
+    })
+    .await;
 }
 
 #[cfg(test)]

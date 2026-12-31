@@ -549,3 +549,73 @@ async fn ws_key_combo_respects_principal_revocation_and_shutdown_cancels_tokens(
     server.shutdown().await;
     assert!(ident2.cancel.is_cancelled());
 }
+
+#[tokio::test]
+async fn video_websocket_completes_both_close_handshakes() {
+    use futures_util::{SinkExt, StreamExt};
+    use kvmkitd::api::SESSION_COOKIE_NAME;
+    use tokio_tungstenite::tungstenite::{
+        Message, client::IntoClientRequest, protocol::frame::coding::CloseCode,
+    };
+
+    let tmp = tempfile::tempdir().unwrap();
+    let server = kvmkitd::start_server(test_config(tmp.path(), true), Some("video-test".into()))
+        .await
+        .unwrap();
+    let addr = server.listen_addr;
+    let (cookie, _) = server
+        .state
+        .auth
+        .login("127.0.0.1".parse().unwrap(), "video-test", None)
+        .await
+        .unwrap();
+    let mut req = format!("ws://{addr}/api/ws/video")
+        .into_client_request()
+        .unwrap();
+    req.headers_mut()
+        .insert("Origin", format!("http://{addr}").parse().unwrap());
+    req.headers_mut().insert(
+        "Cookie",
+        format!("{SESSION_COOKIE_NAME}={cookie}").parse().unwrap(),
+    );
+
+    tokio::time::timeout(Duration::from_secs(5), async {
+        for logout in [false, true] {
+            let (mut ws, _) = tokio_tungstenite::connect_async(req.clone()).await.unwrap();
+            assert!(matches!(ws.next().await, Some(Ok(Message::Binary(_)))));
+            if logout {
+                server.state.auth.logout(&cookie);
+            } else {
+                ws.close(None).await.unwrap();
+            }
+
+            // Video already in flight may precede the Close frame.
+            let frame = loop {
+                match ws.next().await {
+                    Some(Ok(Message::Binary(_))) => continue,
+                    Some(Ok(Message::Close(frame))) => break frame,
+                    other => panic!("expected video close frame, got {other:?}"),
+                }
+            };
+            if logout {
+                let frame = frame.expect("revocation reason");
+                assert_eq!(frame.code, CloseCode::Policy);
+                assert_eq!(frame.reason, "session revoked");
+                // Tungstenite has queued our reply but won't write it until flushed.
+                assert_eq!(
+                    server.state.limiter.viewers_direct(),
+                    1,
+                    "dropped before close reply"
+                );
+                ws.flush().await.unwrap();
+            } else {
+                assert!(frame.is_none(), "expected the empty Close to be echoed");
+            }
+            assert!(ws.next().await.is_none());
+            assert_eq!(server.state.limiter.viewers_direct(), 0);
+        }
+    })
+    .await
+    .expect("video close handshake stalled");
+    server.shutdown().await;
+}
