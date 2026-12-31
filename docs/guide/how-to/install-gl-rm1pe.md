@@ -38,7 +38,7 @@ On the test unit, sparse copies of partition reads fit in a private directory on
 
 ## Prepare the tools
 
-[Build the image](build-gl-rm1pe.md) with an SSH key you can use, and keep the site's lock file. Use the same upstream revision for the image, [installer](../../../scripts/install-gl-rm1pe.sh) and controller. The installation environment needs Bash 4+, GNU coreutils and util-linux `blockdev`. The stock system cannot run a standalone copy of the dynamically linked Nix package without its Nix store closure.
+[Build the image](build-gl-rm1pe.md) with an SSH key you can use, and keep the site's lock file. Use the same upstream revision for the image, [installer](../../../scripts/install-gl-rm1pe.sh) and controller. The installation environment needs Bash 4+, GNU coreutils, `cmp` and util-linux `blockdev`. The stock system cannot run a standalone copy of the dynamically linked Nix package without its Nix store closure.
 
 For a standalone controller, run the following in a kvmkit source checkout at the revision recorded in the site lock file. This path uses rustup, Rust 1.89 or newer and Rust’s bundled linker.
 
@@ -59,6 +59,7 @@ On **stock Linux**, inspect the disk and check the tools before transferring the
 bash --version
 sha256sum --version
 stat --version
+command -v cmp
 blockdev --version
 ls -l /dev/disk/by-partlabel/
 lsblk -b -o NAME,SIZE,START,PARTLABEL,FSTYPE,MOUNTPOINT
@@ -96,7 +97,17 @@ The expected targets are slot B at offset 536870912 of `rootfs` and the `recover
 
 The installer prints `reboot recovery`. This works only with a utility that forwards the recovery reason to the kernel. An ordinary reboot selects the stock primary when no persistent request is armed.
 
-The tested GL-RM1PE used the standalone controller to request one recovery boot. The following command set is specific to a **first install with stock primary and a verified trial in B**. Keep the request in a new temporary directory. Never write this trial request to the persistent controller state. Run the controller from an executable directory in RAM, for example `/tmp` on the tested unit. Stop writers and unmount any separate backup or staging storage first.
+The tested GL-RM1PE used the standalone controller to request one recovery boot. Use the following steps only for a **first install with stock primary and a verified trial in B**. From the working directory, copy the controller into a fresh, private directory on an executable RAM filesystem. The tested unit used `/tmp`. Verify that this directory is on a separate filesystem from any staging media you will unmount.
+
+```sh
+once=$(mktemp -d /tmp/kvmkit-once.XXXXXXXX) &&
+  install -m 0700 ./rm1pe-bootctl "$once/rm1pe-bootctl" &&
+  cmp ./rm1pe-bootctl "$once/rm1pe-bootctl" &&
+  cd "$once" &&
+  "$once/rm1pe-bootctl" check-safe-for-trial
+```
+
+Stop on any error. Keep this shell open, stop writers and unmount separate backup or staging storage. The request belongs in the temporary directory. Never write it to the persistent controller state.
 
 **The final command reboots the appliance immediately.** On stock Linux without systemd, the controller calls `sync` and requests a kernel restart with the recovery reason. It does not stop services or unmount filesystems for you.
 
@@ -104,10 +115,10 @@ The tested GL-RM1PE used the standalone controller to request one recovery boot.
 (
   set -eu
   umask 077
-  ./rm1pe-bootctl check-safe-for-trial
-  once=$(mktemp -d /tmp/kvmkit-once.XXXXXXXX)
+  test "$PWD" = "${once:?Missing temporary directory}"
+  "$once/rm1pe-bootctl" check-safe-for-trial
   printf '%s\n' '{"default_group":"a","try_next":"b"}' > "$once/request.json"
-  ./rm1pe-bootctl --persist-state-file "$once/request.json" reboot
+  "$once/rm1pe-bootctl" --persist-state-file "$once/request.json" reboot
 )
 ```
 

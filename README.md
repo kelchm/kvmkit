@@ -23,7 +23,7 @@ Other GL.iNet models, Raspberry Pi boards, and other single-board computers are 
 
 - **Installation.** Verified on one GL-RM1PE unit through a one-shot recovery trial and explicit promotion to normal boot with a verified read-only root filesystem, leaving stock U-Boot and the stock partition layout untouched.
 - **Video.** 1080p60 Direct video (WebCodecs over WebSocket) measured about 59.8 fps on one unit. 1440p60 input works below 60 fps. WebRTC runs over one UDP port (3478 by default) with no external relays, and PNG snapshots work on demand.
-- **USB input and media.** Keyboard, absolute and relative mouse, and read-only `.iso` or `.img` attach and detach passed against a Linux target. USB stays keyboard-and-mouse only until an image is attached.
+- **USB input and media.** Keyboard, absolute and relative mouse, and read-only ISO attach and detach passed against a Linux target (read-only `.img` files are also accepted, without a recorded hardware attach). USB stays keyboard-and-mouse only until an image is attached.
 - **Hotkey switches.** One switch was tested across two channels. Hotkey switches have no port readback, so the console shows the last requested port and observed HDMI transitions. Verify the screen before typing.
 - **Missing or unverified.** Hardware HDMI audio is unavailable (mock mode sends silent Opus only). Factory backup restore, physical power loss during promotion or updates, a follow-up A/B update, hardware watchdog reset, and firmware setup screens remain unverified on hardware (root corruption and degraded-persist fallback run in QEMU/KVM).
 
