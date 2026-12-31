@@ -6,7 +6,9 @@ An immutable, `dm-verity`-verified A/B operating system, Rust KVM daemon, and we
 
 ## Where it stands
 
-`kvmkit` v1 is implemented across the daemon (`kvmkitd` + `kvmkitctl`), Svelte 5 web console, NixOS immutable `dm-verity` / `rugix-ctrl` OS base, and Rockchip RV1126B-P / GL-RM1PE platform, FIT, and `rm1pe-bootctl` stack. Static checks, Rust unit/integration suites, Playwright console tests, and `aarch64-linux` QEMU `dm-verity` / A/B commit / corruption-panic / degraded-`/persist` VM runs pass; real-hardware bring-up on a physical GL-RM1PE remains unverified (`[hardware]`) until physical recovery checks and a one-shot `recovery`-slot trial boot are executed.
+`kvmkit` v1 is implemented across the daemon (`kvmkitd` + `kvmkitctl`), Svelte 5 web console, NixOS immutable `dm-verity` / `rugix-ctrl` OS base, and Rockchip RV1126B-P / GL-RM1PE platform, FIT, and `rm1pe-bootctl` stack. Static checks, Rust unit/integration suites, Playwright console tests, and `aarch64-linux` QEMU `dm-verity` / A/B commit / corruption-panic / degraded-`/persist` VM runs pass.
+
+A physical GL-RM1PE booted the one-shot `recovery` slot under stock U-Boot with a verified root filesystem. Direct 1080p60 video required temporary capture configuration on the trial board. See [board verification limits](docs/internals/boot-rm1pe.md#known-limits) and [capture prerequisites](docs/internals/daemon.md#known-limits).
 
 First target hardware: **GL.iNet Comet PoE (GL-RM1PE, Rockchip RV1126B-P)**, with multi-board abstractions designed from day one for additional 64-bit boards.
 

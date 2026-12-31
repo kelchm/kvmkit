@@ -1789,6 +1789,39 @@ mod linux_capture {
         Box::new(SoftwareIpcmEncoder::default())
     }
 
+    /// Capture already paces native-rate video. For lower caps, keep the
+    /// sampling grid independent of dequeue jitter and pick the nearest frame.
+    #[derive(Default)]
+    struct FramePacer {
+        next: Option<(u16, Instant)>,
+    }
+
+    impl FramePacer {
+        fn accept(&mut self, now: Instant, source_fps: u16, cap: u16, force_idr: bool) -> bool {
+            if cap >= source_fps {
+                self.next = None;
+                return true;
+            }
+            let period = Duration::from_secs_f64(1.0 / f64::from(cap));
+            let mut due = now;
+            if !force_idr
+                && let Some((previous_cap, next)) = self.next
+                && previous_cap == cap
+            {
+                let half_frame = Duration::from_secs_f64(0.5 / f64::from(source_fps));
+                if now + half_frame < next {
+                    return false;
+                }
+                // Do not accumulate catch-up work after a stall.
+                if now < next + period {
+                    due = next;
+                }
+            }
+            self.next = Some((cap, due + period));
+            true
+        }
+    }
+
     fn stream_while_subscribed(inner: &V4l2Inner, cancel: &CancellationToken) {
         let _guard = StreamDeviceGuard {
             guard: Some(inner.device_lock.lock().expect("v4l2 device lock poisoned")),
@@ -1829,7 +1862,7 @@ mod linux_capture {
             initial_bitrate,
         );
         let mut last_reprobe = Instant::now();
-        let mut last_frame_at: Option<Instant> = None;
+        let mut pacer = FramePacer::default();
         let mut first_frame = true;
 
         while !cancel.is_cancelled() && inner.video_tx.receiver_count() > 0 {
@@ -1841,14 +1874,14 @@ mod linux_capture {
                 }
             }
 
-            let (max_fps, bitrate_cap_kbps, force_idr) = {
+            let (source_fps, max_fps, bitrate_cap_kbps, force_idr) = {
                 let mut st = inner.state.lock().expect("v4l2 state lock poisoned");
                 if !st.signal {
                     break;
                 }
                 let idr = st.idr_requested || first_frame;
                 st.idr_requested = false;
-                (st.max_fps.max(1), st.bitrate_cap_kbps, idr)
+                (st.fps, st.max_fps.max(1), st.bitrate_cap_kbps, idr)
             };
 
             if bitrate_cap_kbps != applied_bitrate_cap {
@@ -1868,32 +1901,28 @@ mod linux_capture {
             };
 
             let now = Instant::now();
-            let min_interval = Duration::from_secs_f64(1.0 / f64::from(max_fps));
-            if !force_idr
-                && let Some(prev) = last_frame_at
-                && now.duration_since(prev) < min_interval
-            {
+            if !pacer.accept(now, source_fps, max_fps, force_idr) {
                 continue;
             }
-            last_frame_at = Some(now);
-
-            // Cache latest NV12 frame and wake any waiting `/api/snapshot` callers immediately.
-            inner.cache.store(
-                stream.format.width,
-                stream.format.height,
-                stream.format.color,
-                nv12.clone(),
-                now,
-            );
 
             let pts_us = inner.started_at.elapsed().as_micros() as u64;
-            match encoder.encode_nv12(
+            let encoded = encoder.encode_nv12(
                 &nv12,
                 stream.format.width,
                 stream.format.height,
                 pts_us,
                 force_idr,
-            ) {
+            );
+            // The encoder has finished borrowing the pixels. Keep the captured
+            // frame available to snapshots even if encoding failed.
+            inner.cache.store(
+                stream.format.width,
+                stream.format.height,
+                stream.format.color,
+                nv12,
+                now,
+            );
+            match encoded {
                 Ok(mut frame) => {
                     if first_frame {
                         frame.flags |= VIDEO_FLAG_CONFIG;
@@ -2105,6 +2134,40 @@ mod linux_capture {
             st.edid_mode = mode.to_string();
             Ok(())
         }
+    }
+
+    #[test]
+    fn pacing_tracks_source_cadence_despite_dequeue_jitter() {
+        let start = Instant::now();
+        for cap in [1, 24, 30, 50, 59, 60] {
+            let mut pacer = FramePacer::default();
+            let accepted = (0..600)
+                .filter(|i| {
+                    let jitter = [0, 900, 200, 1_300][i % 4];
+                    let now = start + Duration::from_micros(*i as u64 * 1_000_000 / 60 + jitter);
+                    pacer.accept(now, 60, cap, false)
+                })
+                .count();
+            assert_eq!(accepted, usize::from(cap) * 10, "cap {cap}");
+        }
+    }
+
+    #[test]
+    fn pacing_restarts_on_idr_cap_change_and_stall() {
+        let start = Instant::now();
+        let mut pacer = FramePacer::default();
+        let mut accept =
+            |ms, cap, idr| pacer.accept(start + Duration::from_millis(ms), 60, cap, idr);
+        assert!(accept(0, 10, false));
+        assert!(!accept(17, 10, false));
+        assert!(accept(33, 10, true));
+        assert!(!accept(100, 10, false));
+        assert!(accept(117, 30, false));
+        assert!(!accept(133, 30, false));
+        assert!(accept(150, 60, false));
+        assert!(accept(167, 30, false));
+        assert!(accept(900, 30, false));
+        assert!(!accept(917, 30, false));
     }
 }
 
