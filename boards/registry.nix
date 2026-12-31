@@ -10,6 +10,7 @@
     bootFormat = "rockchip-fit";
     identification = "manual";
     layoutVersion = 1;
+    rootfsSlotMiB = 512;
 
     module = ./gl-rm1pe/board.nix;
     builder = import ./gl-rm1pe/image.nix;

@@ -1,5 +1,6 @@
 { lib
 , runCommand
+, replaceVars
 , pkgsStatic
 , cpio
 , zstd
@@ -19,7 +20,13 @@
 , compression ? "zstd" # "zstd" | "gzip" | "none"
 }:
 
+assert lib.assertMsg ((import ../image/slot-size.nix).validBytes (rootfsImage.maxBytes or null))
+  "Expected a root filesystem with a valid slot size in bytes";
+
 let
+  # Bake the packer's exact limit into /init, which the FIT boot fingerprint covers.
+  initScript = replaceVars ./init.sh { rootfsSlotBytes = toString rootfsImage.maxBytes; };
+
   emptyFirmware = runCommand "kvmkit-empty-firmware" { } "mkdir -p $out/lib/firmware";
 
   # pkgsStatic.lvm2 defaults to onlyLib = true (libdevmapper.a only); build static dmsetup directly.
@@ -65,6 +72,7 @@ if (fitKernel == null) != (fitDtb == null) then
   throw "mk-initramfs: fitKernel and fitDtb must both be null or both be set"
 else
 runCommand "${name}" {
+  passthru = { inherit initScript; };
   nativeBuildInputs = [
     cpio
     zstd
@@ -81,7 +89,7 @@ broken_system_clock = true
 EOF
   chmod 0444 root/etc/e2fsck.conf
 
-  install -m 0755 ${./init.sh} root/init
+  install -m 0755 ${initScript} root/init
   install -m 0755 ${pkgsStatic.busybox}/bin/busybox root/bin/busybox
   install -m 0755 ${pkgsStatic.cryptsetup.bin}/bin/veritysetup root/bin/veritysetup
   install -m 0755 ${dmsetupStatic}/bin/dmsetup root/bin/dmsetup

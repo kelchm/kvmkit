@@ -11,15 +11,19 @@
 , toplevel
 , boardId ? "generic"
 , securityEpoch ? 1
-, maxBytes ? 536870912 # 512 MiB A/B half ceiling
+, maxBytes
 , saltSeed ? null
 }:
+
+assert lib.assertMsg ((import ../image/slot-size.nix).validBytes maxBytes)
+  "Expected a positive 4 KiB-aligned root filesystem slot size in bytes";
 
 let
   ci = closureInfo { rootPaths = [ toplevel ]; };
   seedStr = if saltSeed != null then saltSeed else "${boardId}:${toString securityEpoch}:${toString toplevel}";
 in
 runCommand "${name}-erofs-verity" {
+  passthru = { inherit maxBytes; };
   nativeBuildInputs = [
     erofs-utils
     cryptsetup

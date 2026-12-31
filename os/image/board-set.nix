@@ -18,9 +18,11 @@ let
       "Unknown support level for ${id}";
     assert lib.assertMsg (builtins.isInt (def.layoutVersion or null) && def.layoutVersion > 0)
       "Invalid layout version for ${id}";
+    assert lib.assertMsg (!(def ? rootfsSlotMiB) || (import ./slot-size.nix).validMiB def.rootfsSlotMiB)
+      "Invalid root filesystem slot size for ${id}";
     {
       inherit (def) manufacturer model platform system supportLevel layoutVersion bootFormat identification;
-    }
+    } // lib.optionalAttrs (def ? rootfsSlotMiB) { inherit (def) rootfsSlotMiB; }
   ) definitions;
 
   mkBoard = { boardId, extraModules ? [ ] }:

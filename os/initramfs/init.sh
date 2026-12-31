@@ -53,10 +53,10 @@ fi
 [ -n "${TOTAL_BYTES:-}" ] || fail "TOTAL_BYTES unset in /slot.env"
 [ -n "${TOPLEVEL:-}" ] || fail "TOPLEVEL unset in /slot.env"
 
-# Enforce hard 512 MiB A/B slot half ceiling before touching device-mapper.
-MAX_SLOT_BYTES=536870912
+# The builder fixes the geometry before packaging this script.
+MAX_SLOT_BYTES=@rootfsSlotBytes@
 if [ "$TOTAL_BYTES" -gt "$MAX_SLOT_BYTES" ]; then
-  fail "TOTAL_BYTES ($TOTAL_BYTES) exceeds 512 MiB slot ceiling"
+  fail "TOTAL_BYTES ($TOTAL_BYTES) exceeds $MAX_SLOT_BYTES byte slot ceiling"
 fi
 
 resolve_block_dev() {
@@ -96,12 +96,18 @@ PERSIST_SPEC="${PERSIST_DEV:-PARTLABEL=userdata}"
 
 rootfs_dev=$(resolve_block_dev "$ROOTFS_SPEC" 100) || fail "rootfs device not found: $ROOTFS_SPEC"
 
-# Map the 1 GiB raw rootfs device into two exact 512 MiB (1,048,576 sector) dm-linear halves.
+# Device mapper measures offsets and lengths in 512-byte sectors.
+slot_sectors=$((MAX_SLOT_BYTES / 512))
+device_bytes=$(blockdev --getsize64 "$rootfs_dev") || fail "cannot read rootfs device size"
+expected_bytes=$((2 * MAX_SLOT_BYTES))
+[ "$device_bytes" = "$expected_bytes" ] \
+  || fail "rootfs device size does not match two slots (got $device_bytes bytes, expected $expected_bytes)"
+
 # Both halves remain writable at the dm-linear layer so rugix-ctrl can write the inactive slot,
 # while the active half is exclusively bound read-only underneath dm-verity (/dev/mapper/nix-store).
-dmsetup create --noudevsync rootfs-a --table "0 1048576 linear $rootfs_dev 0" \
+dmsetup create --noudevsync rootfs-a --table "0 $slot_sectors linear $rootfs_dev 0" \
   || fail "dmsetup create rootfs-a failed"
-dmsetup create --noudevsync rootfs-b --table "0 1048576 linear $rootfs_dev 1048576" \
+dmsetup create --noudevsync rootfs-b --table "0 $slot_sectors linear $rootfs_dev $slot_sectors" \
   || fail "dmsetup create rootfs-b failed"
 dmsetup mknodes || fail "dmsetup mknodes failed"
 

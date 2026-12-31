@@ -4,6 +4,10 @@
 
 { extraModules ? [ ] }:
 
+# Both the installer and rm1pe-bootctl require the stock 1 GiB partition.
+assert nixpkgs.lib.assertMsg (board.layoutVersion == 1 && board.rootfsSlotMiB == 512)
+  "GL-RM1PE layout 1 requires two 512 MiB root filesystem slots";
+
 let
   inherit (board) system;
   pkgs = import nixpkgs { inherit system; };
@@ -13,6 +17,7 @@ let
 
   appliance = mkAppliance {
     inherit system extraModules boardId;
+    inherit (board) rootfsSlotMiB;
     rootfsDev = "PARTLABEL=rootfs";
     persistDev = "PARTLABEL=userdata";
     failPanic = true;
