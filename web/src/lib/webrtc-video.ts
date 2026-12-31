@@ -62,7 +62,11 @@ export function webRtcVideo(
     if (!playing) {
       const now = performance.now()
       if (!hasSignal()) waitingSince = undefined
-      else if (now - (waitingSince ??= now) >= 20000) return connectionFailed()
+      else if (now - (waitingSince ??= now) >= 20000) {
+        if (peer.iceConnectionState === 'checking' || peer.connectionState === 'connecting')
+          return connectionFailed()
+        return fail(new Error('WebRTC video did not start.'))
+      }
     }
     const report = await peer.getStats().catch(() => null)
     if (signal.aborted) return

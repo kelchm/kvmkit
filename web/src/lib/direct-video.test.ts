@@ -4,11 +4,15 @@ import { directVideo } from './direct-video'
 function start() {
   vi.useFakeTimers()
   vi.stubGlobal('window', globalThis)
+  vi.stubGlobal('document', { hidden: false })
   vi.stubGlobal('VideoDecoder', class {})
   vi.stubGlobal('location', new URL('https://console.example.test/'))
   const fetch = vi.fn(async () => Response.json({}))
   vi.stubGlobal('fetch', fetch)
-  const socket = { close: vi.fn() }
+  const socket = {
+    close: vi.fn(),
+    onmessage: null as ((event: { data: ArrayBuffer }) => void) | null,
+  }
   const worker = {
     postMessage: vi.fn(),
     terminate: vi.fn(),
@@ -63,4 +67,46 @@ it.each([true, false])('reports whether Direct ever played (%s) before giving up
   expect(socket.close).toHaveBeenCalledOnce()
   expect(worker.terminate).toHaveBeenCalledOnce()
   expect(vi.getTimerCount()).toBe(0)
+})
+
+function deliverFor(socket: ReturnType<typeof start>['socket'], seconds: number) {
+  for (let i = 0; i < seconds; i++) {
+    socket.onmessage?.({ data: new ArrayBuffer(32) })
+    vi.advanceTimersByTime(1000)
+  }
+}
+
+it.each([true, false])('bounds an unresponsive decoder with prior playback %s', (played) => {
+  const { send, worker, socket, fallback } = start()
+  if (played) {
+    send('drawn')
+    vi.advanceTimersByTime(1000)
+  }
+  deliverFor(socket, 5)
+  expect(worker.postMessage).toHaveBeenCalledWith('retry')
+  deliverFor(socket, 4)
+  expect(fallback).not.toHaveBeenCalled()
+  deliverFor(socket, 1)
+  expect(fallback).toHaveBeenCalledExactlyOnceWith(played)
+  expect(vi.getTimerCount()).toBe(0)
+})
+
+it('does not count a quiet socket or recovered picture as a stalled decoder', () => {
+  const { send, socket, stop, fallback } = start()
+  deliverFor(socket, 6)
+  vi.advanceTimersByTime(30000)
+  deliverFor(socket, 6)
+  send('drawn')
+  deliverFor(socket, 6)
+  expect(fallback).not.toHaveBeenCalled()
+  stop?.()
+})
+
+it('ignores time in a hidden tab when deciding whether the decoder stalled', () => {
+  const { socket, fallback, stop, worker } = start()
+  vi.stubGlobal('document', { hidden: true })
+  deliverFor(socket, 30)
+  expect(worker.postMessage).not.toHaveBeenCalledWith('retry')
+  expect(fallback).not.toHaveBeenCalled()
+  stop?.()
 })

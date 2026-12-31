@@ -37,8 +37,9 @@ function render(frame: VideoFrame) {
   }
 }
 
-self.onmessage = ({ data }: MessageEvent<OffscreenCanvas | ArrayBuffer | 'reset'>) => {
+self.onmessage = ({ data }: MessageEvent<OffscreenCanvas | ArrayBuffer | 'reset' | 'retry'>) => {
   if (data === 'reset') return reset()
+  if (data === 'retry') return recover()
   if (!(data instanceof ArrayBuffer)) {
     const ctx = data.getContext('2d', { alpha: false })
     if (!ctx || typeof VideoDecoder === 'undefined') return postMessage('fallback')
@@ -70,8 +71,8 @@ self.onmessage = ({ data }: MessageEvent<OffscreenCanvas | ArrayBuffer | 'reset'
       }
     }
     if (!decoder) return
-    // Let queued frames finish. Later deltas may depend on the dropped frame,
-    // so wait for a fresh keyframe without counting a decoder failure.
+    // Queued frames can still draw until the next keyframe. Deltas may
+    // depend on the dropped frame, so skip them without counting a failure.
     if (decoder.decodeQueueSize > 5) {
       awaitingKeyframe = true
       return postMessage('idr')

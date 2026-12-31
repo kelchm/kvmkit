@@ -28,11 +28,17 @@ export function directVideo(
   let stopped = false
   let played = false
   let lastIdr = -Infinity
+  let stalledTicks = 0
   let delay = 500
   let bytes = 0,
     frames = 0,
     last = performance.now()
   const timer = window.setInterval(() => {
+    // Backpressure can be brief, but a decoder can also stop producing
+    // output without raising an error. Count only visible, busy seconds.
+    stalledTicks = bytes > 0 && frames === 0 && !document.hidden ? stalledTicks + 1 : 0
+    if (stalledTicks === 5) worker.postMessage('retry')
+    if (stalledTicks === 10) return triggerFallback()
     const now = performance.now()
     const dt = now - last
     if (dt > 0) {
@@ -87,6 +93,7 @@ export function directVideo(
     }
     ws.onclose = () => {
       if (stopped) return
+      stalledTicks = bytes = frames = 0
       connected(false)
       worker.postMessage('reset')
       retry = window.setTimeout(connect, delay)

@@ -201,6 +201,25 @@ test('a failed decoder after playback stays on Direct until the viewer retries',
   expect(offers).toBe(0)
 })
 
+test('automatic fallback does not override a manual Direct selection', { tag: '@video' }, async ({
+  page,
+  daemon,
+}) => {
+  await page.addInitScript(() => {
+    Object.defineProperty(window, 'VideoDecoder', { value: undefined })
+  })
+  await page.goto(daemon.url)
+  await page.getByLabel('Password').fill(daemon.password)
+  await page.getByRole('button', { name: 'Sign in' }).click()
+  const transport = page.getByRole('button', { name: 'Transport' })
+  await expect(transport).toHaveText('WebRTC')
+  await transport.click()
+  await page.getByRole('button', { name: 'Direct · WebCodecs' }).click()
+  await expect(page.getByText('Direct video unavailable.')).toBeVisible()
+  await expect(transport).toHaveText('Direct')
+  await expect(page.locator('video#video')).toHaveCount(0)
+})
+
 test('silent WebRTC can be retried over Direct', { tag: '@video' }, async ({ page, daemon }, info) => {
   const errors = await watchBrowser(page)
   await page.clock.install()
@@ -208,6 +227,7 @@ test('silent WebRTC can be retried over Direct', { tag: '@video' }, async ({ pag
     // Model a peer that never delivers media and never emits a failed ICE state.
     Object.defineProperty(window, 'RTCPeerConnection', {
       value: class {
+        iceConnectionState = 'checking'
         addTransceiver() {}
         createOffer() {
           return new Promise(() => {})

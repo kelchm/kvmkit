@@ -201,6 +201,7 @@
     if (result.warning && sw.last_requested_port && (signal || sw.evidence === 'timeout'))
       void request(sw.last_requested_port)
     else {
+      allowInitialFallback = false
       videoError = ''
       restart++
       void run(api.forceIdr)

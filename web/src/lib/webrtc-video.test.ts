@@ -64,6 +64,13 @@ it('keeps the first-frame deadline separate from time spent without HDMI', async
   expect(vi.getTimerCount()).toBe(0)
 })
 
+it('does not blame UDP when ICE connected but playback never started', async () => {
+  const { peer, failed } = waitingPeer()
+  peer.iceConnectionState = 'connected'
+  await vi.advanceTimersByTimeAsync(20000)
+  expect(failed.mock.calls[0][0].message).toBe('WebRTC video did not start.')
+})
+
 it('reports an ICE failure immediately and ignores events after teardown', () => {
   const { peer, failed, stop } = waitingPeer()
   const notify = peer.oniceconnectionstatechange!

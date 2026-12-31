@@ -114,3 +114,18 @@ it('forgets the old stream on reconnect and waits for a fresh keyframe', async (
   decoder().draw()
   expect(notices).toEqual(['drawn'])
 })
+
+it('retries a stalled decoder without a hardware preference', async () => {
+  const { send, decoder, notices } = await worker()
+  send(accessUnit(key))
+  const first = decoder()
+  send('retry')
+  expect(first.close).toHaveBeenCalledOnce()
+  expect(notices).toEqual(['idr'])
+  send(accessUnit(key))
+  expect(decoder().configure).toHaveBeenCalledWith(
+    expect.objectContaining({ hardwareAcceleration: 'no-preference' }),
+  )
+  decoder().draw()
+  expect(notices).toEqual(['idr', 'drawn'])
+})
