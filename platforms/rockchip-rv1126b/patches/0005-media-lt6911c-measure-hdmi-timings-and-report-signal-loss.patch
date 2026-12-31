@@ -13,9 +13,9 @@ Keep the configured format available to G_DV_TIMINGS but return ENOLINK
 from QUERY_DV_TIMINGS after a failed or inconsistent measurement.
 Sample at probe and on IRQs. Poll without a lock or an IRQ.
 Notify on transitions only. Include the board EDID's preferred 1440p
-mode, also verified through the four-lane CSI path. Accept 640x480
-console output with 800x525 totals as well. Keep the pixel-clock floor
-and reject inconsistent measurements even for a known active size.
+mode, also verified through the four-lane CSI path. Recognize 640x480
+console output as well. Its nominal 59.94 Hz timing uses 800x525 totals
+and a 25.175 MHz pixel clock.
 
 ---
 diff --git a/drivers/media/i2c/lt6911c.c b/drivers/media/i2c/lt6911c.c
