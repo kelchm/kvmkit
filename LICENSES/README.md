@@ -1,17 +1,22 @@
 # Licences and clean-room boundaries
 
-`kvmkit` is licensed under the MIT licence (`../LICENSE`) by default, mapped by [`../REUSE.toml`](../REUSE.toml).
+The [MIT licence](../LICENSE) applies by default. [REUSE.toml](../REUSE.toml) maps files to SPDX licence identifiers.
 
 ## Path boundaries
 
-- **`daemon/`, `web/`, `os/`, `docs/`, `scripts/`:** MIT only. These directories are written clean-room. Never copy or port code from GPL-only KVM userspace projects or non-OSI/source-available projects into these paths.
-- **`platforms/*/patches/**`:** Linux kernel patches stay under `GPL-2.0-only` to match upstream Linux, and are added to `REUSE.toml` alongside `LICENSES/GPL-2.0-only.txt` when the first patch lands.
-- **`boards/*/dts/**`:** Linux device trees stay under `GPL-2.0-or-later OR MIT` to match upstream Linux DTS conventions, and are added to `REUSE.toml` alongside `LICENSES/GPL-2.0-or-later.txt` when the first DTS lands.
+- **`daemon/`, `web/`, `os/`, `docs/`, `scripts/`** are clean-room MIT code and documentation. Never copy or port code from GPL-only KVM userspace projects or non-OSI/source-available projects into these paths.
+- **`platforms/*/patches/**`** contains Linux kernel patches under [`GPL-2.0-only`](GPL-2.0-only.txt), including the [Rockchip RV1126B patch series](../platforms/rockchip-rv1126b/patches/).
+- **`boards/*/dts/**`** contains Linux device trees under `GPL-2.0-or-later OR MIT`. The [GL-RM1PE device tree](../boards/gl-rm1pe/dts/rv1126bp-gl-rm1pe.dts) carries this choice of [GPL-2.0-or-later](GPL-2.0-or-later.txt) or [MIT](MIT.txt).
+
+## Upstream kernel patches
+
+The following credits and commit IDs come from the patch headers. Both patches declare `GPL-2.0-only`. Neither contains a copyright notice, so `REUSE.toml` records each `From:` author as an `SPDX-FileContributor` and leaves `SPDX-FileCopyrightText` unset.
+
+| Patch | Author | Source |
+|---|---|---|
+| [0003 · VICAP buffer initialisation](../platforms/rockchip-rv1126b/patches/0003-media-rkcif-vicap-buffer-init-fix.patch) | Zefa Chen | Cherry-pick from `rockchip-linux/kernel` branch `develop-6.1`, commit `e8f86e38098679bed874f892c7eb822c5e2689cd` |
+| [0004 · USB HID GET_REPORT](../platforms/rockchip-rv1126b/patches/0004-usb-gadget-f_hid-fix-get-report-reply-buffer-on-disable.patch) | Keisuke Tsukuda | Backport of Linux commit `b9fdbe5124cf609d1ba10083a2a68c8266fc643c` (`linux-6.12.y` commit `7bfd01b2299e1fe403042f0038de4e41a16d5831`) to Rockchip `develop-6.12` |
 
 ## Adapted third-party files
 
 Any file that adapts code from another permissively licensed project (MIT, Apache 2.0, or BSD) or bundles a font (SIL Open Font License 1.1) must record its source, copyright lines, and licence text here and in `REUSE.toml`.
-
-| File | Adapted from | Licence |
-|---|---|---|
-| *(none yet)* | | |

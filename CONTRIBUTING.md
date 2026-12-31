@@ -9,12 +9,49 @@
 
 ## Making a change
 
-[`AGENTS.md`](AGENTS.md) holds the repository commands and rules. In short:
+See [`AGENTS.md`](AGENTS.md) for the repository rules and review requirements.
 
 1. Develop on a topic branch and open a pull request targeting `main`.
 2. Include tests that fail without the change. Never claim live-hardware behavior from mocks or VMs alone.
 3. Write commit subjects as `type(scope): what changed`.
 4. Keep partial work on its branch until it works end to end rather than landing half-built code onto `main`.
+
+## Running checks
+
+Run the relevant [CI checks](.github/workflows/ci.yml) from the repository root. Check tracked files for private data and clean-room violations with `bash scripts/check-public-ready.sh`.
+
+### Rust workspace
+
+Use stable Rust with `rustfmt` and `clippy`. The default features require no board SDK.
+
+```sh
+cargo fmt --all -- --check
+cargo clippy --workspace --all-targets -- -D warnings
+cargo test --workspace
+```
+
+### Web console
+
+Use Node.js 26 and the pnpm version pinned in [`web/package.json`](web/package.json).
+
+```sh
+pnpm --dir web install --frozen-lockfile
+pnpm --dir web check
+pnpm --dir web test
+pnpm --dir web build
+```
+
+### End-to-end tests
+
+Run the web build above before building `kvmkitd` so it embeds the current console. Playwright starts the daemon in mock mode and uses Chromium and WebKit.
+
+```sh
+pnpm --dir web exec playwright install chromium webkit
+cargo build --bin kvmkitd
+pnpm --dir web test:e2e
+```
+
+On Linux, add `--with-deps` after `playwright install` if the browser system dependencies are missing.
 
 ## Using AI
 
@@ -23,7 +60,7 @@
 ## Rules
 
 - **Invented test data only.** Never commit real hostnames, private LAN or tailnet IPs, MAC addresses, rack port names, credentials, or local machine paths.
-- **Clean-room licensing.** Keep `daemon/`, `web/`, and `os/` strictly MIT-compatible. Never copy or port code from GPL-only userspace projects or non-OSI/source-available projects. Linux kernel patches belong only under `platforms/*/patches/**` (`GPL-2.0-only`), and Linux device trees belong only under `boards/*/dts/**` (`GPL-2.0-or-later OR MIT`).
+- **Clean-room licensing.** Keep `daemon/`, `web/`, `os/`, `docs/`, and `scripts/` MIT-only. Never copy or port code from GPL-only userspace projects or non-OSI/source-available projects. See the [licence boundaries](LICENSES/README.md) for kernel patches and device trees.
 
 ## Licence
 
