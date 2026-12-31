@@ -19,7 +19,7 @@ let
 in
 rustPlatform.buildRustPackage {
   pname = "rm1pe-bootctl";
-  version = "0.1.0";
+  version = import ../../os/version.nix;
 
   src = bootctlSrc;
 

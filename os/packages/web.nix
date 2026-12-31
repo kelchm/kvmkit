@@ -24,7 +24,7 @@ let
 in
 stdenv.mkDerivation (finalAttrs: {
   pname = "kvmkit-web";
-  version = "0.1.0";
+  version = import ../version.nix;
 
   src = webSrc;
 
