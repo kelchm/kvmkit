@@ -58,15 +58,13 @@
     -webkit-user-select: all;
     user-select: all;
   }
-  .log {
-    overflow-wrap: anywhere;
-  }
   span {
     padding: 1px 5px;
     border: 1px solid var(--hard);
     border-radius: 4px;
   }
   .log {
+    overflow-wrap: anywhere;
     display: grid;
     grid-template-columns: auto 1fr;
     gap: 10px;

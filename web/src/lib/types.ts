@@ -78,7 +78,7 @@ export interface MediaStatus {
   images: MediaImageInfo[]
 }
 export interface OsStatus {
-  kvmkit_version?: string
+  kvmkit_version?: string | null
   image_id?: string | null
   nixos_build_id?: string | null
   build_id: string

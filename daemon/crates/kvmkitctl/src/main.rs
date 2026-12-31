@@ -429,16 +429,20 @@ fn print_system_status(status: &SystemStatus) {
     let os = &status.os;
     println!(
         "kvmkit:    {}",
-        os.kvmkit_version.as_deref().unwrap_or("unknown")
+        os.kvmkit_version.as_deref().unwrap_or("unavailable")
     );
     println!(
         "Image ID:  {}",
         os.image_id.as_deref().unwrap_or("unavailable")
     );
-    println!(
-        "NixOS:     {}",
-        os.nixos_build_id.as_deref().unwrap_or("unavailable")
-    );
+    if os.kvmkit_version.is_none() {
+        println!("OS build:  {}", os.build_id);
+    } else {
+        println!(
+            "NixOS:     {}",
+            os.nixos_build_id.as_deref().unwrap_or("unavailable")
+        );
+    }
     println!("Kernel:    {}", os.kernel_release);
     println!(
         "OS:        slot {} (committed={}), dm-verity={}, mem={}/{} MiB",
