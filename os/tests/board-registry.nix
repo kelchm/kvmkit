@@ -4,6 +4,12 @@
 let
   inherit (project.lib) boards mkBoard mkGlRm1pe;
   arm = project.packages.aarch64-linux;
+  mkRootfs = pkgs.callPackage ../verity/mk-erofs-verity.nix { };
+  mkInitramfs = pkgs.callPackage ../initramfs/mk-initramfs.nix { };
+  real = import ../../boards/registry.nix;
+  wrongLayout = attrs: failed (mkBoardSet {
+    gl-rm1pe = real.gl-rm1pe // attrs;
+  }).defaults.gl-rm1pe;
   example = { networking.hostName = "sample-console"; };
   byId = mkBoard { boardId = "gl-rm1pe"; extraModules = [ example ]; };
   legacy = mkGlRm1pe { extraModules = [ example ]; };
@@ -32,7 +38,7 @@ let
       mkBundle = _: board.layoutVersion;
     };
   };
-  sample = mkBoardSet ((import ../../boards/registry.nix) // { test-pc = fixture; });
+  sample = mkBoardSet (real // { test-pc = fixture; });
   lazy = mkBoardSet { test = fixture // { builder = throw "unselected board evaluated"; }; };
   bad = mkBoardSet { "bad/name" = fixture; };
   withExtra = name: fixture // { extraPackages = _: { ${name} = null; }; };
@@ -50,8 +56,17 @@ assert project.templates.gl-rm1pe.path == ../../examples/gl-rm1pe;
 assert failed bad.boards."bad/name";
 assert boards.gl-rm1pe.layoutVersion == 1 && boards.gl-rm1pe.rootfsSlotMiB == 512;
 assert arm.gl-rm1pe-rootfs.maxBytes == 536870912;
-assert builtins.all (rootfsSlotMiB: failed (project.lib.mkAppliance { inherit rootfsSlotMiB; }))
-  [ 0 (-1) 1.5 4398046511104 ];
+assert wrongLayout { rootfsSlotMiB = 384; };
+assert wrongLayout { layoutVersion = 2; };
+assert builtins.all (rootfsSlotMiB:
+  invalid { inherit rootfsSlotMiB; } && failed (project.lib.mkAppliance { inherit rootfsSlotMiB; })
+) [ 0 (-1) 1.5 "512" null 4398046511104 ];
+assert builtins.all (maxBytes:
+  failed (mkRootfs { inherit maxBytes; toplevel = null; })
+  && failed (mkInitramfs { rootfsImage = { inherit maxBytes; }; })
+) [ 0 (-4096) 4096.5 "4096" null 536870913 4611686018427387904 ];
+assert failed (mkInitramfs { rootfsImage = { }; });
+assert (project.lib.mkAppliance { rootfsSlotMiB = 640; }).rootfsImage.maxBytes == 671088640;
 assert arm.gl-rm1pe-image.drvPath == (mkGlRm1pe { }).image.drvPath;
 assert byId.config.networking.hostName == "sample-console";
 assert byId.image.drvPath == legacy.image.drvPath;

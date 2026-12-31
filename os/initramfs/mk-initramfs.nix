@@ -20,8 +20,11 @@
 , compression ? "zstd" # "zstd" | "gzip" | "none"
 }:
 
+assert lib.assertMsg ((import ../image/slot-size.nix).validBytes (rootfsImage.maxBytes or null))
+  "Expected a root filesystem with a valid slot size in bytes";
+
 let
-  # Bake the packer's exact limit into /init, which is covered by BOOT_FINGERPRINT.
+  # Bake the packer's exact limit into /init, which the FIT boot fingerprint covers.
   initScript = replaceVars ./init.sh { rootfsSlotBytes = toString rootfsImage.maxBytes; };
 
   emptyFirmware = runCommand "kvmkit-empty-firmware" { } "mkdir -p $out/lib/firmware";

@@ -36,11 +36,11 @@ The GL-RM1PE recipe (`boards/gl-rm1pe/image.nix`, also exposed as `lib.mkGlRm1pe
 
 ### Root filesystem slot size
 
-For boards with two equal slots in one partition, the board recipe passes `rootfsSlotMiB` to `lib.mkAppliance`. It defaults to 512 for direct callers. The GL-RM1PE fixes this at 512 MiB in [layout 1](boot-rm1pe.md). A new size requires a separate layout and migration plan. This parameter does not resize a disk, alter the installer or change the board controller’s limits.
+For boards with two equal slots in one partition, the board recipe passes `rootfsSlotMiB` to `lib.mkAppliance`. It defaults to 512 for direct callers. Callers that relied on trailing space must now provide a partition of the exact size. The GL-RM1PE fixes this at 512 MiB in [layout 1](boot-rm1pe.md). A new size requires a separate layout and migration plan. This parameter does not resize a disk, alter the installer or change the board controller’s limits.
 
-The packer enforces the limit in bytes. The builder embeds the same value in the rendered `/init`, which contributes to the boot fingerprint. Before creating either mapping, `/init` checks that the device is exactly twice that size. A mismatch stops boot. Device mapper uses 512-byte sectors regardless of the logical block size.
+The packer enforces the limit in bytes. The builder embeds the same value in the rendered `/init`, which contributes to the FIT boot fingerprint. Without a kernel and DTB the builder uses the verity root hash as the fingerprint. Before creating either mapping, `/init` checks that the device is exactly twice that size. A mismatch stops boot. Device mapper uses 512-byte sectors regardless of the logical block size.
 
-The ARM64 checks [in the VM suite](../../os/tests/vm-verity-boot.nix) exercise both mappings. `vm-verity-boot` uses 512 MiB slots. `vm-alternate-slot-size` boots and commits B with 384 MiB slots. `vm-slot-size-mismatch` adds 4 KiB after an otherwise valid slot B and requires the early size error.
+The ARM64 checks [in the VM suite](../../os/tests/vm-verity-boot.nix) exercise both mappings. `vm-verity-boot` uses 512 MiB slots. `vm-alternate-slot-size` boots and commits B with 384 MiB slots. `vm-slot-size-mismatch` grows and shrinks the disk by 4 KiB in separate boots and requires the early size error in both.
 
 ### Optional media mount
 
@@ -50,7 +50,7 @@ During replacement, `MediaManager` keeps the previous image open until the uploa
 
 ## Decisions
 
-**Userspace Merkle-root probing before opening `dm-verity`.** Opening the wrong 512 MiB half directly in `--panic-on-corruption` mode would panic the kernel on a legitimate Slot B boot. Probing the `"verity\0\0"` superblock magic and salted 4 KiB root hash block in userspace first selects the matching half cleanly and leaves kernel `dm-verity` strictly fail-closed on the selected half.
+**Userspace Merkle-root probing before opening `dm-verity`.** Opening the wrong root filesystem half directly in `--panic-on-corruption` mode would panic the kernel on a legitimate Slot B boot. Probing the `"verity\0\0"` superblock magic and salted 4 KiB root hash block in userspace first selects the matching half cleanly and leaves kernel `dm-verity` strictly fail-closed on the selected half.
 
 **Root-owned `/persist/kvmkit/clock-epoch` outside daemon state.** Keeping the saved monotonic clock floor inside `0750 root:kvmkit` `/persist/kvmkit` rather than `0700 kvmkit:kvmkit` `/persist/kvmkit/state` prevents a compromised unprivileged `kvmkitd` from replacing the file with a far-future timestamp to advance the system clock across reboots.
 

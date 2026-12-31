@@ -99,7 +99,9 @@ rootfs_dev=$(resolve_block_dev "$ROOTFS_SPEC" 100) || fail "rootfs device not fo
 # Device mapper measures offsets and lengths in 512-byte sectors.
 slot_sectors=$((MAX_SLOT_BYTES / 512))
 device_bytes=$(blockdev --getsize64 "$rootfs_dev") || fail "cannot read rootfs device size"
-[ "$device_bytes" = "$((2 * MAX_SLOT_BYTES))" ] || fail "rootfs device size does not match two slots"
+expected_bytes=$((2 * MAX_SLOT_BYTES))
+[ "$device_bytes" = "$expected_bytes" ] \
+  || fail "rootfs device size does not match two slots (got $device_bytes bytes, expected $expected_bytes)"
 
 # Both halves remain writable at the dm-linear layer so rugix-ctrl can write the inactive slot,
 # while the active half is exclusively bound read-only underneath dm-verity (/dev/mapper/nix-store).

@@ -17,10 +17,7 @@
 , extraModules ? [ ]
 }:
 
-# Both slots must fit a signed 64-bit byte count.
-assert nixpkgs.lib.assertMsg
-  (builtins.isInt rootfsSlotMiB && rootfsSlotMiB > 0
-    && rootfsSlotMiB <= builtins.div 9223372036854775807 (2 * 1024 * 1024))
+assert nixpkgs.lib.assertMsg ((import ./slot-size.nix).validMiB rootfsSlotMiB)
   "rootfsSlotMiB must be a positive integer that fits two slots on one device";
 
 let

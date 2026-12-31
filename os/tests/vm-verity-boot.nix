@@ -213,9 +213,10 @@ let
             [ "$active_slot" = "B" ] || fail "active-slot expected B, got $active_slot"
 
             for dev in /dev/mapper/rootfs-a /dev/mapper/rootfs-b; do
-              [ "$(blockdev --getsize64 "$dev")" = "${toString slotBytes}" ] || fail "unexpected slot length: $dev"
+              measured=$(blockdev --getsize64 "$dev") || fail "cannot measure $dev"
+              echo "OBSERVED_SLOT_BYTES $dev=$measured"
+              [ "$measured" = "${toString slotBytes}" ] || fail "$dev has $measured bytes, expected ${toString slotBytes}"
             done
-            echo "OBSERVED_SLOT_BYTES=${toString slotBytes}"
 
             roothash=$(tr -d '[:space:]' < /run/kvmkit-boot/verity-roothash)
             echo "OBSERVED_ROOTHASH=$roothash"
@@ -435,6 +436,9 @@ let
         exit 1
       fi
 
+      for dev in /dev/mapper/rootfs-a /dev/mapper/rootfs-b; do
+        grep -Fxq "OBSERVED_SLOT_BYTES $dev=${toString slotBytes}" "$out/serial.log"
+      done
       if ! grep -qx "OBSERVED_ROOTHASH=$ROOT_HASH" "$out/serial.log"; then
         echo "ERROR: observed verity-roothash did not match expected $ROOT_HASH" >&2
         grep -v '^[[:space:]]*$' "$out/serial.log" | tail -n 60 >&2 || true
@@ -443,18 +447,25 @@ let
     '';
   };
 
-  vm-slot-size-mismatch = runQemuVm {
-    name = "kvmkit-vm-slot-size-mismatch";
-    # The verified image is intact at the expected offset, but the disk has extra space.
-    prepareDisks = "truncate -s +4096 rootfs.img";
+  # Keep B at the correct offset, but change the disk length by a single block.
+  # A short disk must trip the size check before device mapper rejects the second mapping.
+  wrongSize = delta: runQemuVm {
+    name = "kvmkit-vm-slot-size${delta}";
+    timeoutSecs = 90;
+    prepareDisks = "truncate -s ${delta} rootfs.img";
     checkSerialLog = ''
       grep -Fq 'kvmkit-init: FATAL: rootfs device size does not match two slots' "$out/serial.log" ||
         { tail -100 "$out/serial.log" >&2; exit 1; }
-      if grep -q 'VM_VERIFY_PASS' "$out/serial.log"; then
-        echo "Unexpected boot with mismatched slot geometry" >&2
+      if [ "$qemu_rc" -ne 0 ] || ! grep -Fq 'Kernel panic' "$out/serial.log" || grep -q 'VM_VERIFY_PASS' "$out/serial.log"; then
+        echo "Expected a reset with mismatched slot geometry (qemu_rc=$qemu_rc)" >&2
         exit 1
       fi
     '';
+  };
+
+  vm-slot-size-mismatch = pkgs.linkFarm "kvmkit-vm-slot-size-mismatch" {
+    oversized = wrongSize "+4096";
+    undersized = wrongSize "-4096";
   };
 
   vm-verity-corruption = runQemuVm {
@@ -524,6 +535,9 @@ let
         exit 1
       fi
 
+      for dev in /dev/mapper/rootfs-a /dev/mapper/rootfs-b; do
+        grep -Fxq "OBSERVED_SLOT_BYTES $dev=${toString slotBytes}" "$out/serial.log"
+      done
       if ! grep -qx "OBSERVED_ROOTHASH=$ROOT_HASH" "$out/serial.log"; then
         echo "ERROR: observed verity-roothash did not match expected $ROOT_HASH" >&2
         grep -v '^[[:space:]]*$' "$out/serial.log" | tail -n 60 >&2 || true

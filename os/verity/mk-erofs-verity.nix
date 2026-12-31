@@ -15,6 +15,9 @@
 , saltSeed ? null
 }:
 
+assert lib.assertMsg ((import ../image/slot-size.nix).validBytes maxBytes)
+  "Expected a positive 4 KiB-aligned root filesystem slot size in bytes";
+
 let
   ci = closureInfo { rootPaths = [ toplevel ]; };
   seedStr = if saltSeed != null then saltSeed else "${boardId}:${toString securityEpoch}:${toString toplevel}";
