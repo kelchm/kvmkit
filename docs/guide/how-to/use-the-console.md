@@ -34,7 +34,7 @@ If your [site module](build-gl-rm1pe.md#create-a-site-flake) defines ports, open
 2. Check that a brief keyboard and mouse disconnect is safe, then choose **Attach**. The target sees a read-only USB storage device.
 3. After the target finishes reading, eject the device on the target and choose **Detach**. Detach before rebooting the appliance.
 
-Some hotkey controllers accept only keyboards and mice. Use a direct target USB connection for storage if the switch rejects composite devices. Uploading files uses appliance storage. A failed media mount can leave only temporary space available. Check `findmnt /var/lib/kvmkit/media` on the appliance before relying on persistence. The GL-RM1PE module uses the existing exFAT partition without formatting it.
+Some hotkey controllers accept only keyboards and mice. Use a direct target USB connection for storage if the switch rejects composite devices. Uploading files uses appliance storage. The GL-RM1PE module mounts the existing exFAT partition without formatting it. If the mount fails, the free-space display can reflect temporary RAM and the default permissions prevent uploads. Check `findmnt /var/lib/kvmkit/media` on the appliance if uploads fail and before relying on persistence.
 
 ## Diagnose a problem
 

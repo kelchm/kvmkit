@@ -14,7 +14,7 @@
 +---------------------------------v---------------------------------+
 |  daemon/  (kvmkitd + kvmkitctl, Rust + optional --features rkmpp) |
 |  - Video capture & H.264 encode   - USB HID & read-only media     |
-|  - Mock audio (Opus silence)     - Switch hotkeys & evidence     |
+|  - Mock audio (Opus silence)      - Switch hotkeys & evidence     |
 |  - /api/capabilities, /api/snapshot, /metrics, SIGHUP TLS reload  |
 +---------------------------------+---------------------------------+
                                   | Linux V4L2, ALSA, /dev/hidgN, configfs

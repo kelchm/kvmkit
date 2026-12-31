@@ -58,4 +58,4 @@ The build runs `rm1pe-bootctl verify-trial-pair` over both files. Keep the pair 
 
 ## Next step
 
-Read the [GL-RM1PE installation guide](install-gl-rm1pe.md) before transferring the files to a board. It covers the standalone controller required on stock Linux, verified backups, the first SSH connection and the separate promotion decision.
+Read the [GL-RM1PE installation guide](install-gl-rm1pe.md) before transferring the files to a board.
