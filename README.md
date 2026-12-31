@@ -1,58 +1,51 @@
 # kvmkit
 
-kvmkit is an open-source operating system and browser console for an IP-KVM. It replaces the firmware on a **GL.iNet Comet PoE (GL-RM1PE)**. You can see a computer’s HDMI output, control its keyboard and mouse, and present a read-only installer image over USB.
+`kvmkit` replaces the stock firmware on a **GL.iNet Comet PoE (GL-RM1PE)** with an immutable Linux IP-KVM OS and an agentless browser console for HDMI video, USB keyboard and mouse input, read-only virtual media, and hotkey KVM switching.
 
-The appliance has its own network connection. The computer you control needs no agent, network connection or working operating system. A compatible HDMI/USB switch lets one appliance serve several computers.
+The project is pre-release and currently targets only the GL-RM1PE, verified through first installation on one unit. Start with the local mock demo below before touching hardware. Installing on a board is experimental and requires a spare unit, off-board eMMC backups, and verified hardware recovery.
 
-**Pre-release.** One GL-RM1PE has completed installation and normal reboots. Start with the demo if you’re evaluating the project. Installing on a board changes its internal storage, and a full factory restore has yet to be demonstrated.
+## Try the mock demo
 
-[Try the console](#try-the-console) · [Hardware support](#hardware-support) · [Install on a GL-RM1PE](docs/guide/how-to/install-gl-rm1pe.md) · [Use the console](docs/guide/how-to/use-the-console.md)
+Mock mode runs `kvmkitd` and the embedded web console on Apple-silicon macOS, ARM64 Linux, or x86-64 Linux with a generated test pattern and in-memory input state. Because mock mode simulates hardware, it cannot capture video or control another computer.
 
-## Try the console
-
-On a machine with Nix and flakes enabled, run this local demo. It uses a simulated video source, eight sample ports and mock USB devices. It sends no keyboard or mouse input to real computers.
+Run this from a local checkout with Nix (`nix-command` and `flakes` enabled).
 
 ```sh
-KVMKIT_MOCK_PASSWORD=local-demo nix run github:kelchm/kvmkit#kvmkit-daemon -- \
+KVMKIT_MOCK_PASSWORD=local-demo nix run .#kvmkit-daemon -- \
   --mock --insecure-http --listen 127.0.0.1:8080 --metrics-listen none --webrtc-udp-port 0
 ```
 
-Open [the demo](http://127.0.0.1:8080/) in Chrome or Chromium and enter `local-demo`. Choose a port to change the test pattern. Stop the process with Ctrl+C. This password and loopback HTTP setup are for the demo only.
+Open `http://127.0.0.1:8080/` in Chromium and sign in with `local-demo`. See the [demo guide](docs/guide/getting-started/demo.md) to build from source with Rust 1.89+, Node.js, and `pnpm`, or to run from GitHub with Nix.
 
-The [local demo guide](docs/guide/getting-started/demo.md) covers the supported development systems, building with Cargo and pnpm, and troubleshooting.
+## GL-RM1PE support and limits
 
-## Hardware support
+Other GL.iNet models, Raspberry Pi boards, and other single-board computers are not supported yet.
 
-| Component | Current status |
+- **Installation.** Verified on one GL-RM1PE unit through a one-shot recovery trial and explicit promotion to normal boot with a verified read-only root filesystem, leaving stock U-Boot and the stock partition layout untouched.
+- **Video.** 1080p60 Direct video (WebCodecs over WebSocket) measured about 59.8 fps on one unit. 1440p60 input works below 60 fps. WebRTC runs over one UDP port (3478 by default) with no external relays, and PNG snapshots work on demand.
+- **USB input and media.** Keyboard, absolute and relative mouse, and read-only `.iso` or `.img` attach and detach passed against a Linux target. USB stays keyboard-and-mouse only until an image is attached.
+- **Hotkey switches.** One switch was tested across two channels. Hotkey switches have no port readback, so the console shows the last requested port and observed HDMI transitions. Verify the screen before typing.
+- **Missing or unverified.** Hardware HDMI audio is unavailable (mock mode sends silent Opus only). Factory backup restore, physical power loss during promotion or updates, a follow-up A/B update, hardware watchdog reset, and firmware setup screens remain unverified on hardware (root corruption and degraded-persist fallback run in QEMU/KVM).
+
+## Build, install, and operate
+
+Generic images ship without an SSH key, so GL-RM1PE builds start from a site flake built with Nix and an `aarch64-linux` builder.
+
+1. [Build a GL-RM1PE image](docs/guide/how-to/build-gl-rm1pe.md) configures your SSH public key, optional switch ports, and optional NixOS modules (Tailscale, NetBird, WireGuard, ACME, metrics) from the [site template](examples/gl-rm1pe).
+2. [Install kvmkit on a GL-RM1PE](docs/guide/how-to/install-gl-rm1pe.md) covers recovery checks, eMMC backups, staging a one-shot recovery trial from stock Linux, initial SSH access, and explicit promotion.
+3. [Use the console](docs/guide/how-to/use-the-console.md) covers cabling, video, input capture, switching, virtual media, troubleshooting, and `kvmkitctl`.
+
+## Repository and license
+
+| Path | Contents |
 | --- | --- |
-| GL.iNet Comet PoE **GL-RM1PE** (Rockchip RV1126B-P) | First hardware target. One unit passed recovery boot, installation, verified normal boot and subsequent reboots. |
-| Other GL.iNet models, other ARM boards and x86 PCs | No supported board image or installation procedure. Do not use the GL-RM1PE files on them. |
-| Video | Automatic HDMI detection and hardware H.264 encoding. Direct streaming tested at 1080p60 and 1440p60. Hardware audio capture is unavailable. |
-| USB input and storage | Boot keyboard, absolute and relative pointing devices, and read-only virtual media. Attach and detach reconnect USB. |
-| Downstream switches | Configurable keyboard shortcuts. Tested on two channels of one eight-port switch. The console reports the last request and any video transition. Confirm the displayed host before typing. |
-| Updates and recovery | Read-only root filesystem verified with `dm-verity`. A/B and failure handling tested in software. A subsequent physical A/B update, watchdog reset and full restore remain unverified. |
+| `daemon/` | Rust workspace (`kvmkit-core`, `kvmkitd`, `kvmkitctl`) |
+| `web/` | Svelte 5 and TypeScript browser console embedded into `kvmkitd` |
+| `os/` | Immutable NixOS appliance modules, verified rootfs builder, initramfs, and QEMU boot tests |
+| `platforms/` | Rockchip RV1126B kernel build, isolated kernel patches, MPP packaging, and FIT tooling |
+| `boards/` | GL-RM1PE board module, device tree, and boot controller (`rm1pe-bootctl`) |
+| `examples/`, `scripts/`, `docs/` | Site template, first-install script, operator guides, and internals |
 
-See the [hardware evidence](docs/internals/boot-rm1pe.md#known-limits) and [capture measurements](docs/internals/daemon.md#known-limits) for the exact limits.
+See [ARCHITECTURE.md](ARCHITECTURE.md) for system boundaries and guarantees, [docs/internals/](docs/internals/) for subsystem details, [SECURITY.md](SECURITY.md) to report vulnerabilities, and [CONTRIBUTING.md](CONTRIBUTING.md) before opening a pull request.
 
-## Use a real appliance
-
-1. **[Build a site image](docs/guide/how-to/build-gl-rm1pe.md)** with your own SSH public key. A separate Nix flake pins kvmkit and supplies network, switch and optional service settings.
-2. **[Install on the GL-RM1PE](docs/guide/how-to/install-gl-rm1pe.md)** after checking recovery access and verifying a complete backup. Boot the trial and test it before deciding whether to make it permanent.
-3. **[Operate the console](docs/guide/how-to/use-the-console.md)** over HTTPS on a trusted management network or VPN. SSH uses keys. Set the web password separately with `kvmkitctl auth set-password`.
-
-The appliance image can include NetBird, Tailscale, WireGuard, ACME certificate renewal and Prometheus metrics. Provision credentials on the device. Keep private material out of the build and use a separate backup for device state.
-
-## Project map
-
-| Area | Source and internals |
-| --- | --- |
-| Web console | [Svelte and TypeScript](web/) · [Video, input and browser support](docs/internals/web-console.md) |
-| KVM service and local CLI | [Rust workspace](daemon/) · [Capture and transport](docs/internals/daemon.md) · [USB and switch control](docs/internals/hid-and-switch.md) |
-| Operating system | [NixOS modules and image tooling](os/) · [Verified boot and updates](docs/internals/os-and-updates.md) |
-| Hardware | [Boards](boards/) · [SoC support](platforms/) · [GL-RM1PE boot controller](boards/gl-rm1pe/bootctl/) |
-
-Read the [architecture](ARCHITECTURE.md) and [contribution guide](CONTRIBUTING.md) before proposing a change. For a sensitive report, follow [the private reporting instructions](SECURITY.md).
-
-## Licence
-
-[MIT](LICENSE) by default. Linux kernel patches and device trees have separate terms. See [the file mappings](REUSE.toml) and [licence texts](LICENSES/).
+`kvmkit` is MIT-licensed by default ([LICENSE](LICENSE)), covering `daemon/`, `web/`, `os/`, `docs/`, and `scripts/`. Kernel patches under `platforms/*/patches/` are `GPL-2.0-only`, and device trees under `boards/*/dts/` are `GPL-2.0-or-later OR MIT`. See [REUSE.toml](REUSE.toml) and [LICENSES/](LICENSES/) for full mappings and texts.
