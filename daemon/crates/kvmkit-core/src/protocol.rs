@@ -216,6 +216,13 @@ pub struct MediaStatus {
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct OsStatus {
+    /// Workspace SemVer of the running daemon. Absent on older daemons.
+    pub kvmkit_version: Option<String>,
+    /// Boot fingerprint, only when distinct from the rootfs-only fallback.
+    pub image_id: Option<String>,
+    /// NixOS BUILD_ID, without the legacy VERSION_ID or package fallback.
+    pub nixos_build_id: Option<String>,
+    /// Legacy OS identifier retained for older clients.
     pub build_id: String,
     pub kernel_release: String,
     pub active_slot: String,

@@ -672,6 +672,9 @@ mod tests {
                     images: Vec::new(),
                 },
                 os: OsStatus {
+                    kvmkit_version: None,
+                    image_id: None,
+                    nixos_build_id: None,
                     build_id: "test".to_string(),
                     kernel_release: "test".to_string(),
                     active_slot: "a".to_string(),

@@ -3,18 +3,24 @@
   import Icon from './Icon.svelte'
   let { status, signOut }: { status: SystemStatus; signOut: () => void } = $props()
   let os = $derived(status.os)
+  let legacy = $derived(os.kvmkit_version == null)
+  let build = $derived(legacy ? os.build_id : os.nixos_build_id)
 </script>
 
 <div class="scroller">
   <section>
-    <h3>{status.appliance_name}</h3>
+    <h3 class="truncate" title={status.appliance_name}>{status.appliance_name}</h3>
     <dl>
       <dt>Board</dt>
-      <dd>{status.board_id}</dd>
-      <dt>OS build</dt>
-      <dd>{os.build_id}</dd>
+      <dd class="truncate" title={status.board_id}>{status.board_id}</dd>
+      <dt>kvmkit</dt>
+      <dd class="truncate" title={os.kvmkit_version}>{os.kvmkit_version ?? '—'}</dd>
+      <dt>Image ID</dt>
+      <dd class="truncate" title={os.image_id}>{os.image_id ?? '—'}</dd>
+      <dt>{legacy ? 'OS build' : 'NixOS build'}</dt>
+      <dd class="truncate" title={build}>{build ?? '—'}</dd>
       <dt>Kernel</dt>
-      <dd>{os.kernel_release}</dd>
+      <dd class="truncate" title={os.kernel_release}>{os.kernel_release}</dd>
       <dt>Boot slot</dt>
       <dd>
         {os.active_slot}
@@ -27,7 +33,7 @@
       <dt>RAM</dt>
       <dd>{os.mem_used_mib} / {os.mem_total_mib} MiB</dd>
       <dt>TLS expiry</dt>
-      <dd>{os.tls_expiry_rfc3339 ?? '—'}</dd>
+      <dd class="truncate" title={os.tls_expiry_rfc3339}>{os.tls_expiry_rfc3339 ?? '—'}</dd>
     </dl>
     <button onclick={signOut}><Icon name="logout" />Sign out</button>
   </section>
@@ -44,7 +50,14 @@
 </div>
 
 <style>
-  h3,
+  dl {
+    grid-template-columns: 6.5em minmax(0, 1fr);
+    row-gap: 8px;
+  }
+  .truncate {
+    -webkit-user-select: all;
+    user-select: all;
+  }
   .log {
     overflow-wrap: anywhere;
   }

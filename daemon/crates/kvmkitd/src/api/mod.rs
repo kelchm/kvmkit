@@ -49,6 +49,7 @@ use crate::transport::{
 
 pub const SESSION_COOKIE_NAME: &str = "kvmkit_session";
 pub const CSRF_HEADER_NAME: &str = "x-kvmkit-request";
+const KVMKIT_VERSION: &str = env!("CARGO_PKG_VERSION");
 const MAX_AUDIT_ENTRIES: usize = 50;
 const MAX_JSON_BODY_BYTES: usize = 128 * 1024;
 const MAX_PASTE_DELAY_MS: u64 = 10_000;
@@ -306,7 +307,10 @@ impl AppState {
         })
         .await
         .unwrap_or_else(|_| OsStatus {
-            build_id: env!("CARGO_PKG_VERSION").to_string(),
+            kvmkit_version: Some(KVMKIT_VERSION.to_owned()),
+            image_id: None,
+            nixos_build_id: None,
+            build_id: KVMKIT_VERSION.to_owned(),
             kernel_release: if mock_mode {
                 "mock".to_string()
             } else {
@@ -366,19 +370,17 @@ fn read_os_status_blocking(
     let (mem_used_mib, mem_total_mib) =
         read_meminfo_mib().unwrap_or(if mock_mode { (184, 987) } else { (0, 0) });
     let soc_temp_mc = read_soc_temp_mc().or(if mock_mode { Some(48_200) } else { None });
-    let (build_id, kernel_release) = read_os_release().unwrap_or_else(|| {
-        (
-            env!("CARGO_PKG_VERSION").to_string(),
-            if mock_mode {
-                "mock".to_string()
-            } else {
-                "unknown".to_string()
-            },
-        )
-    });
+    let os_release = std::fs::read_to_string("/etc/os-release").unwrap_or_default();
+    let (build_id, nixos_build_id) = os_build_ids(&os_release);
+    let kernel_release = std::fs::read_to_string("/proc/sys/kernel/osrelease")
+        .map(|s| s.trim().to_owned())
+        .unwrap_or_else(|_| if mock_mode { "mock" } else { "unknown" }.to_owned());
 
     OsStatus {
-        build_id,
+        kvmkit_version: Some(KVMKIT_VERSION.to_owned()),
+        image_id: read_image_id(boot_state_dir),
+        nixos_build_id: nixos_build_id.map(str::to_owned),
+        build_id: build_id.to_owned(),
         kernel_release,
         active_slot,
         committed,
@@ -420,24 +422,35 @@ fn read_soc_temp_mc() -> Option<i32> {
         .ok()
 }
 
-fn read_os_release() -> Option<(String, String)> {
-    let os_rel = std::fs::read_to_string("/etc/os-release").ok()?;
-    let mut build_id = None;
-    for line in os_rel.lines() {
-        if let Some(v) = line.strip_prefix("BUILD_ID=") {
-            build_id = Some(v.trim_matches('"').to_string());
-        } else if build_id.is_none()
-            && let Some(v) = line.strip_prefix("VERSION_ID=")
-        {
-            build_id = Some(v.trim_matches('"').to_string());
-        }
-    }
-    let kernel = std::fs::read_to_string("/proc/sys/kernel/osrelease")
-        .ok()
-        .map(|s| s.trim().to_string())
-        .unwrap_or_else(|| "unknown".to_string());
-    Some((build_id?, kernel))
+fn os_build_ids(release: &str) -> (&str, Option<&str>) {
+    let field = |prefix: &str| {
+        release
+            .lines()
+            .find_map(|line| line.strip_prefix(prefix))
+            .map(|s| s.trim_matches('"'))
+            .filter(|s| !s.is_empty())
+    };
+    let build = field("BUILD_ID=");
+    let legacy = build
+        .or_else(|| field("VERSION_ID="))
+        .unwrap_or(KVMKIT_VERSION);
+    (legacy, build.filter(|_| field("ID=") == Some("nixos")))
 }
+
+fn read_image_id(boot_state_dir: &std::path::Path) -> Option<String> {
+    let digest = |name: &str| {
+        let raw = std::fs::read_to_string(boot_state_dir.join(name)).ok()?;
+        let hex = raw.strip_suffix('\n').unwrap_or(&raw);
+        (hex.len() == 64 && hex.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')))
+            .then(|| hex.to_owned())
+    };
+    let fingerprint = digest("boot-fingerprint")?;
+    // Without a FIT kernel and DTB the initramfs writes the root hash to both files.
+    (fingerprint != digest("verity-roothash")?).then_some(fingerprint)
+}
+
+#[cfg(test)]
+mod identity_tests;
 
 #[async_trait]
 impl ControlBridge for AppState {

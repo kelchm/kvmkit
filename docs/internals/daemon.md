@@ -15,6 +15,21 @@ The `daemon/` Cargo workspace implements `kvmkit-core`, `kvmkitd`, and `kvmkitct
 5. **Local IPC and CLI (`ipc`, `kvmkitctl`):** On Linux, `kvmkitd` adopts systemd socket-activated FD 3 (`LISTEN_PID` / `LISTEN_FDS`, checking `S_IFSOCK`, `SOCK_STREAM`, and `AF_UNIX`) and validates `SO_PEERCRED` `uid == 0` on every connection; on non-Linux hosts, IPC binds only in `--mock` mode with `0600` permissions. `kvmkitctl` sends line-delimited JSON requests (`<= 64 KiB`) for `status`, `switch`, `type` (US-ANSI ASCII), `hold`, `cancel`, `release`, `snapshot`, `media`, and `usb`, and manages `/persist/kvmkit/auth.json` directly as root (`auth set-password`, `totp-init`, `totp-disable`, `token-create`, `token-list`, `token-revoke`, `session-revoke`) while notifying a running `kvmkitd` to reload and revoke invalidated sessions or tokens.
 6. **Metrics (`metrics`):** An optional separate listener serves unauthenticated read-only Prometheus metrics on `GET /metrics` from a fixed numeric allowlist (`MetricsSnapshot`, exporting `kvmkit_tls_cert_expiry_seconds` as seconds remaining from the daemon clock and honest OS slot/commit status from `/run/kvmkit-boot/{active-slot,committed}`, reporting `0` for both slots when unknown), excluding switch port labels, usernames, client IPs, tokens, and pasted text.
 
+### System identity
+
+The System panel and `kvmkitctl status` read the same `SystemStatus.os` snapshot as authenticated `GET /api/status` and the control WebSocket.
+
+| Field | Source |
+| --- | --- |
+| `kvmkit_version` | Running daemon's `CARGO_PKG_VERSION`. The daemon and the Nix package and bundle defaults in `os/version.nix` use the workspace SemVer from `Cargo.toml`. |
+| `image_id` | Full boot fingerprint from `boot-fingerprint` in `DaemonConfig.boot_state_dir`, normally `/run/kvmkit-boot`. |
+| `nixos_build_id` | `BUILD_ID` in `/etc/os-release` when `ID=nixos`. It identifies the NixOS base and can stay the same across different appliance profiles. |
+| `kernel_release` | Running kernel release from `/proc/sys/kernel/osrelease`. |
+
+On GL-RM1PE the [boot fingerprint](boot-rm1pe.md) includes the kernel, device tree, initramfs `/init` and verified root hash. A profile change that changes the installed NixOS closure therefore changes the image ID. The daemon reads the markers left by the initramfs. It performs no new verification. Missing or malformed digests and a fingerprint equal to `verity-roothash` (the rootfs-only fallback) leave `image_id` null.
+
+The panel shows a dash for unavailable identifiers. Older daemons supply only the generic OS build and kernel rows. For compatibility, `build_id` still falls back from `BUILD_ID` to `VERSION_ID` to the daemon version.
+
 ## Decisions
 
 **Frame pacing.** At the source rate, V4L2 paces capture. For a lower `max_fps`, `FramePacer` selects frames against successive deadlines so small variations in dequeue time do not accumulate. A forced keyframe starts a new schedule.
