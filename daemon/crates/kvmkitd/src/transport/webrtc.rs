@@ -588,6 +588,11 @@ fn enumerate_unix_interface_ips(want_v4: bool) -> Vec<IpAddr> {
 
 #[cfg(test)]
 mod tests {
+    use kvmkit_core::h264_mock::encode_test_frame_h264;
+    use kvmkit_core::protocol::{
+        BinaryVideoFrame, CaptureEvent, VIDEO_FLAG_CONFIG, VIDEO_FLAG_KEYFRAME, VideoStatus,
+    };
+    use kvmkit_core::traits::HardwareError;
     use str0m::media::Direction;
 
     use super::*;
@@ -744,15 +749,69 @@ mod tests {
         cancel.cancel();
     }
 
-    #[tokio::test]
-    async fn loopback_str0m_client_connects_and_receives_media() {
-        let limiter = ConnectionLimiter::new();
-        let mgr = WebRtcManager::new("127.0.0.1:0".parse().unwrap(), Arc::clone(&limiter))
-            .await
-            .expect("bind server udp");
-        let capture = MockCaptureSource::new(1);
-        let cancel = CancellationToken::new();
+    // The demo's 640×360 I_PCM keyframe is about 355 kB. A burst can overflow a
+    // loopback UDP queue before the test client runs. Send a smaller, still
+    // fragmented Annex-B frame when each peer requests its initial keyframe.
+    struct LoopbackVideo {
+        frames: broadcast::Sender<BinaryVideoFrame>,
+        index: AtomicU64,
+    }
 
+    impl LoopbackVideo {
+        fn new() -> Arc<Self> {
+            Arc::new(Self {
+                frames: broadcast::channel(8).0,
+                index: AtomicU64::new(0),
+            })
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl CaptureSource for LoopbackVideo {
+        fn subscribe_video(&self) -> broadcast::Receiver<BinaryVideoFrame> {
+            self.frames.subscribe()
+        }
+
+        async fn force_idr(&self) -> Result<(), HardwareError> {
+            let i = self.index.fetch_add(1, Ordering::Relaxed);
+            let (width, height) = (128, 72);
+            let payload = encode_test_frame_h264(width, height, 1, i as u32);
+            self.frames
+                .send(BinaryVideoFrame {
+                    flags: VIDEO_FLAG_KEYFRAME | VIDEO_FLAG_CONFIG,
+                    pts_us: i * 100_000,
+                    width,
+                    height,
+                    payload,
+                })
+                .expect("peer subscribed before requesting video");
+            Ok(())
+        }
+
+        fn subscribe_events(&self) -> broadcast::Receiver<CaptureEvent> {
+            unreachable!()
+        }
+        fn status(&self) -> VideoStatus {
+            unreachable!()
+        }
+        async fn snapshot_png(&self) -> Result<Bytes, HardwareError> {
+            unreachable!()
+        }
+        async fn configure(&self, _: Option<u32>, _: Option<u16>) -> Result<(), HardwareError> {
+            unreachable!()
+        }
+        async fn set_edid(&self, _: &str) -> Result<(), HardwareError> {
+            unreachable!()
+        }
+    }
+
+    async fn run_client(
+        mgr: &WebRtcManager,
+        video: Arc<LoopbackVideo>,
+        audio: Arc<MockCaptureSource>,
+        principal: &str,
+        cancel: CancellationToken,
+    ) {
         // Bind a real loopback UDP socket for the str0m client peer.
         let client_sock = UdpSocket::bind("127.0.0.1:0").await.unwrap();
         let client_addr = client_sock.local_addr().unwrap();
@@ -770,11 +829,11 @@ mod tests {
 
         let answer_sdp = mgr
             .handle_offer(
-                "session:loopback".to_string(),
-                cancel.child_token(),
+                principal.to_string(),
+                cancel,
                 offer.to_sdp_string(),
-                capture.clone(),
-                capture.clone(),
+                video,
+                audio,
             )
             .await
             .expect("server accepts offer");
@@ -803,7 +862,8 @@ mod tests {
                     Output::Event(Event::MediaData(data)) => {
                         if !data.data.is_empty() {
                             match data.params.spec().codec {
-                                Codec::H264 => got_video = true,
+                                // Require a reassembled frame, not just a small config packet.
+                                Codec::H264 => got_video |= data.data.len() > MAX_UDP_PACKET_BYTES,
                                 Codec::Opus => got_audio = true,
                                 _ => {}
                             }
@@ -831,13 +891,27 @@ mod tests {
             }
         }
 
-        assert!(
-            connected,
-            "client did not complete ICE-lite + DTLS handshake"
-        );
-        assert!(got_video, "client did not receive H.264 video over WebRTC");
-        assert!(got_audio, "client did not receive Opus audio over WebRTC");
+        assert!(connected, "{principal}: did not connect");
+        assert!(got_video, "{principal}: did not receive H.264 video");
+        assert!(got_audio, "{principal}: did not receive Opus audio");
+    }
 
+    #[tokio::test]
+    async fn loopback_str0m_client_connects_and_receives_media() {
+        let limiter = ConnectionLimiter::new();
+        let mgr = WebRtcManager::new("127.0.0.1:0".parse().unwrap(), Arc::clone(&limiter))
+            .await
+            .expect("bind server udp");
+        let cancel = CancellationToken::new();
+
+        run_client(
+            &mgr,
+            LoopbackVideo::new(),
+            MockCaptureSource::new(1),
+            "session:loopback",
+            cancel.child_token(),
+        )
+        .await;
         cancel.cancel();
     }
 
@@ -857,107 +931,18 @@ mod tests {
             }));
         }
 
-        let capture = MockCaptureSource::new(1);
+        let video = LoopbackVideo::new();
+        let audio = MockCaptureSource::new(1);
         let cancel = CancellationToken::new();
-
-        async fn run_client(
-            mgr: Arc<WebRtcManager>,
-            capture: Arc<MockCaptureSource>,
-            principal: &str,
-            cancel: CancellationToken,
-        ) {
-            let client_sock = UdpSocket::bind("127.0.0.1:0").await.unwrap();
-            let client_addr = client_sock.local_addr().unwrap();
-
-            let mut client = Rtc::builder()
-                .clear_codecs()
-                .enable_h264(true)
-                .enable_opus(true, false)
-                .build(Instant::now());
-            client.add_local_candidate(Candidate::host(client_addr, Protocol::Udp).unwrap());
-            let mut sdp = client.sdp_api();
-            let _v = sdp.add_media(MediaKind::Video, Direction::RecvOnly, None, None, None);
-            let _a = sdp.add_media(MediaKind::Audio, Direction::RecvOnly, None, None, None);
-            let (offer, pending) = sdp.apply().unwrap();
-
-            let answer_sdp = mgr
-                .handle_offer(
-                    principal.to_string(),
-                    cancel,
-                    offer.to_sdp_string(),
-                    capture.clone(),
-                    capture.clone(),
-                )
-                .await
-                .expect("server accepts offer");
-            let answer = str0m::change::SdpAnswer::from_sdp_string(&answer_sdp).unwrap();
-            client.sdp_api().accept_answer(pending, answer).unwrap();
-
-            let mut connected = false;
-            let mut got_video = false;
-            let mut got_audio = false;
-            let mut buf = vec![0u8; 4096];
-            let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
-
-            while tokio::time::Instant::now() < deadline && !(connected && got_video && got_audio) {
-                let next_timeout = loop {
-                    match client.poll_output().unwrap() {
-                        Output::Timeout(t) => break t,
-                        Output::Transmit(tx) => {
-                            client_sock
-                                .send_to(&tx.contents, tx.destination)
-                                .await
-                                .unwrap();
-                        }
-                        Output::Event(Event::Connected) => connected = true,
-                        Output::Event(Event::MediaData(data)) => {
-                            if !data.data.is_empty() {
-                                match data.params.spec().codec {
-                                    Codec::H264 => got_video = true,
-                                    Codec::Opus => got_audio = true,
-                                    _ => {}
-                                }
-                            }
-                        }
-                        Output::Event(_) => {}
-                    }
-                };
-                if connected && got_video && got_audio {
-                    break;
-                }
-                let wait = next_timeout
-                    .saturating_duration_since(Instant::now())
-                    .min(Duration::from_millis(50));
-                tokio::select! {
-                    res = client_sock.recv_from(&mut buf) => {
-                        let (n, src) = res.unwrap();
-                        if let Ok(rec) = Receive::new(Protocol::Udp, src, client_addr, &buf[..n]) {
-                            let _ = client.handle_input(Input::Receive(Instant::now(), rec));
-                        }
-                    }
-                    _ = tokio::time::sleep(wait) => {
-                        let _ = client.handle_input(Input::Timeout(Instant::now()));
-                    }
-                }
-            }
-            assert!(connected, "{principal}: did not connect");
-            assert!(got_video, "{principal}: did not receive H.264 video");
-            assert!(got_audio, "{principal}: did not receive Opus audio");
-        }
-
-        let ((), ()) = tokio::join!(
+        tokio::join!(
             run_client(
-                Arc::clone(&mgr),
-                Arc::clone(&capture),
+                &mgr,
+                video.clone(),
+                audio.clone(),
                 "session:peer-a",
                 cancel.child_token()
             ),
-            run_client(
-                Arc::clone(&mgr),
-                Arc::clone(&capture),
-                "session:peer-b",
-                cancel.child_token()
-            ),
+            run_client(&mgr, video, audio, "session:peer-b", cancel.child_token()),
         );
 
         assert_eq!(limiter.viewers_webrtc(), 2);
