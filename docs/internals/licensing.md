@@ -14,7 +14,7 @@ The [MIT licence](../../LICENSE) applies by default. [REUSE.toml](../../REUSE.to
 
 ### Upstream kernel patches
 
-The following credits and commit IDs come from the patch headers. Both checked-in patch files declare `GPL-2.0-only`. Neither contains a copyright notice, so `REUSE.toml` records each `From:` author as an `SPDX-FileContributor` and leaves `SPDX-FileCopyrightText` unset.
+The following credits and commit IDs come from the patch headers. Both checked-in patch files declare `GPL-2.0-only`. Each `From:` line identifies an author, recorded in `REUSE.toml` as `SPDX-FileContributor`. Neither patch contains a copyright notice, so `SPDX-FileCopyrightText` uses [`NOASSERTION`](https://spdx.github.io/spdx-spec/v3.0.1/model/Software/Properties/copyrightText/) to leave ownership undetermined.
 
 | Patch | Author | Source |
 |---|---|---|
@@ -27,4 +27,4 @@ Any file that adapts code from another permissively licensed project (MIT, Apach
 
 ## Known limits
 
-- `reuse lint` 6.3.0 reports missing copyright notices for patches 0003 and 0004. `reuse spdx` omits their contributor tags, so use the patch headers or `REUSE.toml` for author credits.
+- REUSE 6.3.0 accepts both entries in `reuse lint`. Its `reuse spdx` export includes the `SPDX-FileCopyrightText` prefix as literal text before `NOASSERTION` and omits the contributor tags. Use the patch headers or `REUSE.toml` for author credits.

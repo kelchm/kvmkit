@@ -25,12 +25,14 @@ SPDX-License-Identifier = "GPL-2.0-only"
 path = "platforms/rockchip-rv1126b/patches/0003-media-rkcif-vicap-buffer-init-fix.patch"
 precedence = "override"
 SPDX-FileContributor = "Zefa Chen"
+SPDX-FileCopyrightText = "NOASSERTION"
 SPDX-License-Identifier = "GPL-2.0-only"
 
 [[annotations]]
 path = "platforms/rockchip-rv1126b/patches/0004-usb-gadget-f_hid-fix-get-report-reply-buffer-on-disable.patch"
 precedence = "override"
 SPDX-FileContributor = "Keisuke Tsukuda"
+SPDX-FileCopyrightText = "NOASSERTION"
 SPDX-License-Identifier = "GPL-2.0-only"
 
 [[annotations]]
