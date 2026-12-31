@@ -73,6 +73,7 @@ in
       boardId = lib.mkDefault "gl-rm1pe";
       persistDevice = lib.mkDefault "PARTLABEL=userdata";
       mediaDevice = lib.mkDefault "PARTLABEL=media";
+      mediaFsType = lib.mkDefault "exfat";
 
       # Custom Rugix v1.5.1 boot-flow controller managing misc+16 KiB BCB and
       # recovery -> boot FIT promotion.

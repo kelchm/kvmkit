@@ -19,7 +19,13 @@ GL-RM1PE keeps stock vendor U-Boot and the stock eMMC GPT layout untouched. Each
 | `oem` | `0x238000` | 192 MiB | Unused |
 | `userdata` | `0x298000` | 1 GiB | Writable `/persist` (`nosuid,nodev,noexec`) |
 | `factory` | `0x498000` | 1 MiB | Read-only vendor MAC (6 bytes at offset `0x0a`) |
-| `media` | `0x498800` | ~26.8 GiB | Read-only virtual media ISO storage (`/var/lib/kvmkit/media`) |
+| `media` | `0x498800` | ~26.8 GiB | exFAT storage for virtual media (`/var/lib/kvmkit/media`) |
+
+### Virtual media storage
+
+The GL-RM1PE image mounts the existing `PARTLABEL=media` volume as exFAT. The kernel build requires `CONFIG_EXFAT_FS=y`. This is separate from the ext4 `userdata` partition mounted at `/persist`. If the media partition already uses ext4, set `kvmkit.appliance.mediaFsType = "ext4"` when building the image. Changing the option neither converts nor formats the partition.
+
+The appliance writes uploaded images to this volume. The target sees only the selected image, exposed as [read-only USB storage](hid-and-switch.md#raw-nonblocking-linux-hid-and-pure-hid-gadget-linux_hidg-linux_gadget).
 
 ### FIT contract
 
@@ -80,7 +86,7 @@ A Linux `gpio-leds` node for the board's status LED is intentionally omitted fro
 
 ## Known limits
 
-- `[hardware]` One GL-RM1PE entered both physical recovery modes and booted a one-shot trial staged by `install-gl-rm1pe.sh --trial-recovery-only`. The trial used HS200 eMMC and verified rootfs B with `dm-verity`. See [direct video verification](daemon.md#known-limits) for the capture test conditions. Full USB HID operation, watchdog reset, primary-slot promotion and restoration from backup remain unverified.
+- `[hardware]` One GL-RM1PE entered both physical recovery modes and booted a one-shot trial staged by `install-gl-rm1pe.sh --trial-recovery-only`. The trial used HS200 eMMC and verified rootfs B with `dm-verity`. See [direct video verification](daemon.md#known-limits) for the capture test conditions. A Linux target received keyboard and both pointer reports and mounted a staged ISO read-only. Firmware setup screens, watchdog reset, primary-slot promotion and restoration from backup remain unverified.
 - Once locked, the GL-RM1PE relies on the LT6911C interrupt to detect signal loss or a mode change. A missed interrupt can leave the previous status visible until the next edge.
 - On the trial unit, USB loader reads returned `0xCC` filler starting 32 MiB into the disk. The full backup used stock Linux. Verify the backup against the device before staging a trial.
 - Unsigned stock U-Boot cannot defend against physical flash replacement or root-level eMMC writes; `dm-verity` and signed Rugix bundles protect against update-channel tampering, unprivileged daemon persistence, and storage corruption.

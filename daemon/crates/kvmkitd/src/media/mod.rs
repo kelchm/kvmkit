@@ -54,24 +54,28 @@ fn invalid_file() -> HardwareError {
     HardwareError::InvalidArgument("invalid media file".into())
 }
 
-fn regular(path: &Path) -> Result<Option<fs::Metadata>> {
-    let meta = match path.symlink_metadata() {
-        Ok(meta) if meta.is_file() => meta,
+fn regular(path: &Path) -> Result<Option<(File, fs::Metadata)>> {
+    // Reject special files before opening them. A concurrent substitution
+    // must not allow a symlink to be followed or a FIFO to block.
+    match path.symlink_metadata() {
+        Ok(meta) if meta.is_file() => (),
         Ok(_) => return Err(invalid_file()),
         Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
         Err(e) => return Err(io_error(e)),
-    };
-    // O_NONBLOCK prevents a raced FIFO from wedging the worker.
+    }
+    // Hold the file open while comparing identities. exFAT assigns a new
+    // inode number when it reloads an evicted directory entry.
     let file = OpenOptions::new()
         .read(true)
         .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
         .open(path)
         .map_err(io_error)?;
     let opened = file.metadata().map_err(io_error)?;
-    if !opened.is_file() || (opened.dev(), opened.ino()) != (meta.dev(), meta.ino()) {
+    let current = path.symlink_metadata().map_err(io_error)?;
+    if !opened.is_file() || (opened.dev(), opened.ino()) != (current.dev(), current.ino()) {
         return Err(invalid_file());
     }
-    Ok(Some(opened))
+    Ok(Some((file, opened)))
 }
 
 fn free_bytes(directory: &Path) -> Result<u64> {
@@ -191,11 +195,10 @@ impl MediaManager {
             .try_lock()
             .map_err(|_| HardwareError::Conflict("upload in progress".into()))?;
         let target = self.path(name)?;
-        let identity = |meta: fs::Metadata| (meta.dev(), meta.ino());
         let initial = {
             let attached = self.attached.lock().await;
             check_detached(&attached, name)?;
-            regular(&target)?.map(identity)
+            regular(&target)?
         };
         let dir = &self.cfg.directory;
         let no_space = || HardwareError::Io("insufficient media space".into());
@@ -243,12 +246,13 @@ impl MediaManager {
         let attached = self.attached.lock().await;
         check_detached(&attached, name)?;
         self.directory()?;
-        if regular(&target)?.map(identity) != initial {
+        let identity = |(_, meta): &(File, fs::Metadata)| (meta.dev(), meta.ino());
+        if regular(&target)?.as_ref().map(identity) != initial.as_ref().map(identity) {
             return Err(HardwareError::Conflict(
                 "image was deleted or replaced during upload".into(),
             ));
         }
-        let staged = regular(&staging.0)?.ok_or_else(invalid_file)?;
+        let (_, staged) = regular(&staging.0)?.ok_or_else(invalid_file)?;
         if (staged.dev(), staged.ino()) != (original.dev(), original.ino()) {
             return Err(invalid_file());
         }
@@ -259,6 +263,8 @@ impl MediaManager {
             return Err(HardwareError::Conflict("principal revoked".into()));
         }
         fs::rename(&staging.0, &target).map_err(io_error)?;
+        // Let exFAT reclaim the replaced image before syncing the directory.
+        drop(initial);
         File::open(dir)
             .and_then(|file| file.sync_all())
             .map_err(io_error)?;
@@ -282,10 +288,19 @@ impl MediaManager {
                         continue;
                     };
                     if valid_name(&name)
-                        && let Ok(Some(meta)) = regular(&entry.path())
+                        && let Ok(Some((_file, meta))) = regular(&entry.path())
                     {
+                        // exFAT accepts a different spelling of the same name.
+                        // Do not conflate distinct case-sensitive files on ext4.
+                        let attached = attached_image.as_ref().is_some_and(|active| {
+                            active == &name
+                                || (active.eq_ignore_ascii_case(&name)
+                                    && dir.join(active).symlink_metadata().is_ok_and(|other| {
+                                        (other.dev(), other.ino()) == (meta.dev(), meta.ino())
+                                    }))
+                        });
                         images.push(MediaImageInfo {
-                            attached: attached_image.as_ref() == Some(&name),
+                            attached,
                             name,
                             size_bytes: meta.len(),
                             read_only: true,
@@ -473,6 +488,30 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn attachment_status_respects_filesystem_case_handling() {
+        let (temp, media, _) = setup();
+        fs::write(temp.path().join("one.iso"), b"first").unwrap();
+        let other = temp.path().join("ONE.ISO");
+        if !other.exists() {
+            fs::write(&other, b"second").unwrap();
+        }
+        let status = media.attach("ONE.ISO").await.unwrap();
+        assert_eq!(status.images.iter().filter(|i| i.attached).count(), 1);
+        if status.images.len() == 2 {
+            assert!(
+                status
+                    .images
+                    .iter()
+                    .any(|i| i.name == "ONE.ISO" && i.attached)
+            );
+        }
+        assert!(matches!(
+            media.delete("one.iso").await,
+            Err(HardwareError::Conflict(_))
+        ));
+    }
+
+    #[tokio::test]
     async fn swap_requires_detach_and_failed_attach_leaves_no_image() {
         let (temp, media, gadget) = setup();
         media.upload_bytes("one.iso", body()).await.unwrap();
@@ -582,6 +621,34 @@ mod tests {
         assert!(!orphan.exists());
         assert!(link.is_symlink() && folder.is_dir());
         assert_eq!(fs::read(image).unwrap(), b"image");
+    }
+
+    #[tokio::test]
+    async fn replacement_pins_the_destination_until_publication() {
+        let (temp, media, _) = setup();
+        let path = temp.path().canonicalize().unwrap().join("one.img");
+        fs::write(&path, b"old").unwrap();
+        let (tx, mut rx) = tokio::sync::mpsc::channel(1);
+        let stream = stream::poll_fn(|cx| rx.poll_recv(cx));
+        let mut upload = std::pin::pin!(media.upload_bytes("one.img", stream));
+        assert!(futures_util::poll!(upload.as_mut()).is_pending());
+        // On Linux an open descriptor keeps the exFAT inode resident even
+        // if the upload displaces the target from the filesystem caches.
+        #[cfg(target_os = "linux")]
+        assert!(
+            fs::read_dir("/proc/self/fd")
+                .unwrap()
+                .flatten()
+                .filter_map(|entry| fs::read_link(entry.path()).ok())
+                .any(|target| target == path)
+        );
+        assert_eq!(fs::read(&path).unwrap(), b"old");
+        tx.send(Ok::<_, &str>(Bytes::from_static(b"new")))
+            .await
+            .unwrap();
+        drop(tx);
+        upload.await.unwrap();
+        assert_eq!(fs::read(&path).unwrap(), b"new");
     }
 
     #[tokio::test]

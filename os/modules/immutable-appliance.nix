@@ -431,7 +431,15 @@ in
     fileSystems."/var/lib/kvmkit/media" = lib.mkIf (cfg.mediaDevice != null) (lib.mkDefault {
       device = cfg.mediaDevice;
       fsType = cfg.mediaFsType;
-      options = [ "nosuid" "nodev" "noexec" "nofail" "x-systemd.device-timeout=10s" ];
+      # Mount existing exFAT media without unattended repairs. exFAT has no
+      # Unix owners or mode bits, so assign them when mounting the volume.
+      noCheck = cfg.mediaFsType == "exfat";
+      options = [ "nosuid" "nodev" "noexec" "nofail" "x-systemd.device-timeout=10s" ]
+        ++ lib.optionals (cfg.mediaFsType == "exfat") [ "dmask=0027" "fmask=0177" ]
+        ++ lib.optionals (cfg.mediaFsType == "exfat" && kvmEnabled) [
+          "uid=${toString config.users.users.kvmkit.uid}"
+          "gid=${toString config.users.groups.kvmkit.gid}"
+        ];
     });
 
     # Bake verified build epoch, anti-downgrade floor, and board ID into read-only /etc/os-release.
