@@ -64,7 +64,7 @@ With flakes enabled, run `nix flake show --all-systems` to evaluate the flake ou
 1. Pick a [stable board ID and layout](docs/design/board-releases.md#identities). Document the hardware revisions, storage map, boot selection and recovery procedure. Keep shared silicon support in `platforms/`, board-specific code in `boards/<id>/` and installation settings in a downstream flake.
 2. Add the board module, image builder and an operator template to [the registry](boards/registry.nix). The builder receives packages for its declared system. Use `rootfsSlotMiB` only for [two equal slots in one partition](docs/internals/os-and-updates.md#root-filesystem-slot-size). Leave `staging` unset until the board has its own verification check.
 3. Test selection, identity and package names in [the registry check](os/tests/board-registry.nix). Keep simulated targets in tests. Record physical evidence and limits in the README and the board guide.
-4. To opt into staging, list the installation files and their roles. The named check must verify the install set against the update and return a JSON file with the image identity in `identityField`. Only that board needs to know how to compare its formats.
+4. To opt into staging, list the installation files and their roles. Set `verificationCheck` to the local name of a check in the board entry, such as `fit-verify`. The check must verify the install set against the update and return a JSON file with the image identity in `identityField`. See the [GL-RM1PE check](boards/gl-rm1pe/verify.nix).
 
 ### Rehearse a board release
 
