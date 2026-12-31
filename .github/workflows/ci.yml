@@ -194,6 +194,9 @@ jobs:
       - name: Evaluate flake outputs
         run: nix flake show --all-systems
 
+      - name: Rehearse staging with a single-file install fixture
+        run: nix build --no-link .#checks.x86_64-linux.release-staging
+
       - name: Evaluate a downstream GL-RM1PE image
         run: |
           upstream=$PWD

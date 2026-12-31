@@ -2,7 +2,7 @@
 
 A release identifies a source revision. A board identifies compatible hardware. A deployment determines which updates may replace its system.
 
-This is the policy proposed for binary distribution. The [current builder](../internals/os-and-updates.md) creates local images and unsigned Rugix bundles. Neither a successful build nor a support label authorizes publication or installation.
+This is the policy proposed for binary distribution. The [current rehearsal](../internals/os-and-updates.md#release-staging) inventories local images and unsigned Rugix bundles. Neither a successful build nor a support label authorizes publication or installation.
 
 ## Identities
 

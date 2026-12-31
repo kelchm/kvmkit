@@ -24,6 +24,8 @@ let
     bootFormat = "example";
     identification = "manual";
     layoutVersion = 2;
+    staging = null;
+    checks.verify = { appliance, ... }: appliance.rootfsImage;
     module = { fixture = true; };
     template = ./.;
     builder = { boardId, board, packages, module, ... }: { extraModules }: {
@@ -39,6 +41,12 @@ let
     };
   };
   sample = mkBoardSet (real // { test-pc = fixture; });
+  exampleStaging = {
+    verificationCheck = "verify";
+    identityField = "disk_id";
+    installFiles."system.img" = "disk";
+  };
+  x86Checks = commonChecks: sample.checksFor { inherit commonChecks; system = "x86_64-linux"; };
   lazy = mkBoardSet { test = fixture // { builder = throw "unselected board evaluated"; }; };
   bad = mkBoardSet { "bad/name" = fixture; };
   withExtra = name: fixture // { extraPackages = _: { ${name} = null; }; };
@@ -93,5 +101,19 @@ assert (sample.packagesFor "x86_64-linux").test-pc-bundle == 2;
 assert !(sample.packagesFor "x86_64-linux" ? test-pc-fit);
 assert !(sample.packagesFor "aarch64-linux" ? test-pc-image);
 assert !(sample.packagesFor "x86_64-linux" ? gl-rm1pe-image);
+assert (x86Checks { }).test-pc-verify == "test-pc";
+assert !(x86Checks { } ? gl-rm1pe-fit-verify);
+assert failed (x86Checks { test-pc-verify = null; }).test-pc-verify;
+assert sample.boards.test-pc.stagingCheck == null;
+assert !(x86Checks { } ? test-pc-release-staging);
+assert invalid { staging = true; };
+assert invalid { staging = exampleStaging // { installFiles = { }; }; };
+assert invalid { staging = exampleStaging // { identityField = ""; }; };
+assert invalid { staging = exampleStaging // { verificationCheck = "gl-rm1pe-fit-verify"; }; };
+assert (mkBoardSet { test = fixture // { staging = exampleStaging; }; }).boards.test.stagingCheck
+  == "test-release-staging";
+assert boards.gl-rm1pe.stagingCheck == "gl-rm1pe-release-staging";
+assert project.checks.aarch64-linux ? gl-rm1pe-release-staging;
+assert !(project.checks.x86_64-linux ? gl-rm1pe-release-staging);
 assert !(boards ? test-pc);
 pkgs.writeText "kvmkit-boards.json" (builtins.toJSON boards)
