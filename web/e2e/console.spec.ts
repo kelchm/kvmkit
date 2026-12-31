@@ -108,6 +108,10 @@ async function watchBrowser(page: Page, expectedRejection = false) {
 
 test('same-origin sign-in, upload and sign-out', { tag: '@auth' }, async ({ page, daemon }) => {
   const errors = await watchBrowser(page)
+  let logins = 0
+  page.on('request', (request) => {
+    if (request.url().endsWith('/auth/login')) logins++
+  })
   const session = page.waitForResponse((r) => r.url().endsWith('/auth/session'))
   await page.goto(daemon.url + '/console?view=console')
   const read = (await session).request()
@@ -124,6 +128,7 @@ test('same-origin sign-in, upload and sign-out', { tag: '@auth' }, async ({ page
 
   // Uploads use XMLHttpRequest and inherit the document policy.
   await page.getByRole('button', { name: 'Virtual media' }).click()
+  await expect(page.locator('form#login, input[type=password]')).toHaveCount(0)
   const upload = page.waitForResponse((r) => r.url().includes('/api/media/upload?'))
   await page.getByLabel('Upload image').setInputFiles({
     name: 'test.iso',
@@ -143,7 +148,9 @@ test('same-origin sign-in, upload and sign-out', { tag: '@auth' }, async ({ page
   expect(signedOut.status()).toBe(204)
   expect(await signedOut.request().headerValue('origin')).toBe(daemon.url)
   expect(await signedOut.request().headerValue('referer')).toBe(daemon.url + '/')
-  await expect(password).toBeVisible()
+  await expect(password).toBeFocused()
+  await expect(password).toHaveValue('')
+  expect(logins).toBe(1)
   expect(errors).toEqual([])
 })
 

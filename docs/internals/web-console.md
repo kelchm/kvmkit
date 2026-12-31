@@ -6,7 +6,9 @@ The Svelte 5 console in `web/` owns the browser session, video presentation, inp
 
 Vite emits the page, styles, scripts and decoder worker into `web/dist/`. Run `pnpm build` in `web/` before building `kvmkitd`. The daemon stages the assets for `rust-embed`. Playwright runs the compiled daemon with `--mock` on an ephemeral loopback port and loads those assets under the daemon’s content security policy.
 
-`App.svelte` checks `GET /api/auth/session` on entry. `LoginView` handles password setup instructions, password entry and the optional one-time code. Once authenticated, the app loads `Capabilities` and `SystemStatus` together. `Console` uses the appliance name, port list and feature flags from the daemon. The control socket supplies subsequent status snapshots.
+`App.svelte` checks `GET /api/auth/session` on entry. `LoginView` shows setup instructions or the [sign-in form](../guide/how-to/sign-in.md). The read-only username `admin` identifies the single account to password managers. At submission, `LoginView` reads the inputs directly so autofill works even without an `input` event. Only the password and optional one-time code go to `POST /api/auth/login`.
+
+A `totp_required` response retains the password and focuses the empty code field. Other failures clear both fields and focus the password. On success, `App.svelte` removes the form while it loads `Capabilities` and `SystemStatus` together. `Console` uses the appliance name, port list and feature flags from the daemon. The control socket supplies subsequent status snapshots.
 
 ### Video
 
