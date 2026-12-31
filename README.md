@@ -2,7 +2,7 @@
 
 `kvmkit` replaces the stock firmware on a **GL.iNet Comet PoE (GL-RM1PE)** with an immutable Linux IP-KVM OS and an agentless browser console for HDMI video, USB keyboard and mouse input, read-only virtual media, and hotkey KVM switching.
 
-The project is pre-release and currently targets only the GL-RM1PE, verified through first installation on one unit. Start with the local mock demo below before touching hardware. Installing on a board is experimental and requires a spare unit, off-board eMMC backups, and verified hardware recovery.
+The GL-RM1PE is the only [preview target](docs/design/board-releases.md#qualification-and-publication). First installation has been verified on one unit. Start with the local mock demo below before touching hardware. This is pre-release software. Installation requires a spare unit, off-board eMMC backups, and verified hardware recovery.
 
 ## Try the mock demo
 

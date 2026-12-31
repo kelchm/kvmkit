@@ -69,7 +69,7 @@
         metrics = ./os/modules/features/metrics.nix;
       } // targets.modules;
 
-      packages = forAllSystems (system: components.${system} // targets.packagesFor system);
+      packages = forAllSystems targets.packagesFor;
 
       devShells = forAllSystems (system:
         let
