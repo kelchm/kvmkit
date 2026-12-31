@@ -1,6 +1,6 @@
 # Licences and clean-room boundaries
 
-The [MIT licence](../../LICENSE) applies by default. [REUSE.toml](../../REUSE.toml) maps files to SPDX licence identifiers.
+The [MIT licence](../../LICENSE) applies by default. [REUSE.toml](../../REUSE.toml) maps files to SPDX licence identifiers. This guide records the licence boundaries and patch credits. The [board guide](boot-rm1pe.md#kernel-device-tree-and-mpp) describes what each patch changes.
 
 ## How it works
 
@@ -10,7 +10,7 @@ The [MIT licence](../../LICENSE) applies by default. [REUSE.toml](../../REUSE.to
 
 ## Decisions
 
-**Patch attribution.** The last matching entry in `REUSE.toml` applies to each file. Patch entries override in-file metadata so a notice in a diff hunk cannot be mistaken for a notice on the patch. The directory rule supplies only the licence. Separate entries record the project copyright for patches 0001, 0002 and 0005.
+**Patch attribution.** The last matching entry in `REUSE.toml` applies to each file. Patch entries override in-file metadata so a notice in a diff hunk cannot be mistaken for a notice on the patch. The directory rule supplies only the licence. Patches 0001, 0002 and 0005 share one entry with the project copyright.
 
 ### Upstream kernel patches
 

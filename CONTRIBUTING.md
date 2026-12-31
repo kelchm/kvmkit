@@ -30,7 +30,7 @@ cargo clippy --workspace --all-targets -- -D warnings
 cargo test --workspace
 ```
 
-CI also runs `cargo deny check licenses bans sources` with `cargo-deny`.
+Run `cargo deny check licenses bans sources` with the `cargo-deny` version pinned in [`.mise.toml`](.mise.toml).
 
 ### Web console
 
