@@ -6,7 +6,6 @@
 label = "review:two-vendor"
 
 exclude_patterns = [
-    "docs/**",
     "README.md",
 ]
 
@@ -40,6 +39,7 @@ patterns = [
     "deny.toml",
     "REUSE.toml",
     "LICENSES/**",
+    "docs/internals/licensing.md",
     ".github/review-tiers.toml",
     ".github/workflows/**",
 ]

@@ -1,0 +1,30 @@
+# Licences and clean-room boundaries
+
+The [MIT licence](../../LICENSE) applies by default. [REUSE.toml](../../REUSE.toml) maps files to SPDX licence identifiers.
+
+## How it works
+
+- **`daemon/`, `web/`, `os/`, `docs/`, `scripts/`** are clean-room MIT code and documentation. Never copy or port code from GPL-only KVM userspace projects or non-OSI/source-available projects into these paths.
+- **`platforms/*/patches/**`** contains Linux kernel patches under [`GPL-2.0-only`](../../LICENSES/GPL-2.0-only.txt), including the [Rockchip RV1126B patch series](../../platforms/rockchip-rv1126b/patches/).
+- **`boards/*/dts/**`** contains Linux device trees under `GPL-2.0-or-later OR MIT`. The [GL-RM1PE device tree](../../boards/gl-rm1pe/dts/rv1126bp-gl-rm1pe.dts) carries this choice of [GPL-2.0-or-later](../../LICENSES/GPL-2.0-or-later.txt) or [MIT](../../LICENSES/MIT.txt).
+
+## Decisions
+
+**Patch attribution.** The last matching entry in `REUSE.toml` applies to each file. Patch entries override in-file metadata so a notice in a diff hunk cannot be mistaken for a notice on the patch. The directory rule supplies only the licence. Separate entries record the project copyright for patches 0001, 0002 and 0005.
+
+### Upstream kernel patches
+
+The following credits and commit IDs come from the patch headers. Both checked-in patch files declare `GPL-2.0-only`. Neither contains a copyright notice, so `REUSE.toml` records each `From:` author as an `SPDX-FileContributor` and leaves `SPDX-FileCopyrightText` unset.
+
+| Patch | Author | Source |
+|---|---|---|
+| [0003 · VICAP buffer initialisation](../../platforms/rockchip-rv1126b/patches/0003-media-rkcif-vicap-buffer-init-fix.patch) | Zefa Chen | Cherry-pick from `rockchip-linux/kernel` branch `develop-6.1`, commit `e8f86e38098679bed874f892c7eb822c5e2689cd` |
+| [0004 · USB HID GET_REPORT](../../platforms/rockchip-rv1126b/patches/0004-usb-gadget-f_hid-fix-get-report-reply-buffer-on-disable.patch) | Keisuke Tsukuda | Backport of Linux commit `b9fdbe5124cf609d1ba10083a2a68c8266fc643c` (`linux-6.12.y` commit `7bfd01b2299e1fe403042f0038de4e41a16d5831`) to Rockchip `develop-6.12` |
+
+### Adapted third-party files
+
+Any file that adapts code from another permissively licensed project (MIT, Apache 2.0, or BSD) or bundles a font (SIL Open Font License 1.1) must record its source, copyright lines, and licence text here and in `REUSE.toml`.
+
+## Known limits
+
+- `reuse lint` 6.3.0 reports missing copyright notices for patches 0003 and 0004. `reuse spdx` omits their contributor tags, so use the patch headers or `REUSE.toml` for author credits.

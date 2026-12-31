@@ -18,11 +18,11 @@ See [`AGENTS.md`](AGENTS.md) for the repository rules and review requirements.
 
 ## Running checks
 
-Run the relevant [CI checks](.github/workflows/ci.yml) from the repository root. Check tracked files for private data and clean-room violations with `bash scripts/check-public-ready.sh`.
+Run the relevant [CI checks](.github/workflows/ci.yml) from the repository root. Use `bash scripts/check-public-ready.sh` to scan tracked files for common private data and licence patterns.
 
 ### Rust workspace
 
-Use stable Rust with `rustfmt` and `clippy`. The default features require no board SDK.
+Use stable Rust with `rustfmt` and `clippy`. The workspace declares its minimum Rust version in [`Cargo.toml`](Cargo.toml). The default features require no board SDK.
 
 ```sh
 cargo fmt --all -- --check
@@ -30,9 +30,11 @@ cargo clippy --workspace --all-targets -- -D warnings
 cargo test --workspace
 ```
 
+CI also runs `cargo deny check licenses bans sources` with `cargo-deny`.
+
 ### Web console
 
-Use Node.js 26 and the pnpm version pinned in [`web/package.json`](web/package.json).
+Use the Node.js and pnpm versions pinned in [`.mise.toml`](.mise.toml).
 
 ```sh
 pnpm --dir web install --frozen-lockfile
@@ -53,6 +55,10 @@ pnpm --dir web test:e2e
 
 On Linux, add `--with-deps` after `playwright install` if the browser system dependencies are missing.
 
+### Nix
+
+With flakes enabled, run `nix flake show --all-systems` to evaluate the flake outputs.
+
 ## Using AI
 
 `kvmkit` is developed with coding agents, and agent-assisted contributions are welcome. End the pull request description with one closing line naming the authoring model(s) and harness(es)—for example, `Written with Gemini 4 Neon (Antigravity).` Do not add `Co-Authored-By:` trailers for AI models or agents to commits or squash merges; reserve `Co-Authored-By:` for human co-authors. What matters is that you can explain what the change does, that you ran it, and how you verified it.
@@ -60,8 +66,8 @@ On Linux, add `--with-deps` after `playwright install` if the browser system dep
 ## Rules
 
 - **Invented test data only.** Never commit real hostnames, private LAN or tailnet IPs, MAC addresses, rack port names, credentials, or local machine paths.
-- **Clean-room licensing.** Keep `daemon/`, `web/`, `os/`, `docs/`, and `scripts/` MIT-only. Never copy or port code from GPL-only userspace projects or non-OSI/source-available projects. See the [licence boundaries](LICENSES/README.md) for kernel patches and device trees.
+- **Clean-room licensing.** Keep `daemon/`, `web/`, `os/`, `docs/`, and `scripts/` MIT-only. Never copy or port code from GPL-only userspace projects or non-OSI/source-available projects. See the [licence boundaries](docs/internals/licensing.md) for kernel patches and device trees.
 
 ## Licence
 
-`kvmkit` is MIT-licensed by default; see [`LICENSE`](LICENSE) and [`LICENSES/README.md`](LICENSES/README.md). By contributing, you agree that your contribution is under the licence governing the path you modify.
+`kvmkit` is MIT-licensed by default; see [`LICENSE`](LICENSE) and [`docs/internals/licensing.md`](docs/internals/licensing.md). By contributing, you agree that your contribution is under the licence governing the path you modify.

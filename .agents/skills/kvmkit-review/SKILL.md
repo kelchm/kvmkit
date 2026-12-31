@@ -25,7 +25,7 @@ Changes matching `.github/review-tiers.toml` require **two independent adversari
 - Initramfs, `dm-verity`, image assembly, and `rugix-ctrl` A/B boot controller (`os/initramfs/**`, `os/updater/**`, `os/verity/**`, `os/image/**`, `os/boot/**`)
 - USB HID, gadget composition, virtual media, and external KVM switch control (`daemon/**/hid*`, `daemon/**/gadget*`, `daemon/**/switch*`, `daemon/**/media*`)
 - Authentication, TLS, credentials, and secret boundaries (`daemon/**/auth*`, `daemon/**/tls*`)
-- Licensing and CI/guardrail definitions (`REUSE.toml`, `LICENSES/**`, `.github/review-tiers.toml`, `.github/workflows/**`)
+- Licensing and CI/guardrail definitions (`REUSE.toml`, `LICENSES/**`, [`docs/internals/licensing.md`](../../../docs/internals/licensing.md), `.github/review-tiers.toml`, `.github/workflows/**`)
 
 ## Core guarantees
 
