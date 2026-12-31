@@ -59,6 +59,18 @@ On Linux, add `--with-deps` after `playwright install` if the browser system dep
 
 With flakes enabled, run `nix flake show --all-systems` to evaluate the flake outputs.
 
+### Rehearse a board release
+
+Run `nix eval --json .#lib.boards` from a clean checkout. A board with a `stagingCheck` has a local rehearsal on its declared build system. For the GL-RM1PE, use an ARM64 Linux builder with user namespaces for the file-backed update test.
+
+```sh
+nix build .#checks.aarch64-linux.gl-rm1pe-release-staging
+cat result/gl-rm1pe/manifest.json
+(cd result/gl-rm1pe && sha256sum -c SHA256SUMS)
+```
+
+On macOS use `shasum -a 256 -c SHA256SUMS` in the same directory. The [staging output](docs/internals/os-and-updates.md#release-staging) is unsigned and lacks an operator key. Do not install or distribute it. To make an image for your own board, [build a site image](docs/guide/how-to/build-gl-rm1pe.md).
+
 ## Using AI
 
 `kvmkit` is developed with coding agents, and agent-assisted contributions are welcome. End the pull request description with one closing line naming the authoring model(s) and harness(es)—for example, `Written with Gemini 4 Neon (Antigravity).` Do not add `Co-Authored-By:` trailers for AI models or agents to commits or squash merges; reserve `Co-Authored-By:` for human co-authors. What matters is that you can explain what the change does, that you ran it, and how you verified it.

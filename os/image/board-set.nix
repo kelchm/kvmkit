@@ -22,6 +22,7 @@ let
       "Invalid root filesystem slot size for ${id}";
     {
       inherit (def) manufacturer model platform system supportLevel layoutVersion bootFormat identification;
+      stagingCheck = if def ? staging then "${id}-release-staging" else null;
     } // lib.optionalAttrs (def ? rootfsSlotMiB) { inherit (def) rootfsSlotMiB; }
   ) definitions;
 

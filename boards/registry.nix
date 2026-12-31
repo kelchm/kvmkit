@@ -16,5 +16,13 @@
     builder = import ./gl-rm1pe/image.nix;
     template = ../examples/gl-rm1pe;
     extraPackages = board: { fit = board.fit; };
+    staging = checks: {
+      verification = checks.gl-rm1pe-fit-verify;
+      identityField = "boot_fingerprint";
+      installFiles = {
+        "boot.img" = "boot";
+        "rootfs.verity.img" = "rootfs";
+      };
+    };
   };
 }

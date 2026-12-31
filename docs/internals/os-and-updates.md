@@ -42,6 +42,16 @@ The packer enforces the limit in bytes. The builder embeds the same value in the
 
 The ARM64 checks [in the VM suite](../../os/tests/vm-verity-boot.nix) exercise both mappings. `vm-verity-boot` uses 512 MiB slots. `vm-alternate-slot-size` boots and commits B with 384 MiB slots. `vm-slot-size-mismatch` grows and shrinks the disk by 4 KiB in separate boots and requires the early size error in both.
 
+### Release staging
+
+The [rehearsal](../../CONTRIBUTING.md#rehearse-a-board-release) runs entirely on the builder. Entries in [the registry](../../boards/registry.nix) opt in by naming the install files and roles, a verification check and its image identity field. `flake.nix` exposes the corresponding `checks.<system>.<board>-release-staging` for that system. A new board owns the check that ties its installation files to the update. The GL-RM1PE check unpacks the Rugix payloads, compares both files byte for byte, verifies the FIT and exercises a signed update on files using temporary test certificates.
+
+[`stage-release.nix`](../../os/image/stage-release.nix) uses the default board build. It checks the daemon version and requires empty operator key and update root lists. [The collector](../../os/image/stage-release.py) compares the bundle metadata sidecar with the expected board, workspace version and epoch. It recomputes the Rugix header hash and checks the actual bundle for signatures. The sidecar is a consistency check on this build. It cannot authenticate an arbitrary download.
+
+Each output has a board directory with `install/`, `update/unsigned.rugixb`, `SHA256SUMS` and `manifest.json`. The manifest records the board metadata, version, NixOS build, lockfile digest, source revision when available, security epoch, verified image identity and artifact sizes and SHA-256 digests. The Rugix header hash is separate from the whole-file digest. Dirty or unversioned sources can have a null revision. The manifest always sets `publishable` to false. Signing changes the bundle bytes and requires a new inventory.
+
+The [CI fixture](../../os/tests/release-staging.nix) exercises a single install file and a second layout with a tiny real Rugix bundle. Running that fixture does not build an ARM64 image, exercise hardware or satisfy [binary qualification](../design/board-releases.md#qualification-and-publication).
+
 ### Optional media mount
 
 The generic appliance defaults to ext4. The [GL-RM1PE board module](boot-rm1pe.md#virtual-media-storage) selects exFAT for factory media. With exFAT, the mount sets the daemon’s UID and GID and limits directory and file permissions to 0750 and 0600. There is no automatic format or repair. When media is enabled, `WantsMountsFor` orders the daemon after the optional mount attempt. If the exFAT mount fails, the console can still start and tmpfiles leaves the underlying directory unwritable by the daemon.

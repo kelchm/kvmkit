@@ -15,7 +15,8 @@
         inherit nixpkgs mkAppliance definitions;
         packages = components;
       };
-      targets = mkBoardSet (import ./boards/registry.nix);
+      registry = import ./boards/registry.nix;
+      targets = mkBoardSet registry;
       components = forAllSystems (system:
         let
           pkgs = import nixpkgs { inherit system; };
@@ -99,7 +100,22 @@
       checks = forAllSystems (system:
         let
           pkgs = import nixpkgs { inherit system; };
+          stagingChecks = lib.mapAttrs' (boardId: board:
+            lib.nameValuePair board.stagingCheck (import ./os/image/stage-release.nix {
+              inherit pkgs boardId board;
+              inherit (components.${system}) rugix;
+              appliance = targets.defaults.${boardId};
+              sourceRevision = self.rev or null;
+              staging = registry.${boardId}.staging self.checks.${system};
+            })
+          ) (lib.filterAttrs (_: board:
+            board.system == system && board.stagingCheck != null
+          ) targets.boards);
           baseChecks = {
+            release-staging = import ./os/tests/release-staging.nix {
+              inherit pkgs;
+              inherit (components.${system}) rugix;
+            };
             board-registry = import ./os/tests/board-registry.nix {
               inherit pkgs mkBoardSet;
               project = self;
@@ -296,6 +312,12 @@
               set -euo pipefail
 
               (cd ${armPkgs.gl-rm1pe-image} && sha256sum -c SHA256SUMS)
+
+              # Verify the exact first-install files against the unsigned update,
+              # independently of the file-backed installation and promotion below.
+              rugix-bundler unpack ${armPkgs.gl-rm1pe-bundle}/update.rugixb unpacked
+              cmp ${armPkgs.gl-rm1pe-image}/boot.img unpacked/payloads/boot.fit
+              cmp ${armPkgs.gl-rm1pe-image}/rootfs.verity.img unpacked/payloads/rootfs.verity.img
 
               # 1. Confirm kvmkitd --features rkmpp dynamically linked against real librockchip_mpp.so.
               readelf -d ${armPkgs.kvmkit-daemon-rkmpp}/bin/kvmkitd | grep -Fq "librockchip_mpp.so"
@@ -618,6 +640,7 @@
             '';
         in
         baseChecks
+        // stagingChecks
         // lib.optionalAttrs pkgs.stdenv.hostPlatform.isLinux {
           feature-modules-eval = featureModulesEval;
         }

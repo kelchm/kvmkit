@@ -93,5 +93,9 @@ assert (sample.packagesFor "x86_64-linux").test-pc-bundle == 2;
 assert !(sample.packagesFor "x86_64-linux" ? test-pc-fit);
 assert !(sample.packagesFor "aarch64-linux" ? test-pc-image);
 assert !(sample.packagesFor "x86_64-linux" ? gl-rm1pe-image);
+assert sample.boards.test-pc.stagingCheck == null;
+assert boards.gl-rm1pe.stagingCheck == "gl-rm1pe-release-staging";
+assert project.checks.aarch64-linux ? gl-rm1pe-release-staging;
+assert !(project.checks.x86_64-linux ? gl-rm1pe-release-staging);
 assert !(boards ? test-pc);
 pkgs.writeText "kvmkit-boards.json" (builtins.toJSON boards)
