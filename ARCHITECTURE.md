@@ -14,7 +14,7 @@
 +---------------------------------v---------------------------------+
 |  daemon/  (kvmkitd + kvmkitctl, Rust + optional --features rkmpp) |
 |  - Video capture & H.264 encode   - USB HID & read-only media     |
-|  - Audio capture & Opus encode    - Switch hotkeys & evidence     |
+|  - Mock audio (Opus silence)      - Switch hotkeys & evidence     |
 |  - /api/capabilities, /api/snapshot, /metrics, SIGHUP TLS reload  |
 +---------------------------------+---------------------------------+
                                   | Linux V4L2, ALSA, /dev/hidgN, configfs
@@ -63,4 +63,4 @@ Every non-trivial change and review is measured against five guarantees:
 
 ## Licence boundaries
 
-The repository is MIT-licensed by default (`REUSE.toml`). Linux kernel patches (`platforms/*/patches/**`, `GPL-2.0-only`) and device trees (`boards/*/dts/**`, `GPL-2.0-or-later OR MIT`) are isolated by directory. See [`LICENSES/README.md`](LICENSES/README.md).
+The repository is MIT-licensed by default (`REUSE.toml`). Linux kernel patches (`platforms/*/patches/**`, `GPL-2.0-only`) and device trees (`boards/*/dts/**`, `GPL-2.0-or-later OR MIT`) are isolated by directory. See [the file mappings](REUSE.toml) and [licence texts](LICENSES/).

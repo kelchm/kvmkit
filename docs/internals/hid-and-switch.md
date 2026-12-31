@@ -40,7 +40,6 @@ After reconnect, detach or a rollback following a failed reopen, `neutral_after_
 ## Known limits
 
 - `[hardware]` With one eight-port switch, two left Ctrl presses followed by a digit selected another input and returned to the original one. USB logs on the original host showed the hub disconnect and all three HID interfaces reappear. Video changed between 1080p60 and 1440p60. The longer transition exceeded the default 3.5-second observation window. This switch has no channel readback.
-
 - `[hardware]` On one GL-RM1PE recovery trial, the HID nodes reopened and the UDC still showed `configured` about 450 ms before the Linux host completed enumeration. With the updated daemon running from RAM, ten reconnects took 674–752 ms each over HTTP. The target received keyboard, absolute mouse and relative mouse events after every cycle. Physical USB disconnect and recovery, read-only ISO reconnect and return to pure HID also passed. This test used a staged ISO and did not exercise firmware setup screens or persistent uploads.
 - Status requests that read media state can wait for the current USB transition to complete. If the target stops polling a previously queued release, a repeated write can time out and leave a release pending.
 - A successful HID write queues a report at the USB endpoint. The daemon cannot confirm that the target application consumed it.
