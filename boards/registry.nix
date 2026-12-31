@@ -16,8 +16,9 @@
     builder = import ./gl-rm1pe/image.nix;
     template = ../examples/gl-rm1pe;
     extraPackages = board: { fit = board.fit; };
-    staging = checks: {
-      verification = checks.gl-rm1pe-fit-verify;
+    staging = {
+      # The board check must tie the listed install files to the update and emit the image identity.
+      verificationCheck = "gl-rm1pe-fit-verify";
       identityField = "boot_fingerprint";
       installFiles = {
         "boot.img" = "boot";

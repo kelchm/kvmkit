@@ -70,6 +70,8 @@ let
   };
 in
 runCommand "${name}-${boardId}-rugixb" {
+  # Staging independently checks the component and reproduces the unsigned bundle.
+  passthru = { inherit osComponent; };
   nativeBuildInputs = [ rugix ];
 } ''
   set -euo pipefail

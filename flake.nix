@@ -106,7 +106,8 @@
               inherit (components.${system}) rugix;
               appliance = targets.defaults.${boardId};
               sourceRevision = self.rev or null;
-              staging = registry.${boardId}.staging self.checks.${system};
+              inherit (registry.${boardId}) staging;
+              checks = self.checks.${system};
             })
           ) (lib.filterAttrs (_: board:
             board.system == system && board.stagingCheck != null
@@ -318,6 +319,8 @@
               rugix-bundler unpack ${armPkgs.gl-rm1pe-bundle}/update.rugixb unpacked
               cmp ${armPkgs.gl-rm1pe-image}/boot.img unpacked/payloads/boot.fit
               cmp ${armPkgs.gl-rm1pe-image}/rootfs.verity.img unpacked/payloads/rootfs.verity.img
+              test "$(ls -A unpacked/payloads)" = "$(printf '%s\n' boot.fit rootfs.verity.img)"
+              rm -r unpacked
 
               # 1. Confirm kvmkitd --features rkmpp dynamically linked against real librockchip_mpp.so.
               readelf -d ${armPkgs.kvmkit-daemon-rkmpp}/bin/kvmkitd | grep -Fq "librockchip_mpp.so"
