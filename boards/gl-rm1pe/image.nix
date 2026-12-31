@@ -1,26 +1,25 @@
 # SPDX-License-Identifier: MIT
 # One board recipe for the shipped packages and downstream NixOS modules.
-{ nixpkgs, packages, mkAppliance }:
+{ nixpkgs, packages, mkAppliance, boardId, board, module }:
 
 { extraModules ? [ ] }:
 
 let
-  system = "aarch64-linux";
+  inherit (board) system;
   pkgs = import nixpkgs { inherit system; };
   kernelImage = "${packages.rv1126b-kernel}/Image";
   dtb = "${packages.rv1126b-kernel}/dtbs/rockchip/rv1126bp-gl-rm1pe.dtb";
   mkFit = pkgs.callPackage ../../platforms/rockchip-rv1126b/fit.nix { };
 
   appliance = mkAppliance {
-    inherit system extraModules;
-    boardId = "gl-rm1pe";
+    inherit system extraModules boardId;
     rootfsDev = "PARTLABEL=rootfs";
     persistDev = "PARTLABEL=userdata";
     failPanic = true;
     fitKernel = kernelImage;
     fitDtb = dtb;
     boardModules = [
-      ../../boards/gl-rm1pe/board.nix
+      module
       {
         kvmkit.glRm1pe.bootctlPackage = packages.rm1pe-bootctl;
         services.kvmkit.package = packages.kvmkit-daemon-rkmpp;
@@ -33,8 +32,6 @@ let
     initramfs = "${appliance.initramfs}/initramfs.cpio.zst";
   };
 in
-assert nixpkgs.lib.assertMsg (appliance.config.kvmkit.appliance.boardId == "gl-rm1pe")
-  "mkGlRm1pe requires the gl-rm1pe board ID for its update slots. Set networking.hostName for a site name.";
 appliance // {
   inherit fit;
 
