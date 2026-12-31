@@ -217,9 +217,9 @@ impl AppState {
             has_audio: self.audio.has_audio(),
             has_virtual_media: self.config.media.enabled,
             media_read_only: true,
-            has_edid: true,
+            has_edid: self.capture.has_edid(),
             has_atx: false,
-            has_usb_reconnect: true,
+            has_usb_reconnect: self.hid.has_usb_reconnect(),
             switch_ports: if self.config.switch.kind == SwitchKind::HidHotkey {
                 self.config.switch.ports.clone()
             } else {

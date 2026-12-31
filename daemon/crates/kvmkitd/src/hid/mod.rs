@@ -1,7 +1,7 @@
 //! One serialization point for interactive reports, timed jobs and UDC changes.
 //! The short state lock serves synchronous status readers. Only the async gate
 //! authorizes I/O. Job timers never hold it, and every wake rechecks ownership.
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", all(test, unix)))]
 pub mod linux_gadget;
 #[cfg(any(target_os = "linux", test))]
 pub mod linux_hidg;
@@ -198,6 +198,9 @@ impl HidEngine {
 
     pub fn subscribe_changes(&self) -> broadcast::Receiver<()> {
         self.changes.subscribe()
+    }
+    pub fn has_usb_reconnect(&self) -> bool {
+        self.gadget.has_usb_reconnect()
     }
     pub fn usb_class(&self) -> String {
         self.gadget.usb_class()

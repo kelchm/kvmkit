@@ -341,6 +341,10 @@ impl CaptureSource for MockCaptureSource {
         Ok(())
     }
 
+    fn has_edid(&self) -> bool {
+        true
+    }
+
     async fn set_edid(&self, mode: &str) -> Result<(), HardwareError> {
         validate_edid_mode(mode)?;
 

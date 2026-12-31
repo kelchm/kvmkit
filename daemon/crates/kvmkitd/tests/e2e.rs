@@ -106,6 +106,28 @@ async fn rejects_insecure_http_on_non_loopback() {
 }
 
 #[tokio::test]
+async fn display_capabilities_follow_backends_even_with_a_mock_board_id() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path();
+    let mut cfg = test_config(root, true);
+    cfg.mock_mode = false;
+    cfg.hardware.video_device = root.join("video");
+    cfg.hardware.subdev_device = Some(root.join("subdev"));
+    cfg.hardware.audio_device = None;
+    cfg.hardware.gadget_root = root.join("gadget");
+    cfg.hardware.hid_keyboard = root.join("keyboard");
+    cfg.hardware.hid_abs_mouse = root.join("absolute");
+    cfg.hardware.hid_rel_mouse = root.join("relative");
+
+    let server = kvmkitd::start_server(cfg, None).await.unwrap();
+    let caps = server.state.capabilities();
+    // Non-Linux development hosts still use mock capture and gadget providers.
+    assert_eq!(caps.has_edid, !cfg!(target_os = "linux"));
+    assert_eq!(caps.has_usb_reconnect, !cfg!(target_os = "linux"));
+    server.shutdown().await;
+}
+
+#[tokio::test]
 async fn full_rest_csrf_auth_switch_media_metrics_and_ipc_flow() {
     let tmp = tempfile::tempdir().unwrap();
     let cfg = test_config(tmp.path(), true);
@@ -168,6 +190,8 @@ async fn full_rest_csrf_auth_switch_media_metrics_and_ipc_flow() {
     assert_eq!(status, 200);
     let caps: Capabilities = serde_json::from_slice(&body).unwrap();
     assert_eq!(caps.appliance_name, "kvm-test-01");
+    assert!(caps.has_edid);
+    assert!(caps.has_usb_reconnect);
     assert!(caps.media_read_only);
     assert!(!caps.switch_has_readback);
     assert_eq!(caps.switch_ports.len(), 8);

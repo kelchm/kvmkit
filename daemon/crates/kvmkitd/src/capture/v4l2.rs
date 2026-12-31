@@ -2145,6 +2145,19 @@ mod linux_capture {
     }
 
     #[test]
+    fn timing_subdevice_does_not_imply_writable_edid() {
+        let temp = tempfile::tempdir().unwrap();
+        let subdev = temp.path().join("subdev");
+        std::fs::write(&subdev, []).unwrap();
+        let source = V4l2CaptureSource::new(&HardwareConfig {
+            video_device: temp.path().join("video"),
+            subdev_device: Some(subdev),
+            ..Default::default()
+        });
+        assert!(!source.has_edid());
+    }
+
+    #[test]
     fn pacing_tracks_source_cadence_despite_dequeue_jitter() {
         let start = Instant::now();
         for cap in [1, 24, 30, 50, 59, 60] {

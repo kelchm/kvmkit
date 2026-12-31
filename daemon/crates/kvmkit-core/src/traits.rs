@@ -83,6 +83,11 @@ pub trait CaptureSource: Send + Sync + 'static {
         max_fps: Option<u16>,
     ) -> Result<(), HardwareError>;
 
+    /// Whether this source can advertise writable EDID presets. Timing queries alone are insufficient.
+    fn has_edid(&self) -> bool {
+        false
+    }
+
     /// Apply a preset EDID mode (`auto`, `1080p60`, `720p60`, `1024x768`).
     async fn set_edid(&self, mode: &str) -> Result<(), HardwareError>;
 
@@ -166,6 +171,11 @@ pub trait GadgetManager: Send + Sync + 'static {
 
     /// Unlink `mass_storage.0` and restore pure HID (`00/00/00`).
     async fn detach_image(&self) -> Result<(), HardwareError>;
+
+    /// Whether the backend supports USB re-enumeration, independent of host attachment.
+    fn has_usb_reconnect(&self) -> bool {
+        false
+    }
 
     /// Soft-disconnect and reconnect UDC so target host re-enumerates USB cleanly.
     async fn soft_reconnect(&self) -> Result<(), HardwareError>;
