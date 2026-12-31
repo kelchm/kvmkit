@@ -4,7 +4,7 @@ description: >-
   Documentation structure, shipped-truth discipline, code-to-doc citations,
   voice, and public-ready scrub rules for kvmkit. Read before creating or
   editing README.md, ARCHITECTURE.md, docs/internals/, docs/design/, or
-  future docs/guide/.
+  docs/guide/.
 ---
 
 # kvmkit documentation standard
@@ -20,7 +20,7 @@ Every kind of documentation in this repository has one clear home. Do not mix sh
 | `docs/internals/<area>.md` | Contributors and agents | How a **shipped** subsystem works today, why its key choices were made, deliberate hooks kept in code, and accepted known limits. |
 | `docs/design/<topic>.md` | Contributors and agents | Pre-implementation architecture, hardware probe findings, and settled decisions before code ships. Never include build-order checklists or PR tables (those belong in GitHub Issues). |
 | Code doc comments | Contributors | Local invariants on packages, interfaces, structs, and Nix modules right beside the implementation. |
-| `docs/guide/` *(future)* | Operators | User-facing documentation organized strictly by Diátaxis (`getting-started/`, `how-to/`, `concepts/`, `reference/`). |
+| `docs/guide/` | Operators | User-facing documentation organized strictly by Diátaxis (`getting-started/`, `how-to/`, `concepts/`, `reference/`). |
 | GitHub Issues | Maintainer and contributors | Bugs, hardware bring-up gaps, flaky tests, and grounded upcoming slices (epics with linked sub-issues). |
 
 ## Writing `docs/internals/<area>.md`

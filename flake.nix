@@ -290,8 +290,6 @@
               set -euo pipefail
 
               (cd ${armPkgs.gl-rm1pe-image} && sha256sum -c SHA256SUMS)
-              cmp ${armPkgs.gl-rm1pe-image}/boot.img ${armPkgs.gl-rm1pe-fit}/boot.img
-              cmp ${armPkgs.gl-rm1pe-image}/rootfs.verity.img ${armPkgs.gl-rm1pe-rootfs}/rootfs.verity.img
 
               # 1. Confirm kvmkitd --features rkmpp dynamically linked against real librockchip_mpp.so.
               readelf -d ${armPkgs.kvmkit-daemon-rkmpp}/bin/kvmkitd | grep -Fq "librockchip_mpp.so"
@@ -310,8 +308,8 @@
               [ "$actual_fp" = "$expected_fp" ]
               [ "$(printf '%s\n' "$verify_json" | jq -r '.dtb_matches_resource')" = "true" ]
               ${armPkgs.rm1pe-bootctl}/bin/rm1pe-bootctl verify-trial-pair \
-                --fit ${armPkgs.gl-rm1pe-fit}/boot.img \
-                --rootfs ${armPkgs.gl-rm1pe-rootfs}/rootfs.verity.img >/dev/null
+                --fit ${armPkgs.gl-rm1pe-image}/boot.img \
+                --rootfs ${armPkgs.gl-rm1pe-image}/rootfs.verity.img >/dev/null
 
               # Confirm a truncated rootfs preserving superblock + top hash block fails full Merkle verification.
               trunc_rootfs="$TMPDIR/truncated-rootfs.verity.img"

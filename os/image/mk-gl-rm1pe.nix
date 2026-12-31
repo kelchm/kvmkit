@@ -29,11 +29,12 @@ let
   };
 
   fit = mkFit {
-    name = "gl-rm1pe-fit";
     inherit kernelImage dtb;
     initramfs = "${appliance.initramfs}/initramfs.cpio.zst";
   };
 in
+assert nixpkgs.lib.assertMsg (appliance.config.kvmkit.appliance.boardId == "gl-rm1pe")
+  "mkGlRm1pe requires the gl-rm1pe board ID for its update slots. Set networking.hostName for a site name.";
 appliance // {
   inherit fit;
 
