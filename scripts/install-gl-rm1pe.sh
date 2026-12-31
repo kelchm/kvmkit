@@ -282,6 +282,7 @@ fi
   stage-trial --slot "$SLOT" --fit "$FIT_PATH" --rootfs "$ROOTFS_PATH" --rootfs-dev "$ROOTFS_DEV" >/dev/null
 
 cat <<'EOF'
-Trial staged. Run `reboot recovery` for a one-shot boot.
-Verify SSH, dm-verity, and kvmkitd on the running trial before using --promote-boot.
+Trial staged. Verify recovery and the target root half before a one-shot boot.
+From stock Linux follow the first-install guide before using --promote-boot.
+From an installed kvmkit system follow the managed update guide. Verify access before confirming the trial.
 EOF

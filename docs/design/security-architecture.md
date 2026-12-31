@@ -161,9 +161,5 @@ All HID and USB gadget operations—interactive WebSocket keyboard/mouse events,
 2. **Inactive rootfs write:** After CMS signature, board-ID, anti-downgrade, and `<= 512 MiB` size checks succeed, `rugix-ctrl` streams the verified EROFS + `dm-verity` image into the inactive `/dev/mapper/rootfs-{a,b}` half (`fsync` + full hash verification). The active half stays mounted read-only.
 3. **Trial FIT write:** `rugix-ctrl` writes the new FIT into `recovery` (validating header `< 4 KiB`, `-B 0x200` alignment, internal FIT SHA-256 nodes, and matching `rk-kernel.dtb` in FIT `fdt` and `resource.img`), `fsync`s, and verifies SHA-256 readback.
 4. **One-shot trial boot:** `rm1pe-bootctl reboot` triggers `reboot(LINUX_REBOOT_CMD_RESTART2, "recovery")` (one-shot register `0x20130220 = 0x5242c303`). Any kernel panic, `dm-verity` fault, watchdog reset, or power cut returns automatically to `boot`.
-5. **Health-gated commit:** Only after `kvmkit-health-commit.service` verifies systemd reachability, active `dm-verity` status, and `kvmkitd` readiness does `rm1pe-bootctl commit` run:
-   - Write `boot-recovery\0` (32-byte field) to `misc + 16384`, `fsync`, and read back to confirm.
-   - Copy the verified FIT byte extent from `recovery` to `boot`, `fsync`, and read back SHA-256 to confirm exact match with `recovery`.
-   - Clear **only** those 32 bytes at `misc + 16384` and `fsync`.
-   - Atomically update persistent commit status metadata.
+5. **Operator-confirmed promotion.** On a managed GL-RM1PE trial, local health checks leave the current primary intact. An administrator verifies remote access, confirms the expected FIT digest and triggers a fresh local check before [protected promotion](../internals/boot-rm1pe.md#bcb-ordering). The bare Rugix commit callback can record the active primary but cannot write it. See [operator confirmation](operator-confirmation.md).
 - **No arbitrary `/persist` boot hooks:** `/persist` stores strictly declarative config, root-owned `auth.json` (`0640`), `0600` TLS/SSH private keys, VPN state, runtime TOTP replay counter, and Rugix slot metadata. The OS never executes user scripts from `/persist` at boot.

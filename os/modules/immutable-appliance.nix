@@ -124,6 +124,8 @@ let
     fi
   '';
 
+  trialControl = cfg.healthCommit.trialControl;
+
   healthCommitScript = pkgs.writeShellScript "kvmkit-health-commit" ''
     set -euo pipefail
 
@@ -152,6 +154,29 @@ let
         ;;
     esac
 
+    ${lib.optionalString kvmEnabled ''
+      # Wait for kvmkitd to serve /api/auth/session before committing the slot.
+      ready=0
+      i=0
+      while [ "$i" -lt 60 ]; do
+        # Allow a transient restart without waking a stopped socket service.
+        if ${pkgs.systemd}/bin/systemctl is-active --quiet kvmkitd.service; then
+          code=$(${pkgs.curl}/bin/curl -sSk -o /dev/null -w '%{http_code}' --max-time 2 ${lib.escapeShellArg cfg.healthCommit.probeUrl} || echo "000")
+          if [ "$code" = "200" ]; then
+            ready=1
+            break
+          fi
+        fi
+        sleep 0.5
+        i=$((i + 1))
+      done
+
+      if [ "$ready" -ne 1 ]; then
+        echo "kvmkit-health-commit: kvmkitd did not become healthy on ${cfg.healthCommit.probeUrl}" >&2
+        exit 1
+      fi
+    ''}
+
     ${lib.optionalString config.networking.nftables.enable ''
       if ! ${pkgs.systemd}/bin/systemctl is-active --quiet nftables.service; then
         echo "kvmkit-health-commit: nftables.service is not active; refusing to commit" >&2
@@ -166,29 +191,30 @@ let
       fi
     ''}
 
-    ${lib.optionalString kvmEnabled ''
-      # Wait up to 30 s for kvmkitd to serve /api/auth/session before committing the slot.
-      ready=0
-      i=0
-      while [ "$i" -lt 60 ]; do
-        code=$(${pkgs.curl}/bin/curl -sSk -o /dev/null -w '%{http_code}' --max-time 2 ${lib.escapeShellArg cfg.healthCommit.probeUrl} || echo "000")
-        if [ "$code" = "200" ]; then
-          ready=1
-          break
-        fi
-        sleep 0.5
-        i=$((i + 1))
-      done
-
-      if [ "$ready" -ne 1 ]; then
-        echo "kvmkit-health-commit: kvmkitd did not become healthy on ${cfg.healthCommit.probeUrl}" >&2
-        exit 1
-      fi
-    ''}
-
     ${if cfg.rugixBootController != null then ''
       committed_file="$boot_dir/committed"
       current=$(tr -d '[:space:]' < "$committed_file" 2>/dev/null || echo "0")
+      ${lib.optionalString (trialControl != null) ''
+        # Only the confirmation unit supplies an argument. A failed board
+        # check is a health failure, never a successful hold.
+        if (( $# > 1 )) || { (( $# == 1 )) && ! [[ "$1" =~ ^[0-9a-f]{64}$ ]]; }; then
+          echo "Expected the approved image SHA-256" >&2
+          exit 1
+        fi
+        state=$(${trialControl} "$@")
+        case "$state" in
+          primary) ;;
+          trial)
+            if [ "$#" -ne 0 ] || [ "$current" != 0 ]; then
+              echo "Unexpected unconfirmed trial state" >&2
+              exit 1
+            fi
+            echo "Local checks passed. Trial is awaiting operator confirmation."
+            exit 0
+            ;;
+          *) echo "Invalid trial status" >&2; exit 1 ;;
+        esac
+      ''}
       if [ "$current" != "1" ]; then
         ${cfg.rugixPackage}/bin/rugix-ctrl system commit
         tmp=$(mktemp "$boot_dir/.committed.XXXXXX")
@@ -383,6 +409,13 @@ in
         type = lib.types.bool;
         default = true;
         description = "Enable post-boot health verification and Rugix slot commit service.";
+      };
+
+      trialControl = lib.mkOption {
+        type = lib.types.nullOr lib.types.package;
+        default = null;
+        internal = true;
+        description = "Immutable board helper that reports primary or trial after health checks, optionally confirming the supplied digest first.";
       };
 
       probeUrl = lib.mkOption {
@@ -592,6 +625,20 @@ in
       serviceConfig = {
         Type = "oneshot";
         ExecStart = "${clockSaveScript}";
+      };
+    };
+
+    # A manual start must not start missing dependencies as a side effect.
+    # The same local checks run again, even if the boot-time unit is active.
+    systemd.services."kvmkit-confirm-trial@" = lib.mkIf
+      (cfg.healthCommit.enable && cfg.rugixBootController != null && trialControl != null) {
+      description = "Confirm a running kvmkit trial by image digest";
+      after = [ "kvmkit-health-commit.service" ];
+      unitConfig.Requisite = "kvmkit-health-commit.service";
+      path = [ pkgs.coreutils ];
+      serviceConfig = {
+        Type = "oneshot";
+        ExecStart = "${healthCommitScript} %i";
       };
     };
 

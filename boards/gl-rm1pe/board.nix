@@ -78,6 +78,10 @@ in
       # Custom Rugix v1.5.1 boot-flow controller managing misc+16 KiB BCB and
       # recovery -> boot FIT promotion.
       rugixBootController = lib.mkDefault "/run/current-system/sw/bin/rm1pe-bootctl";
+      healthCommit.trialControl = import ./trial-control.nix {
+        inherit pkgs;
+        bootctl = bootctlBin;
+      };
 
       # Board-scoped Rugix slots: rootfs halves live on initramfs dm-linear
       # devices under boot groups a/b; the standalone gl-rm1pe-fit slot writes

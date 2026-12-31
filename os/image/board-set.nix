@@ -83,7 +83,7 @@ builtins.deepSeq boards {
       let
         pkgs = import nixpkgs { inherit system; };
         checks = lib.mapAttrs (_: check: check {
-          inherit pkgs appliance;
+          inherit pkgs nixpkgs appliance;
           packages = packages.${system};
         }) (def.checks or { });
       in

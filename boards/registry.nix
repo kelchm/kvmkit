@@ -17,6 +17,7 @@
     template = ../examples/gl-rm1pe;
     extraPackages = board: { fit = board.fit; };
     checks.fit-verify = import ./gl-rm1pe/verify.nix;
+    checks.vm-confirm-trial = import ./gl-rm1pe/verify-trial.nix;
     staging = {
       # The board check must tie the listed install files to the update and emit the image identity.
       verificationCheck = "fit-verify";

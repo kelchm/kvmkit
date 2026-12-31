@@ -16,7 +16,7 @@ use anyhow::{Context, Result, ensure};
 use serde_json::json;
 use sha2::{Digest, Sha256};
 
-use crate::{Controller, Group, RunningIdentity, fit, initramfs};
+use crate::{Controller, Group, RunningIdentity, State, fit, initramfs};
 
 const INITIAL_BOOT: &str = "boot does not hold a kvmkit FIT (initial trial boot); run install-gl-rm1pe.sh --promote-boot after verifying the trial";
 const OFFSET: u64 = 16 * 1024;
@@ -255,9 +255,60 @@ impl Controller {
         let bcb = self.bcb()?;
         ensure!(
             !bcb.armed()?,
-            "recovery armed; run rm1pe-bootctl reconcile before installing a trial"
+            "recovery armed; inspect both images before running rm1pe-bootctl reconcile"
         );
         Ok(bcb)
+    }
+
+    fn check_persist(&self) -> Result<()> {
+        ensure!(
+            !self.boot_state_dir.join("persist-degraded").try_exists()?,
+            "persistent storage is degraded"
+        );
+        Ok(())
+    }
+
+    fn require_primary(&self, running: &RunningIdentity) -> Result<()> {
+        let boot = fit::read(&self.boot_dev).context("invalid managed primary FIT")?;
+        ensure!(
+            running.matches(&boot),
+            "boot does not match running identity"
+        );
+        Ok(())
+    }
+
+    // get_default also returns the other group for a missing or torn primary.
+    // Only report a hold if both sides of a managed trial are accounted for.
+    pub fn trial_status(&self) -> Result<&'static str> {
+        let _bcb = self.trial_lock()?;
+        self.check_persist()?;
+        let running = self.running_identity()?;
+        let boot = self.managed_primary()?;
+        if running.matches(&boot) {
+            return Ok("primary");
+        }
+        ensure!(
+            running.matches(&fit::read(&self.recovery_dev)?),
+            "recovery does not match running identity"
+        );
+        Ok("trial")
+    }
+
+    fn managed_primary(&self) -> Result<fit::VerifiedFit> {
+        match fit::primary(&File::open(&self.boot_dev)?)? {
+            Some(boot) => Ok(boot),
+            None if !self.persist_state_file.try_exists()? => anyhow::bail!(INITIAL_BOOT),
+            None => anyhow::bail!("invalid managed primary FIT"),
+        }
+    }
+
+    fn staging_state(&self) -> Result<Option<State>> {
+        let state = self.state()?;
+        ensure!(
+            state.as_ref().and_then(|s| s.try_next).is_none(),
+            "one-shot request pending; complete or cancel it before staging"
+        );
+        Ok(state)
     }
 
     pub fn stage_trial(
@@ -270,9 +321,12 @@ impl Controller {
         let bcb = self.trial_lock()?;
         let image = fit::read(fit_path)?;
         let (source, expected) = image.verified_rootfs(rootfs_path)?;
-        if self.boot_state_dir.join("active-slot").try_exists()? {
+        let managed = self.boot_state_dir.join("active-slot").try_exists()?;
+        if managed {
+            self.check_persist()?;
             ensure!(slot != self.active()?, "refusing to overwrite active slot");
         }
+        let state = self.staging_state()?;
         let mut target = File::options().read(true).write(true).open(rootfs_dev)?;
         let mut recovery = File::options().write(true).open(&self.recovery_dev)?;
         let primary = File::open(&self.boot_dev)?;
@@ -282,8 +336,7 @@ impl Controller {
             (&bcb.0, TargetRole::Misc),
             (&target, TargetRole::Rootfs),
         ])?;
-        let state = self.state()?;
-        let boot = if state.is_some() {
+        let boot = if managed || state.is_some() {
             Some(
                 fit::read_file(&primary)
                     .context("managed boot partition does not hold a valid kvmkit FIT")?,
@@ -296,6 +349,13 @@ impl Controller {
                 !state.is_some_and(|state| state.default_group == slot),
                 "refusing to overwrite committed slot"
             );
+            if managed {
+                ensure!(
+                    self.running_identity()?.matches(&boot),
+                    "boot does not match running identity"
+                );
+            }
+            fit::refresh_block_cache(&target)?;
             if boot.matches_slot(&target, slot.offset())? {
                 let other = slot.other().offset();
                 ensure!(
@@ -316,6 +376,7 @@ impl Controller {
             "short rootfs copy"
         );
         target.sync_all()?;
+        fit::refresh_block_cache(&target)?;
         target.seek(offset)?;
         let mut digest = Sha256::new();
         ensure!(
@@ -342,27 +403,65 @@ impl Controller {
         Ok(())
     }
 
+    // Keep the misc lock across verification and selection. A valid FIT alone
+    // does not establish that the requested half contains its root filesystem.
+    fn verify_spare(&self, group: Group) -> Result<()> {
+        let name = match group {
+            Group::A => "rootfs-a",
+            Group::B => "rootfs-b",
+        };
+        fit::read(&self.recovery_dev)?
+            .verify_rootfs_at(&File::open(self.slot_dir.join(name))?, 0)
+            .context("recovery FIT does not match target rootfs")?;
+        Ok(())
+    }
+
+    pub fn post_install(&self, group: Group) -> Result<()> {
+        let _bcb = self.trial_lock()?;
+        self.check_persist()?;
+        let running = self.running_identity()?;
+        ensure!(group != running.active, "refusing install on active slot");
+        self.require_primary(&running)?;
+        self.verify_spare(group)
+    }
+
     pub fn set_try_next(&self, group: Group) -> Result<()> {
-        let bcb = self.bcb()?;
-        let armed = bcb.armed()?;
-        ensure!(!armed, "recovery armed");
-        let default = self.storage_default(armed)?;
-        let trial = (group != default).then_some(group);
+        let _bcb = self.trial_lock()?;
+        self.check_persist()?;
+        let running = self.running_identity()?;
+        self.require_primary(&running)?;
+        let trial = (group != running.active).then_some(group);
         if trial.is_some() {
-            fit::read(&self.recovery_dev)?;
+            self.verify_spare(group)?;
         }
-        self.save(default, trial)
+        self.save(running.active, trial)
     }
 
     pub fn reboot(&self) -> Result<bool> {
-        let _bcb = self.bcb()?;
+        let _bcb = self.trial_lock()?;
         let Some(state) = self.state()? else {
             return Ok(false);
         };
-        let trial = state.try_next.is_some_and(|g| g != state.default_group);
-        if state.try_next.is_some() {
-            self.save(state.default_group, None)?;
+        let Some(group) = state.try_next else {
+            return Ok(false);
+        };
+        let trial = group != state.default_group;
+        if trial {
+            if self.boot_state_dir.join("active-slot").try_exists()? {
+                self.check_persist()?;
+                let running = self.running_identity()?;
+                ensure!(
+                    running.active == state.default_group,
+                    "stale one-shot request"
+                );
+                self.require_primary(&running)?;
+                self.verify_spare(group)?;
+            } else {
+                // Stock Linux has neither kvmkit boot metadata nor slot mappings.
+                fit::read(&self.recovery_dev)?;
+            }
         }
+        self.save(state.default_group, None)?;
         if trial {
             self.reboot.reboot_recovery()?;
         }
@@ -381,10 +480,16 @@ impl Controller {
                 &self.running_identity()?,
                 &fit::read(&self.recovery_dev)?,
             )?;
-        } else if let Some(state) = self.state()?
-            && state.try_next.is_some()
-        {
-            self.save(state.default_group, None)?;
+        } else if let Some(state) = self.state()? {
+            // After a cut between BCB clear and state save, Rugix sees the new
+            // primary as default and skips the controller's commit callback.
+            let running = self.running_identity()?;
+            if state.default_group != running.active && running.matches(&fit::read(&self.boot_dev)?)
+            {
+                self.save(running.active, None)?;
+            } else if state.try_next.is_some() {
+                self.save(state.default_group, None)?;
+            }
         }
         Ok(())
     }
@@ -393,29 +498,29 @@ impl Controller {
         let bcb = self.bcb()?;
         let running = self.running_identity()?;
         ensure!(group != running.active, "refusing install on active slot");
+        self.check_persist()?;
+        if !bcb.armed()? {
+            self.staging_state()?;
+        }
         self.reconcile_locked(&bcb)?;
         ensure!(!bcb.armed()?, "recovery still armed");
-        ensure!(
-            running.matches(&fit::read(&self.boot_dev)?),
-            "boot does not match running identity"
-        );
+        self.require_primary(&running)?;
         self.save(running.active, None)
     }
 
+    // A bare Rugix commit only records a verified primary. It must never be
+    // possible for a health probe or service restart to promote a trial.
     pub fn commit(&self, group: Group) -> Result<()> {
         let bcb = self.bcb()?;
-        let armed = bcb.armed()?;
         let running = self.running_identity()?;
         ensure!(group == running.active, "cannot commit inactive slot");
-        if !armed {
-            match fit::read(&self.boot_dev) {
-                // Also repairs a crash between clearing the BCB and saving state.
-                Ok(boot) if running.matches(&boot) => return self.save(group, None),
-                Err(_) => anyhow::bail!(INITIAL_BOOT),
-                _ => {}
-            }
-        }
-        self.promote(&bcb, &running, &fit::read(&self.recovery_dev)?)
+        ensure!(!bcb.armed()?, "recovery armed; reconcile before committing");
+        self.check_persist()?;
+        ensure!(
+            running.matches(&self.managed_primary()?),
+            "trial requires operator confirmation"
+        );
+        self.save(group, None)
     }
 
     pub fn promote_explicit(
@@ -423,18 +528,31 @@ impl Controller {
         expected: &str,
         allow_initial_boot: bool,
     ) -> Result<fit::VerifiedFit> {
-        let bcb = self.bcb()?;
-        let armed = bcb.armed()?;
+        let bcb = self.trial_lock()?;
+        self.check_persist()?;
         initramfs::validate_hash(expected).context("invalid expected FIT SHA-256")?;
         let image = fit::read(&self.recovery_dev)?;
         ensure!(
             image.fit_sha256 == expected,
             "unexpected recovery FIT SHA-256"
         );
-        if !armed && !allow_initial_boot && fit::read(&self.boot_dev).is_err() {
-            anyhow::bail!(INITIAL_BOOT);
+        let running = self.running_identity()?;
+        if !allow_initial_boot {
+            let primary = self.managed_primary()?;
+            if primary.fit_sha256 == expected {
+                ensure!(
+                    running.matches(&primary),
+                    "boot does not match running identity"
+                );
+                self.save(running.active, None)?;
+                return Ok(image);
+            }
+            ensure!(
+                !running.matches(&primary),
+                "already running the primary image"
+            );
         }
-        self.promote(&bcb, &self.running_identity()?, &image)?;
+        self.promote(&bcb, &running, &image)?;
         Ok(image)
     }
 

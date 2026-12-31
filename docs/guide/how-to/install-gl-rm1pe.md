@@ -95,7 +95,7 @@ The expected targets are slot B at offset 536870912 of `rootfs` and the `recover
 
 ## Boot recovery once
 
-The installer prints `reboot recovery`. This works only with a utility that forwards the recovery reason to the kernel. An ordinary reboot selects the stock primary when no persistent request is armed.
+The command `reboot recovery` works only with a utility that forwards the recovery reason to the kernel. An ordinary reboot selects the stock primary when no persistent request is armed.
 
 The tested GL-RM1PE used the standalone controller to request one recovery boot. Use the following steps only for a **first install with stock primary and a verified trial in B**. From the working directory, copy the controller into a fresh, private directory on an executable RAM filesystem. The tested unit used `/tmp`. Verify that this directory is on a separate filesystem from any staging media you will unmount.
 
