@@ -117,3 +117,12 @@ test('required code and rejected credentials keep the controls in place @auth', 
   await expect(code).toHaveValue('')
   expect(await positions(page, true)).toEqual(initial)
 })
+
+test('six digits fit on a narrow phone @auth', async ({ page }) => {
+  await page.setViewportSize({ width: 320, height: 568 })
+  await open(page, { ...session, totp_required: true })
+  const code = page.getByLabel('6-digit code')
+  await code.fill('000000')
+  expect(await code.evaluate((input) => input.scrollWidth <= input.clientWidth)).toBe(true)
+  await expect(page.getByRole('button', { name: 'Sign in' })).toBeInViewport({ ratio: 1 })
+})

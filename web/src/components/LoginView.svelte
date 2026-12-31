@@ -124,4 +124,12 @@
     margin-left: auto;
     min-width: 96px;
   }
+  @media (max-width: 359px) {
+    .card {
+      padding-inline: 16px;
+    }
+    button {
+      min-width: 72px;
+    }
+  }
 </style>
