@@ -11,34 +11,12 @@
       devSystems = [ "aarch64-darwin" "aarch64-linux" "x86_64-linux" ];
       forAllSystems = lib.genAttrs devSystems;
       mkAppliance = import ./os/image/mk-appliance.nix { inherit nixpkgs; };
-      mkGlRm1pe = import ./os/image/mk-gl-rm1pe.nix {
-        inherit nixpkgs mkAppliance;
-        packages = self.packages.aarch64-linux;
+      mkBoardSet = definitions: import ./os/image/board-set.nix {
+        inherit nixpkgs mkAppliance definitions;
+        packages = components;
       };
-      glRm1pe = mkGlRm1pe { };
-    in
-    {
-      lib = {
-        inherit mkAppliance mkGlRm1pe;
-      };
-
-      templates.gl-rm1pe = {
-        path = ./examples/gl-rm1pe;
-        description = "Customize a GL-RM1PE image with a NixOS module";
-      };
-
-      nixosModules = {
-        immutable-appliance = ./os/modules/immutable-appliance.nix;
-        kvm = ./os/modules/kvm.nix;
-        vpn-tailscale = ./os/modules/features/vpn-tailscale.nix;
-        vpn-netbird = ./os/modules/features/vpn-netbird.nix;
-        vpn-wireguard = ./os/modules/features/vpn-wireguard.nix;
-        acme = ./os/modules/features/acme.nix;
-        metrics = ./os/modules/features/metrics.nix;
-        board-gl-rm1pe = ./boards/gl-rm1pe/board.nix;
-      };
-
-      packages = forAllSystems (system:
+      targets = mkBoardSet (import ./boards/registry.nix);
+      components = forAllSystems (system:
         let
           pkgs = import nixpkgs { inherit system; };
           rugix = pkgs.callPackage ./os/packages/rugix.nix { };
@@ -60,11 +38,6 @@
             in
             {
               inherit rockchip-mpp rv1126b-kernel kvmkit-daemon-rkmpp;
-              gl-rm1pe-fit = glRm1pe.fit;
-              gl-rm1pe-initramfs = glRm1pe.initramfs;
-              gl-rm1pe-rootfs = glRm1pe.rootfsImage;
-              gl-rm1pe-bundle = glRm1pe.mkBundle { };
-              gl-rm1pe-image = glRm1pe.image;
             }
           );
         in
@@ -72,6 +45,31 @@
           inherit rugix kvmkit-web kvmkit-daemon rm1pe-bootctl;
           default = kvmkit-daemon;
         } // arm64Packages);
+
+    in
+    {
+      lib = {
+        inherit mkAppliance;
+        inherit (targets) boards mkBoard;
+        mkGlRm1pe = { extraModules ? [ ] }: targets.mkBoard {
+          boardId = "gl-rm1pe";
+          inherit extraModules;
+        };
+      };
+
+      inherit (targets) templates;
+
+      nixosModules = {
+        immutable-appliance = ./os/modules/immutable-appliance.nix;
+        kvm = ./os/modules/kvm.nix;
+        vpn-tailscale = ./os/modules/features/vpn-tailscale.nix;
+        vpn-netbird = ./os/modules/features/vpn-netbird.nix;
+        vpn-wireguard = ./os/modules/features/vpn-wireguard.nix;
+        acme = ./os/modules/features/acme.nix;
+        metrics = ./os/modules/features/metrics.nix;
+      } // targets.modules;
+
+      packages = forAllSystems targets.packagesFor;
 
       devShells = forAllSystems (system:
         let
@@ -102,6 +100,10 @@
         let
           pkgs = import nixpkgs { inherit system; };
           baseChecks = {
+            board-registry = import ./os/tests/board-registry.nix {
+              inherit pkgs mkBoardSet;
+              project = self;
+            };
             public-ready-script-syntax = pkgs.runCommand "check-public-ready-syntax" {
               nativeBuildInputs = [ pkgs.bash pkgs.python3 ];
             } ''
@@ -251,7 +253,7 @@
           glRm1peFitVerify =
             let
               armPkgs = self.packages.${system};
-              cfg = glRm1pe.config;
+              cfg = targets.defaults.gl-rm1pe.config;
               generatedSystemToml = cfg.environment.etc."rugix/system.toml".source;
               generatedCtrlToml = cfg.environment.etc."rugix/ctrl.toml".source;
               generatedFloorToml = cfg.environment.etc."rugix/components/kvmkit-floor.toml".source;

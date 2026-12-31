@@ -5,7 +5,8 @@
 
   outputs = { kvmkit, ... }:
     let
-      appliance = kvmkit.lib.mkGlRm1pe {
+      appliance = kvmkit.lib.mkBoard {
+        boardId = "gl-rm1pe";
         extraModules = [ ./configuration.nix ];
       };
     in

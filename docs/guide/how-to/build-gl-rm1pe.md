@@ -46,7 +46,9 @@ nix build .#packages.aarch64-linux.image
 
 On macOS, use `(cd result && shasum -a 256 -c SHA256SUMS)` for the last step. Save `flake.nix`, `flake.lock`, `configuration.nix` and `operator.pub` together in your site repository. If the site is already in Git, stage new inputs before building so Nix sees them. Review the lock diff after `nix flake update kvmkit` and rebuild before applying an update. Updating the lock does not change a running board.
 
-The template calls `kvmkit.lib.mkGlRm1pe { extraModules = [ ./configuration.nix ]; }`. Its `image` output is a directory with three files.
+The template calls `kvmkit.lib.mkBoard { boardId = "gl-rm1pe"; extraModules = [ ./configuration.nix ]; }`. Existing flakes can keep using `lib.mkGlRm1pe`. Both builders reject overrides that change either `kvmkit.appliance.boardId` or `services.kvmkit.boardId` to another value. Name your installation with `networking.hostName`. In a kvmkit checkout, `nix eval --json .#lib.boards` lists the registered targets and their build systems. Check the model label on your unit before selecting a target. The registry does not probe hardware.
+
+The `image` output is a directory with three files.
 
 | File | Purpose |
 | --- | --- |
