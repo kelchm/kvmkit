@@ -13,6 +13,9 @@ let
   captureConfig = cfg.environment.etc."kvmkit/config.json".source;
   media = cfg.fileSystems."/var/lib/kvmkit/media";
 in
+assert cfg.kvmkit.appliance.healthCommit.trialControl != null;
+assert lib.elem "rm1pe-bcb-reconcile.service" cfg.systemd.services.kvmkit-health-commit.requires;
+assert cfg.systemd.services."kvmkit-confirm-trial@".unitConfig.Requisite == "kvmkit-health-commit.service";
 assert media.device == "PARTLABEL=media" && media.fsType == "exfat";
 assert !media.autoFormat && media.noCheck;
 assert lib.all (option: lib.elem option media.options) [
@@ -145,6 +148,8 @@ pkgs.runCommand "gl-rm1pe-fit-verify" {
   dd if="$rugix_work/prior-boot.img" of="$rugix_work/slots/boot" bs=1M conv=notrunc status=none
   cp ${rootfsImage}/rootfs.verity.img "$rugix_work/slots/rootfs-a.img"
   : > "$rugix_work/slots/rootfs-b.img"
+  ln -s rootfs-a.img "$rugix_work/slots/rootfs-a"
+  ln -s rootfs-b.img "$rugix_work/slots/rootfs-b"
 
   printf 'A\n' > "$rugix_work/boot-state/active-slot"
   printf '%s\n' "$ROOT_HASH" > "$rugix_work/boot-state/verity-roothash"
@@ -158,6 +163,7 @@ pkgs.runCommand "gl-rm1pe-fit-verify" {
     --boot-dev "$rugix_work/slots/boot" \
     --recovery-dev "$rugix_work/slots/recovery" \
     --misc-dev "$rugix_work/slots/misc" \
+    --slot-dir "$rugix_work/slots" \
     --boot-state-dir "$rugix_work/boot-state" \
     --persist-state-file "$rugix_work/persist/bootctl-state.json" \
     --dry-run-reboot=dry-run \
@@ -220,8 +226,24 @@ pkgs.runCommand "gl-rm1pe-fit-verify" {
   # Simulate trial boot on Slot B (with valid prior-boot.img still in boot) and run real rugix-ctrl system commit.
   printf 'B\n' > "$rugix_work/boot-state/active-slot"
   printf '%s\n' "$expected_fp" > "$rugix_work/boot-state/boot-fingerprint"
-  run_rugix system commit
+  ctl="$rugix_work/bootctl-wrap.sh"
+  [ "$("$ctl" trial-status)" = trial ]
+  sha256sum "$rugix_work/slots/"{boot,misc} "$rugix_work/persist/bootctl-state.json" > unchanged
+  if run_rugix system commit > bare-commit.log 2>&1; then
+    echo "An unapproved trial was committed" >&2
+    exit 1
+  fi
   grep -Fqx 'commit b' "$rugix_work/bootctl.log"
+  sha256sum -c unchanged
+  "$ctl" promote --expected-fit-sha256 "$(sha256sum ${image}/boot.img | cut -d' ' -f1)" >/dev/null
+  [ "$("$ctl" trial-status)" = primary ]
+  run_rugix system commit
+
+  # Simulate a power cut after BCB clear and before the new default was saved.
+  # Rugix skips its commit callback when get_default already matches get_active.
+  printf '{"default_group":"a","try_next":null}\n' > "$rugix_work/persist/bootctl-state.json"
+  "$ctl" reconcile
+  run_rugix system commit
   promoted_json=$(${packages.rm1pe-bootctl}/bin/rm1pe-bootctl verify-fit "$rugix_work/slots/boot")
   [ "$(printf '%s\n' "$promoted_json" | jq -r '.boot_fingerprint')" = "$expected_fp" ]
   [ "$(jq -r '.default_group' "$rugix_work/persist/bootctl-state.json")" = "b" ]

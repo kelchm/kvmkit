@@ -61,6 +61,7 @@ impl Board {
             .env("RM1PE_RECOVERY_DEV", self.path("recovery"))
             .env("RM1PE_MISC_DEV", self.path("misc"))
             .env("RM1PE_BOOT_STATE_DIR", self.0.path())
+            .env("RM1PE_SLOT_DIR", self.0.path())
             .env("RM1PE_PERSIST_STATE_FILE", self.path("state"))
             .env("RM1PE_REBOOT_MODE", "dry-run")
             .current_dir(self.0.path());
@@ -90,6 +91,18 @@ impl Board {
         );
     }
 
+    fn spare(&self) -> String {
+        let (rootfs, hash) = trial_pair();
+        self.write("rootfs-b", rootfs);
+        self.write("recovery", fit(&hash));
+        hash
+    }
+
+    fn approve(&self, bytes: &[u8]) {
+        let digest = format!("{:x}", Sha256::digest(bytes));
+        self.ok(&["promote", "--expected-fit-sha256", &digest]);
+    }
+
     fn trial(&self) {
         self.write("state", r#"{"default_group":"a","try_next":"b"}"#);
         self.write("active-slot", "B\n");
@@ -101,6 +114,8 @@ impl Board {
 #[test]
 fn rugix_install_trial_commit_and_repeated_commit() {
     let b = Board::new();
+    let hash = b.spare();
+    assert_eq!(b.ok(&["trial-status"]), "primary\n");
     assert_eq!(
         b.ok(&["capabilities"]),
         "{\"userspaceFailureRecovery\":true}\n"
@@ -124,12 +139,25 @@ fn rugix_install_trial_commit_and_repeated_commit() {
     assert_eq!(b.ok(&["reboot"]), "");
     assert_eq!(b.read("misc"), misc(b""));
     b.write("active-slot", "b");
-    b.write("verity-roothash", B);
-    b.write("boot-fingerprint", fingerprint(b"kernel", B));
+    b.write("verity-roothash", &hash);
+    b.write("boot-fingerprint", fingerprint(b"kernel", &hash));
     assert_eq!(b.ok(&["get_active"]), "{\"group\":\"b\"}\n");
     assert_eq!(b.ok(&["get_default"]), "{\"group\":\"a\"}\n");
+    for _ in 0..2 {
+        assert_eq!(b.ok(&["trial-status"]), "trial\n");
+        b.fails(&["commit", "b"], "operator confirmation");
+        b.fails(
+            &["promote", "--expected-fit-sha256", A],
+            "unexpected recovery FIT",
+        );
+        assert_eq!(b.read("boot"), fit(A));
+        assert_eq!(b.read("misc"), misc(b""));
+        assert_eq!(b.state(), json!({"default_group":"a","try_next":null}));
+    }
+    b.approve(&fit(&hash));
+    assert_eq!(b.ok(&["trial-status"]), "primary\n");
     assert_eq!(b.ok(&["commit", "b"]), "{}\n");
-    assert_eq!(b.read("boot"), fit(B));
+    assert_eq!(b.read("boot"), fit(&hash));
     assert_eq!(b.read("misc"), misc(b""));
     assert_eq!(b.state(), json!({"default_group":"b","try_next":null}));
     assert_eq!(b.ok(&["get_default"]), "{\"group\":\"b\"}\n");
@@ -139,8 +167,9 @@ fn rugix_install_trial_commit_and_repeated_commit() {
 }
 
 #[test]
-fn cancel_and_pre_install_ignore_failed_prior_trial() {
+fn cancel_a_failed_trial_before_replacing_it() {
     let b = Board::new();
+    b.spare();
     b.ok(&["set_try_next", "b"]);
     b.write("recovery", b"failed");
     b.fails(&["post_install", "b"], "invalid FIT");
@@ -148,6 +177,10 @@ fn cancel_and_pre_install_ignore_failed_prior_trial() {
     assert_eq!(b.ok(&["set_try_next", "a"]), "{}\n");
     assert_eq!(b.ok(&["reboot"]), "");
     b.write("state", r#"{"default_group":"a","try_next":"b"}"#);
+    b.fails(&["pre_install", "b"], "one-shot request pending");
+    b.fails(&["reboot"], "invalid FIT");
+    assert_eq!(b.state()["try_next"], "b");
+    b.ok(&["reconcile"]);
     assert_eq!(b.ok(&["pre_install", "b"]), "{}\n");
     assert_eq!(b.state(), json!({"default_group":"a","try_next":null}));
     assert_eq!(b.read("recovery"), b"failed");
@@ -188,7 +221,7 @@ fn rejects_invalid_groups_and_live_installs_before_disk_changes() {
         b.fails(&[command, "c"], "invalid value");
     }
     b.fails(&["pre_install", "a"], "active slot");
-    b.fails(&["post_install", "a"], "active slot");
+    b.fails(&["post_install", "a"], "recovery armed");
     b.fails(&["commit", "b"], "inactive slot");
     assert_eq!(b.read("misc"), misc(ARMED));
     assert_eq!(b.read("boot"), fit(A));
@@ -218,12 +251,13 @@ fn armed_and_torn_boot_recover_at_startup_or_before_install() {
 }
 
 #[test]
-fn crash_after_clear_preserves_live_slot_and_next_install_repairs_metadata() {
+fn startup_repairs_a_stale_default_after_bcb_clear() {
     let b = Board::new();
     b.trial();
     b.write("boot", fit(B));
+    b.write("state", r#"{"default_group":"a","try_next":null}"#);
     b.ok(&["reconcile"]);
-    assert_eq!(b.state(), json!({"default_group":"a","try_next":null}));
+    assert_eq!(b.state(), json!({"default_group":"b","try_next":null}));
     assert_eq!(b.ok(&["get_active"]), "{\"group\":\"b\"}\n");
     b.fails(&["pre_install", "b"], "active slot");
     b.ok(&["pre_install", "a"]);
@@ -252,7 +286,9 @@ fn mismatched_running_hash_never_changes_boot_or_bcb() {
     let b = Board::new();
     b.trial();
     b.write("recovery", fit(A));
-    b.fails(&["commit", "b"], "recovery does not match");
+    b.fails(&["trial-status"], "recovery does not match");
+    b.fails(&["commit", "b"], "operator confirmation");
+    b.ok(&["reconcile"]);
     b.fails(&["pre_install", "a"], "boot does not match");
     assert_eq!(b.read("misc"), misc(b""));
     b.write("misc", misc(ARMED));
@@ -271,9 +307,81 @@ fn promotion_copies_only_the_verified_extent() {
     boot.resize(boot.len().max(trial.len()) + 512, 0xcc);
     b.write("boot", &boot);
     b.write("recovery", [fit(B), vec![0xdd; 512]].concat());
-    b.ok(&["commit", "b"]);
+    b.approve(&trial);
     boot[..trial.len()].copy_from_slice(&trial);
     assert_eq!(b.read("boot"), boot);
+    assert_eq!(b.read("misc"), misc(b""));
+}
+
+#[test]
+fn confirmation_retry_only_repairs_bookkeeping() {
+    use std::os::unix::fs::MetadataExt;
+    let b = Board::new();
+    b.trial();
+    let expected = fit(B);
+    b.approve(&expected);
+    b.write("state", r#"{"default_group":"a","try_next":null}"#);
+    let modified = |name| {
+        let meta = fs::metadata(b.path(name)).unwrap();
+        (meta.mtime(), meta.mtime_nsec())
+    };
+    for name in ["boot", "misc"] {
+        fs::File::open(b.path(name))
+            .unwrap()
+            .set_modified(std::time::SystemTime::UNIX_EPOCH)
+            .unwrap();
+    }
+    b.approve(&expected);
+    assert_eq!(modified("boot"), (0, 0));
+    assert_eq!(modified("misc"), (0, 0));
+    assert_eq!(b.state()["default_group"], "b");
+}
+
+#[test]
+fn a_torn_or_wrong_pair_cannot_be_selected_or_booted() {
+    let b = Board::new();
+    let hash = b.spare();
+    b.ok(&["set_try_next", "b"]);
+    b.write("rootfs-b", b"torn");
+    for op in ["post_install", "set_try_next"] {
+        b.fails(&[op, "b"], "target rootfs");
+    }
+    b.fails(&["reboot"], "target rootfs");
+    assert_eq!(b.state()["try_next"], "b");
+    b.write("recovery", b"torn");
+    b.fails(&["reboot"], "invalid FIT");
+    b.write("misc", misc(ARMED));
+    b.fails(&["reboot"], "recovery armed");
+    b.fails(&["trial-status"], "recovery armed");
+    b.fails(&["commit", "a"], "recovery armed");
+    b.fails(
+        &["promote", "--expected-fit-sha256", &hash],
+        "recovery armed",
+    );
+    assert_eq!(b.read("boot"), fit(A));
+    assert_eq!(b.read("misc"), misc(ARMED));
+}
+
+#[test]
+fn a_health_failure_cannot_be_mistaken_for_a_managed_trial() {
+    let b = Board::new();
+    b.write("persist-degraded", "1");
+    for args in [
+        &["trial-status"][..],
+        &["commit", "a"],
+        &["pre_install", "b"],
+        &["post_install", "b"],
+        &["set_try_next", "b"],
+        &["promote", "--expected-fit-sha256", B],
+    ] {
+        b.fails(args, "persistent storage is degraded");
+    }
+    fs::remove_file(b.path("persist-degraded")).unwrap();
+    b.write("boot", b"invalid");
+    b.fails(&["trial-status"], "initial trial boot");
+    b.write("state", r#"{"default_group":"a","try_next":null}"#);
+    b.fails(&["trial-status"], "invalid managed primary");
+    assert_eq!(b.read("boot"), b"invalid");
     assert_eq!(b.read("misc"), misc(b""));
 }
 
@@ -414,7 +522,7 @@ fn failed_primary_write_leaves_recovery_armed_until_reconciliation() {
                 &digest,
             ]);
         } else {
-            cmd.args(["commit", "b"]);
+            cmd.args(["promote", "--expected-fit-sha256", &digest]);
         }
         // The child can write the command at 16 KiB but cannot finish boot.
         let limit = libc::rlimit {
@@ -482,26 +590,33 @@ fn requires_explicit_fit_config_compression_and_fingerprint() {
 #[test]
 fn kernel_only_trial_never_promotes_after_fallback() {
     let b = Board::new();
-    b.write("recovery", Fixture::with_kernel(b"new kernel", A).build());
+    let hash = b.spare();
+    b.write("boot", fit(&hash));
+    b.write("verity-roothash", &hash);
+    b.write("boot-fingerprint", fingerprint(b"kernel", &hash));
+    let trial = Fixture::with_kernel(b"new kernel", &hash).build();
+    b.write("recovery", &trial);
     b.ok(&["set_try_next", "b"]);
     b.ok(&["reboot"]);
     b.ok(&["commit", "a"]);
-    assert_eq!(b.read("boot"), fit(A));
+    assert_eq!(b.read("boot"), fit(&hash));
 
     // Even a stale default or an interrupted copy cannot authorize the wrong kernel.
     b.write("state", r#"{"default_group":"b","try_next":"a"}"#);
     assert_eq!(b.ok(&["get_default"]), "{\"group\":\"a\"}\n");
     b.write("misc", misc(ARMED));
     b.fails(&["reconcile"], "recovery does not match");
-    b.fails(&["commit", "a"], "recovery does not match");
+    b.fails(&["commit", "a"], "recovery armed");
     assert_eq!(b.read("misc"), misc(ARMED));
-    assert_eq!(b.read("boot"), fit(A));
+    assert_eq!(b.read("boot"), fit(&hash));
 
     b.write("misc", misc(b""));
-    b.write("boot-fingerprint", fingerprint(b"new kernel", A));
+    b.write("boot-fingerprint", fingerprint(b"new kernel", &hash));
     assert_eq!(b.ok(&["get_default"]), "{\"group\":\"b\"}\n");
+    b.ok(&["reconcile"]);
     b.fails(&["pre_install", "b"], "boot does not match");
-    b.ok(&["commit", "a"]);
+    b.fails(&["commit", "a"], "operator confirmation");
+    b.approve(&trial);
     assert_eq!(b.read("boot"), b.read("recovery"));
 }
 
@@ -562,17 +677,21 @@ fn trial_checks_and_default_honor_armed_bcb() {
 }
 
 #[test]
-fn stock_boot_stays_protected_after_set_try_next_creates_state() {
+fn stock_boot_stays_protected_after_a_temporary_request() {
     let b = Board::new();
     b.write("boot", "stock");
     b.write("recovery", fit(A));
-    b.ok(&["set_try_next", "a"]);
-    assert_eq!(b.state()["try_next"], "a");
-    b.fails(&["commit", "a"], "initial trial boot");
+    b.fails(&["set_try_next", "a"], "invalid managed primary");
+    fs::remove_file(b.path("active-slot")).unwrap();
+    b.write("state", r#"{"default_group":"b","try_next":"a"}"#);
+    assert_eq!(b.ok(&["reboot"]), "{}\n");
+    assert_eq!(b.state()["try_next"], Value::Null);
+    b.write("active-slot", "A");
+    b.fails(&["commit", "a"], "invalid managed primary");
     let digest = format!("{:x}", Sha256::digest(fit(A)));
     b.fails(
         &["promote", "--expected-fit-sha256", &digest],
-        "initial trial boot",
+        "invalid managed primary",
     );
     assert_eq!(b.read("boot"), b"stock");
     assert_eq!(b.read("misc"), misc(b""));
@@ -732,9 +851,14 @@ fn staging_preserves_armed_active_committed_and_sole_fallback_slots() {
     b.fails(&aliased, "distinct");
     assert_eq!(b.read("boot"), fit(A));
     b.trial();
+    b.fails(&stage("a"), "one-shot request pending");
+    b.write("state", r#"{"default_group":"a","try_next":null}"#);
     b.fails(&stage("a"), "committed slot");
     fs::remove_file(b.path("state")).unwrap();
+    b.fails(&stage("a"), "boot does not match");
     b.write("boot", fit(&hash));
+    b.write("verity-roothash", &hash);
+    b.write("boot-fingerprint", fingerprint(b"kernel", &hash));
     b.fails(&stage("a"), "sole fallback");
     assert_eq!(b.read("rootfs"), image);
     assert_eq!(b.read("recovery"), fit(B));
@@ -763,14 +887,19 @@ fn staging_fails_closed_when_managed_boot_is_corrupted() {
     b.write("candidate", fit(&hash));
     b.write("rootfs.img", &image);
     b.write("rootfs", "active");
+    b.write("persist-degraded", "1");
+    b.fails(&stage("b"), "persistent storage is degraded");
+    fs::remove_file(b.path("persist-degraded")).unwrap();
     b.write("boot", "corrupt");
     b.fails(&stage("b"), "managed boot partition");
     assert_eq!(b.read("rootfs"), b"active");
     assert_eq!(b.read("recovery"), fit(B));
     assert_eq!(b.read("misc"), misc(b""));
 
-    // Without state.json (first install from stock firmware), unrecognized boot is allowed.
+    // Loss of persistent state alone must not impersonate stock Linux.
     fs::remove_file(b.path("state")).unwrap();
+    b.fails(&stage("b"), "managed boot partition");
+    fs::remove_file(b.path("active-slot")).unwrap();
     b.ok(&stage("b"));
     assert_eq!(b.read("recovery"), fit(&hash));
 }
@@ -924,7 +1053,9 @@ fn installer_checks_targets_backups_and_running_trial() {
     run(&dry_run, None);
     assert_eq!(b.read("rootfs"), vec![0; rootfs.len()]);
     assert_eq!(b.read("recovery"), vec![0; image.len()]);
+    fs::remove_file(b.path("active-slot")).unwrap();
     run(&trial, None);
+    b.write("active-slot", "B");
     assert_eq!(b.read("rootfs"), rootfs);
     assert_eq!(b.read("recovery"), image);
     run(&["--promote-boot"], Some("recovery does not match"));

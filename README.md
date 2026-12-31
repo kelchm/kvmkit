@@ -33,7 +33,8 @@ Generic images ship without an SSH key, so GL-RM1PE builds start from a site fla
 
 1. [Build a GL-RM1PE image](docs/guide/how-to/build-gl-rm1pe.md) configures your SSH public key, optional switch ports, and optional NixOS modules (Tailscale, NetBird, WireGuard, ACME, metrics) from the [site template](examples/gl-rm1pe).
 2. [Install kvmkit on a GL-RM1PE](docs/guide/how-to/install-gl-rm1pe.md) covers recovery checks, eMMC backups, staging a one-shot recovery trial from stock Linux, initial SSH access, and explicit promotion.
-3. [Use the console](docs/guide/how-to/use-the-console.md) covers cabling, video, input capture, switching, virtual media, troubleshooting, and `kvmkitctl`.
+3. [Try an update](docs/guide/how-to/update-gl-rm1pe.md) explains one-shot boot, return to the previous primary and operator confirmation. New GL-RM1PE trials wait for explicit approval before replacing primary boot. Older builds can promote automatically.
+4. [Use the console](docs/guide/how-to/use-the-console.md) covers cabling, video, input capture, switching, virtual media, troubleshooting, and `kvmkitctl`.
 
 ## Repository and license
 

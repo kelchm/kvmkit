@@ -77,6 +77,14 @@ struct Controller {
         default_value = "/dev/disk/by-partlabel/misc"
     )]
     misc_dev: PathBuf,
+    /// Directory containing the rootfs-a and rootfs-b mappings.
+    #[arg(
+        long,
+        global = true,
+        env = "RM1PE_SLOT_DIR",
+        default_value = "/dev/mapper"
+    )]
+    slot_dir: PathBuf,
     #[arg(
         long,
         global = true,
@@ -124,6 +132,9 @@ enum Command {
         group: Group,
     },
     Reboot,
+    /// Classify a verified primary or a running, unconfirmed managed trial.
+    #[command(name = "trial-status")]
+    TrialStatus,
     #[command(name = "check-safe-for-trial")]
     CheckSafeForTrial,
     #[command(name = "verify-trial-pair")]
@@ -247,6 +258,7 @@ impl Controller {
                 self.stage_trial(slot, fit, rootfs, rootfs_dev)?;
             }
             CheckSafeForTrial => self.check_safe_for_trial()?,
+            TrialStatus => println!("{}", self.trial_status()?),
             Promote {
                 ref expected_fit_sha256,
                 allow_initial_boot,
@@ -260,8 +272,7 @@ impl Controller {
                 println!("{{}}");
             }
             PostInstall { group } => {
-                ensure!(group != self.active()?, "refusing install on active slot");
-                fit::read(&self.recovery_dev)?;
+                self.post_install(group)?;
                 println!("{{}}");
             }
             SetTryNext { group } => {

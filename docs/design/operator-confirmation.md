@@ -1,6 +1,6 @@
 # Operator confirmation for GL-RM1PE trials
 
-A local HTTPS probe can succeed even when an administrator cannot reach the new system. On earlier builds, local health alone can trigger a Rugix commit that replaces the primary boot image. A normal reboot then selects the new system again.
+A local HTTPS probe can succeed even when an administrator cannot reach the new system. On builds through `3fbb87d`, local health alone can trigger a Rugix commit that replaces the primary boot image. A normal reboot then selects the new system again.
 
 ## Decision
 
@@ -14,12 +14,12 @@ The trial runs its own software. Confirm that the candidate includes this policy
 
 Start with a healthy committed system, matching verified primary FIT and root, clear BCB, no outstanding one-shot request, correct backing devices and verified recovery artifacts. Keep independent power control or physical access available. A locally healthy but unreachable trial can stay up indefinitely. There is no reboot timer.
 
-- **Signed channel.** A configured deployment authority verifies the update through Rugix. Obtain the matching FIT digest from the trusted build or authenticated inventory. The controller checks the inactive group, reconciles prior state and requires the running primary before installation. Post-install checks the recovery FIT. These callbacks alone do not verify the full installed pair, partition geometry or external reachability. Check the readback independently before trial.
+- **Signed channel.** A configured deployment authority verifies the update through Rugix. Obtain the matching FIT digest from the trusted build or authenticated inventory. For an ordinary disarmed installation, `pre_install` rejects an outstanding one-shot request before any reconciliation. It verifies the inactive target group and requires the running primary. Both `post_install` and one-shot selection verify the recovery FIT against the target root mapping. The operator must still verify partition geometry, intended build and remote access.
 - **Privileged site installation.** An operator can stage a verified pair locally with the board controller. This raw path has no CMS or epoch enforcement. Check provenance, board, profile, layout, epoch, inactive target and full pair explicitly. Do not use it as a substitute for signed updates on a managed channel. The expected digest covers the FIT extent reported by `verify-trial-pair`, excluding partition padding.
 
 Use one update process at a time. The controller lock covers a raw staging transaction and individual Rugix callbacks. It cannot span Rugix’s own writes between those callbacks. Never run a raw staging command, another installer or a reboot concurrently with an update.
 
-Keep the primary intact. Refuse a managed write on degraded persistence, an outstanding one-shot request or a running identity different from primary. Verify the selected recovery FIT against the target root half after a Rugix install and before a managed one-shot reboot. The stock first-install request has no running slot record or device-mapper halves. Its temporary request still requires a valid recovery FIT and a clear BCB. A one-shot request selects recovery once. After verified return to primary, an abandoned candidate can be replaced. Neither a saved slot record nor a pending request authorizes promotion.
+Keep the primary intact. Both `stage-trial` on an installed system and Rugix installation refuse new staging on degraded persistence, an outstanding one-shot request or a running identity different from primary. These preconditions do not prevent reconciliation of an already protected write. Verify the selected recovery FIT against the target root half after a Rugix install and before a managed one-shot reboot. The stock first-install request has no running slot record or device-mapper halves. Its temporary request still requires a valid recovery FIT and a clear BCB. A one-shot request selects recovery once. After verified return to primary, an abandoned candidate can be replaced. Neither a saved slot record nor a pending request authorizes promotion.
 
 ## Health and confirmation
 
@@ -31,9 +31,9 @@ The automatic health unit distinguishes three outcomes after reconciliation. An 
 | --- | --- |
 | Local checks pass, BCB clear, verified primary matches the running identity | Run the normal Rugix commitment and atomically record `committed=1` after success. |
 | Local checks pass, BCB clear, valid different primary and verified recovery matches the running identity | Log that confirmation is required. The oneshot succeeds and remains active with `committed=0`. Restarting it repeats the hold. |
-| Failed health or dependency, invalid or unreadable images required for the decision, armed or unknown BCB | Stop without recording a new commitment. A stock primary still requires the first-install procedure. |
+| All other states, including mismatched recovery, invalid primary, failed local checks or an armed or unknown BCB | Fail the health check with a nonzero exit. A failed dependency can prevent the unit from starting. Neither records commitment. A stock primary still requires the first-install procedure. |
 
-A bare controller `commit` can save bookkeeping only for the active, verified primary with a clear BCB. It never writes primary or the BCB. The explicit action `systemctl start kvmkit-confirm-trial@<fit-sha256>.service` requires the ordered health unit, reruns the local health predicates and calls `rm1pe-bootctl promote --expected-fit-sha256` without initial-install permission. The controller checks the approved digest and running identity under lock and uses the existing [BCB ordering](../internals/boot-rm1pe.md#bcb-ordering). An already installed identical image needs no second write.
+A bare controller `commit` can save bookkeeping only for the active, verified primary with a clear BCB. It never writes primary or the BCB. The explicit action `systemctl start kvmkit-confirm-trial@<fit-sha256>.service` requires the ordered health unit, reruns the local health predicates and calls `rm1pe-bootctl promote --expected-fit-sha256` without initial-install permission. The controller checks the approved digest and running identity under lock and uses the existing [BCB ordering](../internals/boot-rm1pe.md#bcb-ordering). A retry after BCB clear repairs bookkeeping without rewriting primary or the BCB when the verified primary already has the exact approved FIT SHA-256 and matches the running identity.
 
 A successful promotion is followed by the ordinary Rugix commit and marker update. An error or a lost SSH connection does not prove that primary is unchanged. Inspect the controller status, BCB and both images. An armed BCB blocks new confirmations. Finish the protected transaction by reconciliation, even if primary is torn. A marker of 1 is not proof of a normal boot. Confirm that boot independently.
 
@@ -41,4 +41,4 @@ Before promotion a normal reset selects the unchanged primary. Check the origina
 
 ## Verification
 
-Test the controller on files, including refusal of bare commit, invalid images, stale bookkeeping, explicit promotion and interrupted writes. Invert the earlier ARM64 file-backed test so a bare Rugix commit cannot promote. Exercise the real health unit in a VM for automatic and held trials, rechecks, approval and failed gates. Physical qualification separately requires an unconfirmed return to primary, a repeat trial with the same bytes, explicit promotion and normal boot.
+Test the controller on files, including refusal of bare commit, invalid images, stale bookkeeping, explicit promotion and interrupted writes. The ARM64 file-backed test must show that a bare Rugix commit cannot promote, and that confirmation precedes successful commitment. Exercise the real health unit in a VM for automatic and held trials, rechecks, approval and failed gates. Physical qualification separately requires an unconfirmed return to primary, a repeat trial with the same bytes, explicit promotion and normal boot.

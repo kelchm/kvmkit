@@ -1,4 +1,4 @@
-{ pkgs, nixpkgs, rootfsSlotMiB ? 512 }:
+{ pkgs, nixpkgs, rootfsSlotMiB ? 512, operatorTrial ? false }:
 
 let
   lib = pkgs.lib;
@@ -39,6 +39,7 @@ let
   # Minimal custom Rugix boot-flow controller for VM tests so kvmkit-health-commit.service
   # exercises real `rugix-ctrl system commit` end-to-end (default starts on group "a" while
   # the VM boots Slot B, forcing a real commit transition a -> b).
+  approvedDigest = lib.concatStrings (lib.replicate 64 "e");
   vmTestBootController = pkgs.writeShellScript "kvmkit-vm-test-bootctl" ''
     set -euo pipefail
     op="''${1:-}"
@@ -74,6 +75,13 @@ let
         def=$(${pkgs.coreutils}/bin/tr -d '[:space:]' < "$default_file")
         printf '{"group":"%s"}\n' "$def"
         ;;
+      trial-status)
+        if [ "$active_group" = "$(${pkgs.coreutils}/bin/cat "$default_file")" ]; then echo primary; else echo trial; fi
+        ;;
+      promote)
+        [ "$1" = "--expected-fit-sha256=${approvedDigest}" ] || exit 1
+        printf '%s\n' "$active_group" > "$default_file"
+        ;;
       commit)
         target="''${1:-$active_group}"
         printf '%s\n' "$target" > "$default_file"
@@ -104,6 +112,12 @@ let
         networking.hostName = "kvm-vm-test";
         kvmkit.appliance.persistDevice = "/dev/vdb";
         kvmkit.appliance.rugixBootController = "${vmTestBootController}";
+        kvmkit.appliance.healthCommit.trialControl = lib.mkIf operatorTrial (
+          import ../../boards/gl-rm1pe/trial-control.nix {
+            inherit pkgs;
+            bootctl = vmTestBootController;
+          }
+        );
 
         # Exercise production auth permission checks, TLS on 443, socket activation,
         # and embedded Svelte 5 UI with mock video/HID backends inside QEMU.
@@ -225,11 +239,47 @@ let
             hc_state=$(systemctl is-active kvmkit-health-commit.service || true)
             [ "$hc_state" = "active" ] || fail "kvmkit-health-commit.service expected active, got $hc_state"
 
+            ${lib.optionalString operatorTrial ''
+              echo "=== OPERATOR CONFIRMATION ==="
+              state=/run/kvmkit-boot
+              unit=kvmkit-confirm-trial@${approvedDigest}.service
+              assert_held() {
+                [ "$(cat "$state/committed")" = 0 ] || fail "trial auto-committed"
+                [ "$(cat "$state/test-bootctl/default-group")" = a ] || fail "trial changed default"
+                ! grep -q '^commit ' "$state/test-bootctl/ops.log" || fail "bare commit attempted"
+                /run/current-system/sw/bin/kvmkitctl status --json | jq -e '.os.committed == false' >/dev/null \
+                  || fail "unconfirmed trial reported as committed"
+              }
+              assert_held
+              systemctl restart kvmkit-health-commit.service || fail "hold failed when repeated"
+              assert_held
+              # The manual unit must not start a dead dependency or trust a stale health result.
+              systemctl stop sshd.service || fail "could not stop test sshd"
+              if systemctl start "$unit"; then fail "confirmed without sshd"; fi
+              if systemctl is-active --quiet sshd.service; then fail "approval started sshd"; fi
+              systemctl start kvmkit-health-commit.service || fail "could not restore local checks"
+              assert_held
+              touch "$state/persist-degraded"
+              if systemctl start "$unit"; then fail "confirmed with degraded storage"; fi
+              rm "$state/persist-degraded"
+              if grep -q '^promote ' "$state/test-bootctl/ops.log"; then fail "health failure reached promotion"; fi
+              if systemctl start "kvmkit-confirm-trial@${lib.concatStrings (lib.replicate 64 "f")}.service"; then
+                fail "accepted another image"
+              fi
+              assert_held
+              systemctl start "$unit" || fail "explicit confirmation failed"
+              grep -Fxq 'promote --expected-fit-sha256=${approvedDigest}' "$state/test-bootctl/ops.log" \
+                || fail "approval did not name the tested image"
+              echo "VM_CONFIRM_PASS"
+            ''}
+
             committed=$(tr -d '[:space:]' < /run/kvmkit-boot/committed)
             [ "$committed" = "1" ] || fail "committed expected 1, got $committed"
 
-            grep -qx 'commit b' /run/kvmkit-boot/test-bootctl/ops.log \
-              || fail "custom boot controller did not record 'commit b': $(cat /run/kvmkit-boot/test-bootctl/ops.log 2>/dev/null || true)"
+            ${lib.optionalString (!operatorTrial) ''
+              grep -qx 'commit b' /run/kvmkit-boot/test-bootctl/ops.log \
+                || fail "custom boot controller did not record 'commit b': $(cat /run/kvmkit-boot/test-bootctl/ops.log 2>/dev/null || true)"
+            ''}
 
             rugix_info=$(rugix-ctrl system info --json) || fail "rugix-ctrl system info --json failed"
             echo "RUGIX_INFO=$rugix_info"
@@ -421,7 +471,7 @@ let
     '';
 
   vm-verity-boot = runQemuVm {
-    name = "kvmkit-vm-verity-boot";
+    name = if operatorTrial then "kvmkit-vm-confirm-trial" else "kvmkit-vm-verity-boot";
     timeoutSecs = 180;
     checkSerialLog = ''
       # shellcheck disable=SC1091
@@ -430,6 +480,9 @@ let
       cp ${appliance.rootfsImage}/sizes.txt "$out/rootfs-sizes.txt"
       cp ${appliance.initramfs}/size.txt "$out/initramfs-size.txt"
 
+      ${lib.optionalString operatorTrial ''
+        grep -Fxq VM_CONFIRM_PASS "$out/serial.log" || { tail -n 100 "$out/serial.log" >&2; exit 1; }
+      ''}
       if ! grep -q '^VM_VERIFY_PASS$' "$out/serial.log"; then
         echo "ERROR: vm-verity-boot failed (qemu_rc=$qemu_rc)! Non-blank serial log tail:" >&2
         grep -v '^[[:space:]]*$' "$out/serial.log" | tail -n 120 >&2 || true
