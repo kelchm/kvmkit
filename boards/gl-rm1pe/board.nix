@@ -110,6 +110,21 @@ in
 
     services.kvmkit = {
       enableUsbGadget = lib.mkDefault true;
+      hardware.videoDevice = lib.mkDefault "/dev/kvmkit/capture";
+      hardware.subdevDevice = lib.mkDefault "/dev/kvmkit/hdmi";
+    };
+
+    # Probe order assigns videoN and v4l-subdevN independently. Only the
+    # LT6911C reports HDMI timings, while the first CIF stream supplies pixels.
+    services.udev.extraRules = ''
+      SUBSYSTEM=="video4linux", KERNEL=="v4l-subdev*", DRIVERS=="LT6911C", SYMLINK+="kvmkit/hdmi"
+      SUBSYSTEM=="video4linux", KERNEL=="video*", DRIVERS=="rkcif", ATTR{name}=="stream_cif_mipi_id0", SYMLINK+="kvmkit/capture"
+    '';
+
+    # Apply permissions before systemd resolves the encoder's DeviceAllow path.
+    systemd.services.kvmkitd = lib.mkIf config.services.kvmkit.enable {
+      wants = [ "systemd-udev-settle.service" ];
+      after = [ "systemd-udev-settle.service" ];
     };
 
     environment.systemPackages = [ cfg.bootctlPackage ];

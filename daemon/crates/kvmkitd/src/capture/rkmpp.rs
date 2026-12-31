@@ -43,6 +43,18 @@ pub(crate) fn clamp_bitrate_kbps(bitrate_kbps: u32) -> u32 {
     }
 }
 
+/// MPP adjusts the level for picture size alone. Allow the full 60 fps
+/// input rate even if a viewer initially requests a lower output cap.
+#[cfg(any(test, all(target_os = "linux", feature = "rkmpp")))]
+fn h264_level(width: u16, height: u16) -> i32 {
+    let blocks = u32::from(width).div_ceil(16) * u32::from(height).div_ceil(16);
+    match blocks * 60 {
+        0..=245_760 => 41,
+        245_761..=522_240 => 42,
+        _ => 51,
+    }
+}
+
 /// Compute 16-pixel-aligned Rockchip MPP `(hor_stride, ver_stride, total_bytes)` for NV12 input.
 #[cfg_attr(not(all(target_os = "linux", feature = "rkmpp")), allow(dead_code))]
 pub(crate) fn nv12_aligned_layout(width: u16, height: u16) -> (usize, usize, usize) {
@@ -361,7 +373,7 @@ mod imp {
             self.set_cfg_s32("prep:format", MPP_FMT_YUV420SP)?;
             // Use Constrained Baseline (66) for widest WebCodecs/WebRTC browser compatibility.
             self.set_cfg_s32("h264:profile", 66)?;
-            self.set_cfg_s32("h264:level", 41)?;
+            self.set_cfg_s32("h264:level", super::h264_level(self.width, self.height))?;
             self.set_cfg_s32("rc:mode", 1)?; // CBR
             self.set_cfg_s32("rc:bps_target", bps)?;
             self.set_cfg_s32("rc:bps_max", bps)?;
@@ -842,6 +854,13 @@ mod tests {
                 assert_eq!(dst[size], 0xff);
             }
         }
+    }
+
+    #[test]
+    fn h264_level_covers_supported_hdmi_modes_at_full_rate() {
+        assert_eq!(h264_level(1280, 720), 41);
+        assert_eq!(h264_level(1920, 1080), 42);
+        assert_eq!(h264_level(2560, 1440), 51);
     }
 
     #[test]

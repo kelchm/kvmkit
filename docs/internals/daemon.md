@@ -19,6 +19,8 @@ The `daemon/` Cargo workspace implements `kvmkit-core`, `kvmkitd`, and `kvmkitct
 
 **Frame pacing.** At the source rate, V4L2 paces capture. For a lower `max_fps`, `FramePacer` selects frames against successive deadlines so small variations in dequeue time do not accumulate. A forced keyframe starts a new schedule.
 
+**HDMI changes.** A change in input width, height or refresh rate invalidates the cached snapshot and starts a new encoder, even if the viewer cap hides a refresh change. Signal loss also clears the cache. The encoder selects an H.264 level that covers the full input rate up to 60 fps, including Level 5.1 for 2560×1440.
+
 **Encoder buffer ownership.** `RkmppEncoder` uses an internal MPP group limited to four input buffers. MPP recycles each buffer once all references are released. The CPU writes both active planes and clears only padding before submission. After the encoder finishes borrowing the captured NV12 frame, `SnapshotCache` takes ownership of it without another full-frame copy.
 
 **Bearer precedence over browser cookies.** When both `Authorization: Bearer` and `kvmkit_session` arrive on a request, Bearer authentication is evaluated exclusively and cookie auth is ignored (including on `POST /api/auth/logout`) so API automation never collides with browser CSRF checks.
@@ -33,7 +35,8 @@ The `daemon/` Cargo workspace implements `kvmkit-core`, `kvmkitd`, and `kvmkitct
 
 ## Known limits
 
-- On one GL-RM1PE, a direct WebSocket client decoded all 3,600 received H.264 frames at 59.98 fps over 60 seconds with 1080p60 input (`[hardware]`). V4L2 MMAP capture and Rockchip MPP encoding required selecting the LT6911C subdevice, granting the daemon access to the MPP device and setting 1080p60 timings explicitly. The trial used uncached DMA buffers. Cached heap synchronization has only been checked statically (`[static]`).
+- `[hardware]` One GL-RM1PE booted with the [packaged driver and device links](boot-rm1pe.md#kernel-device-tree-and-mpp). A direct client decoded 3,600 H.264 frames at 59.77 fps from a measured 59.797 Hz 1080p input. Chrome rendered 1080p and 1440p. The display rate describes the input, and 1440p60 capture delivered fewer than 60 fps. The trial used uncached DMA buffers. Cached heap synchronization is `[static]` only.
+- The bridge driver accepts 720×480, 720×576, 1280×720, 1920×1080 and 2560×1440. Unsupported inputs report no signal. An external `S_DV_TIMINGS` call can change the configured format until the next detected mode change. The daemon uses `QUERY_DV_TIMINGS` and never sets the input timing.
 - Changing `max_fps` during a stream adjusts frame selection. MPP keeps the rate control and GOP length set when the stream opened, so lowering the cap can reduce bitrate and lengthen the interval between keyframes. Raising it can increase bitrate and shorten that interval.
 - If capture or encoding fails after consuming a keyframe request, the viewer may need to request another keyframe or wait for the next GOP.
 - Linux hardware HDMI audio (`capture::alsa`) currently reports `has_audio() == false` until ALSA PCM→Opus encoding is wired and tested on target hardware (mock mode streams silent Opus DTX frames over WebRTC).

@@ -951,6 +951,7 @@ impl V4l2State {
                     self.width = width;
                     self.height = height;
                     self.fps = fps;
+                    self.bitrate_kbps = 0;
                     self.idr_requested = true;
                     Some(CaptureEvent::ModeChanged {
                         prev_width,
@@ -1744,10 +1745,9 @@ mod linux_capture {
                 let mut st = self.state.lock().expect("v4l2 state lock poisoned");
                 st.apply_probe(probe.as_ref().copied().map_err(|_| HardwareError::NoSignal))
             };
-            if matches!(event, Some(CaptureEvent::SignalLost)) {
-                self.cache.clear_and_notify();
-            }
             if let Some(ev) = event {
+                // An otherwise fresh snapshot can belong to the previous mode.
+                self.cache.clear_and_notify();
                 let _ = self.events_tx.send(ev);
             }
             probe
@@ -1828,19 +1828,19 @@ mod linux_capture {
             cache: &inner.cache,
         };
 
-        let (width, height, fps, mut applied_bitrate_cap) = {
+        let (mode, fps, mut applied_bitrate_cap) = {
             let st = inner.state.lock().expect("v4l2 state lock poisoned");
             if !st.signal || inner.video_tx.receiver_count() == 0 {
                 return;
             }
             (
-                st.width,
-                st.height,
+                (st.width, st.height, st.fps),
                 st.fps.min(st.max_fps).max(1),
                 st.bitrate_cap_kbps,
             )
         };
 
+        let (width, height, source_fps) = mode;
         let mut stream = match V4l2MmapStream::open(&inner.video_device, width, height) {
             Ok(s) => s,
             Err(err) => {
@@ -1868,20 +1868,20 @@ mod linux_capture {
         while !cancel.is_cancelled() && inner.video_tx.receiver_count() > 0 {
             if last_reprobe.elapsed() >= STREAM_TIMINGS_REPROBE_INTERVAL {
                 last_reprobe = Instant::now();
-                match inner.probe_and_update() {
-                    Ok((pw, ph, _)) if pw == width && ph == height => {}
-                    _ => break,
+                // A refresh-only change also needs a fresh encoder and IDR.
+                if inner.probe_and_update().ok() != Some(mode) {
+                    break;
                 }
             }
 
-            let (source_fps, max_fps, bitrate_cap_kbps, force_idr) = {
+            let (max_fps, bitrate_cap_kbps, force_idr) = {
                 let mut st = inner.state.lock().expect("v4l2 state lock poisoned");
                 if !st.signal {
                     break;
                 }
                 let idr = st.idr_requested || first_frame;
                 st.idr_requested = false;
-                (st.fps, st.max_fps.max(1), st.bitrate_cap_kbps, idr)
+                (st.max_fps.max(1), st.bitrate_cap_kbps, idr)
             };
 
             if bitrate_cap_kbps != applied_bitrate_cap {
@@ -1893,10 +1893,10 @@ mod linux_capture {
                 Ok(buf) => buf,
                 Err(_) => {
                     last_reprobe = Instant::now();
-                    match inner.probe_and_update() {
-                        Ok((pw, ph, _)) if pw == width && ph == height => continue,
-                        _ => break,
+                    if inner.probe_and_update().ok() != Some(mode) {
+                        break;
                     }
+                    continue;
                 }
             };
 
@@ -1928,8 +1928,8 @@ mod linux_capture {
                         frame.flags |= VIDEO_FLAG_CONFIG;
                         first_frame = false;
                     }
-                    let est_kbps =
-                        ((frame.payload.len() as u64 * 8 * u64::from(max_fps)) / 1000) as u32;
+                    let frame_bits = frame.payload.len() as u64 * 8;
+                    let est_kbps = (frame_bits * u64::from(source_fps.min(max_fps)) / 1000) as u32;
                     {
                         let mut st = inner.state.lock().expect("v4l2 state lock poisoned");
                         st.bitrate_kbps = est_kbps;
@@ -1950,8 +1950,16 @@ mod linux_capture {
             }
 
             let probe_inner = Arc::clone(&inner);
-            let probe_res =
-                tokio::task::spawn_blocking(move || probe_inner.probe_and_update()).await;
+            let probe_res = tokio::task::spawn_blocking(move || {
+                // Serialize mode changes with idle snapshots. Otherwise a capture
+                // started in the old mode can repopulate a just-cleared cache.
+                let _guard = probe_inner
+                    .device_lock
+                    .lock()
+                    .expect("v4l2 device lock poisoned");
+                probe_inner.probe_and_update()
+            })
+            .await;
             let signal_locked = matches!(probe_res, Ok(Ok(_)));
 
             if signal_locked && inner.video_tx.receiver_count() > 0 && !cancel.is_cancelled() {
@@ -2333,6 +2341,25 @@ mod tests {
                 .windows(5)
                 .any(|w| w == [0x00, 0x00, 0x00, 0x01, 0x65])
         );
+    }
+
+    #[test]
+    fn refresh_change_keeps_source_rate_separate_from_output_cap() {
+        let mut st = V4l2State {
+            max_fps: 30,
+            ..Default::default()
+        };
+        st.apply_probe(Ok((1920, 1080, 60)));
+        st.idr_requested = false;
+        st.bitrate_kbps = 4000;
+        assert!(matches!(
+            st.apply_probe(Ok((1920, 1080, 50))),
+            Some(CaptureEvent::ModeChanged { fps: 30, .. })
+        ));
+        assert_eq!(st.fps, 50);
+        assert_eq!(st.to_status().bitrate_kbps, 0);
+        assert!(st.idr_requested);
+        assert_eq!(st.apply_probe(Ok((1920, 1080, 50))), None);
     }
 
     #[test]

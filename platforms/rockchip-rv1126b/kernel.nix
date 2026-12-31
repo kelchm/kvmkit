@@ -110,6 +110,7 @@ gcc14Stdenv.mkDerivation {
     ./patches/0002-media-rkcif-guard-null-format-in-queue-setup.patch
     ./patches/0003-media-rkcif-vicap-buffer-init-fix.patch
     ./patches/0004-usb-gadget-f_hid-fix-get-report-reply-buffer-on-disable.patch
+    ./patches/0005-media-lt6911c-measure-hdmi-timings-and-report-signal-loss.patch
   ];
 
   nativeBuildInputs = [

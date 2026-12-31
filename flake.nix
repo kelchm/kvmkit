@@ -291,6 +291,7 @@
               generatedSystemToml = glRm1peEval.config.environment.etc."rugix/system.toml".source;
               generatedCtrlToml = glRm1peEval.config.environment.etc."rugix/ctrl.toml".source;
               generatedFloorToml = glRm1peEval.config.environment.etc."rugix/components/kvmkit-floor.toml".source;
+              captureConfig = glRm1peEval.config.environment.etc."kvmkit/config.json".source;
             in
             pkgs.runCommand "gl-rm1pe-fit-verify" {
               nativeBuildInputs = [
@@ -315,6 +316,7 @@
 
               # 1. Confirm kvmkitd --features rkmpp dynamically linked against real librockchip_mpp.so.
               readelf -d ${armPkgs.kvmkit-daemon-rkmpp}/bin/kvmkitd | grep -Fq "librockchip_mpp.so"
+              jq -e '.hardware | .video_device == "/dev/kvmkit/capture" and .subdev_device == "/dev/kvmkit/hdmi"' ${captureConfig} >/dev/null
 
               # 2. Verify the real GL-RM1PE FIT image with the real rm1pe-bootctl binary,
               #    including cryptographic BOOT_FINGERPRINT binding kernel + DTB + /init + ROOT_HASH
