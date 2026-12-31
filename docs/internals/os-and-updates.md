@@ -6,6 +6,8 @@ The `os/` tree and top-level `flake.nix` package the NixOS appliance base, compo
 
 `lib.mkAppliance` (`os/image/mk-appliance.nix`) composes the shared NixOS modules with board-specific and user-supplied modules, builds the `toplevel` closure, packs `/nix/store` into a `dm-verity`-protected EROFS image, generates the matching initramfs, and exposes `mkBundle` to emit an unsigned `.rugixb` update bundle for out-of-band CMS signing.
 
+`lib.mkGlRm1pe` (`os/image/mk-gl-rm1pe.nix`) supplies the board module, ARM64 packages, partition labels and panic policy to `lib.mkAppliance`. The stock packages and [downstream template](../../examples/gl-rm1pe/flake.nix) share this builder. It passes the same kernel and DTB to the initramfs fingerprint and FIT, verifies the FIT and root filesystem together with `rm1pe-bootctl verify-trial-pair`, and writes checksums over the two copied files in `image`. Its `mkBundle` always includes the matching FIT.
+
 ```text
   os/packages/ (rugix v1.5.1, kvmkit-web, kvmkit-daemon with embedded web/dist)
        |
@@ -58,6 +60,6 @@ During replacement, `MediaManager` keeps the previous image open until the uploa
 
 - exFAT has no journal. A power loss during upload can require offline filesystem repair. Detach virtual media before a planned reboot so the USB gadget releases its backing file before unmount.
 - If the optional media mount fails, the free-space display can reflect the underlying temporary filesystem. On an ext4 override, check ownership after mounting because tmpfiles can run before an optional mount.
-- One GL-RM1PE completed a [one-shot recovery boot](boot-rm1pe.md#known-limits) with rootfs B verified by `dm-verity` (`[hardware]`). The USB gadget enumerated on a Linux host and exposed a staged ISO read-only. Live `rm1pe-bootctl` A/B promotion remains unverified. Corruption and fallback tests run in QEMU/KVM (`[vm]`).
+- `[hardware]` One GL-RM1PE completed [first installation](boot-rm1pe.md#known-limits) with rootfs B committed and verified. A subsequent A/B software update has not been verified on that device. Corruption and fallback tests run in QEMU/KVM (`[vm]`).
 - On `aarch64-darwin`, the upstream Rugix `v1.5.1` release tarball ships only `rugix-bundler` (not `rugix-ctrl` or `rugix-util`); Linux packages ship all three binaries.
-- `os/modules/features/vpn-tailscale.nix`, `vpn-netbird.nix`, `vpn-wireguard.nix`, `acme.nix`, and `metrics.nix` are verified by full NixOS evaluation in `checks.<linux>.feature-modules-eval` (`[static]`) and do not yet have live network integration tests against external VPN or ACME servers.
+- `os/modules/features/vpn-tailscale.nix`, `vpn-netbird.nix`, `vpn-wireguard.nix`, `acme.nix`, and `metrics.nix` are verified by full NixOS evaluation in `checks.<linux>.feature-modules-eval` (`[static]`) without contacting external services. On one GL-RM1PE, NetBird enrollment, DNS-01 issuance and the loopback metrics listener were checked manually (`[hardware]`).
