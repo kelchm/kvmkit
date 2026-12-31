@@ -13,6 +13,7 @@ let
 
   appliance = mkAppliance {
     inherit system extraModules boardId;
+    inherit (board) rootfsSlotMiB;
     rootfsDev = "PARTLABEL=rootfs";
     persistDev = "PARTLABEL=userdata";
     failPanic = true;

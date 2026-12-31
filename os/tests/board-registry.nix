@@ -48,6 +48,10 @@ assert builtins.fromJSON (builtins.toJSON boards) == boards;
 assert project.nixosModules.board-gl-rm1pe == ../../boards/gl-rm1pe/board.nix;
 assert project.templates.gl-rm1pe.path == ../../examples/gl-rm1pe;
 assert failed bad.boards."bad/name";
+assert boards.gl-rm1pe.layoutVersion == 1 && boards.gl-rm1pe.rootfsSlotMiB == 512;
+assert arm.gl-rm1pe-rootfs.maxBytes == 536870912;
+assert builtins.all (rootfsSlotMiB: failed (project.lib.mkAppliance { inherit rootfsSlotMiB; }))
+  [ 0 (-1) 1.5 4398046511104 ];
 assert arm.gl-rm1pe-image.drvPath == (mkGlRm1pe { }).image.drvPath;
 assert byId.config.networking.hostName == "sample-console";
 assert byId.image.drvPath == legacy.image.drvPath;

@@ -5,6 +5,7 @@
 , securityEpoch ? 1
 , buildEpoch ? 1766707200
 , rootfsDev ? "PARTLABEL=rootfs"
+, rootfsSlotMiB ? 512 # Preserve the original split-root default for low-level callers.
 , persistDev ? "PARTLABEL=userdata"
 , failPanic ? false
 , kernel ? null
@@ -15,6 +16,12 @@
 , boardModules ? [ ]
 , extraModules ? [ ]
 }:
+
+# Both slots must fit a signed 64-bit byte count.
+assert nixpkgs.lib.assertMsg
+  (builtins.isInt rootfsSlotMiB && rootfsSlotMiB > 0
+    && rootfsSlotMiB <= builtins.div 9223372036854775807 (2 * 1024 * 1024))
+  "rootfsSlotMiB must be a positive integer that fits two slots on one device";
 
 let
   pkgs = import nixpkgs { inherit system; };
@@ -61,6 +68,7 @@ let
   rootfsImage = mkErofsVerity {
     name = "kvmkit-${resolvedBoardId}";
     inherit toplevel;
+    maxBytes = rootfsSlotMiB * 1024 * 1024;
     boardId = resolvedBoardId;
     securityEpoch = resolvedSecurityEpoch;
   };

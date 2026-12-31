@@ -11,7 +11,7 @@
 , toplevel
 , boardId ? "generic"
 , securityEpoch ? 1
-, maxBytes ? 536870912 # 512 MiB A/B half ceiling
+, maxBytes
 , saltSeed ? null
 }:
 
@@ -20,6 +20,7 @@ let
   seedStr = if saltSeed != null then saltSeed else "${boardId}:${toString securityEpoch}:${toString toplevel}";
 in
 runCommand "${name}-erofs-verity" {
+  passthru = { inherit maxBytes; };
   nativeBuildInputs = [
     erofs-utils
     cryptsetup

@@ -1,7 +1,8 @@
-{ pkgs, nixpkgs }:
+{ pkgs, nixpkgs, rootfsSlotMiB ? 512 }:
 
 let
   lib = pkgs.lib;
+  slotBytes = rootfsSlotMiB * 1024 * 1024;
   mkAppliance = import ../image/mk-appliance.nix { inherit nixpkgs; };
   mkBundleFn = pkgs.callPackage ../updater/mk-bundle.nix { inherit rugix; };
   kernel = pkgs.linuxPackages_6_12.kernel;
@@ -88,6 +89,7 @@ let
   '';
 
   appliance = mkAppliance {
+    inherit rootfsSlotMiB;
     system = pkgs.stdenv.hostPlatform.system;
     boardId = "vm-test";
     securityEpoch = 2;
@@ -210,6 +212,11 @@ let
             active_slot=$(tr -d '[:space:]' < /run/kvmkit-boot/active-slot)
             [ "$active_slot" = "B" ] || fail "active-slot expected B, got $active_slot"
 
+            for dev in /dev/mapper/rootfs-a /dev/mapper/rootfs-b; do
+              [ "$(blockdev --getsize64 "$dev")" = "${toString slotBytes}" ] || fail "unexpected slot length: $dev"
+            done
+            echo "OBSERVED_SLOT_BYTES=${toString slotBytes}"
+
             roothash=$(tr -d '[:space:]' < /run/kvmkit-boot/verity-roothash)
             echo "OBSERVED_ROOTHASH=$roothash"
             [ "''${#roothash}" -eq 64 ] || fail "verity-roothash invalid length: $roothash"
@@ -322,7 +329,7 @@ let
     tokens = [ ];
   });
 
-  # Shared 1 GiB raw rootfs disk (Slot A zeroed/junk, Slot B = verified EROFS+dm-verity)
+  # Shared raw rootfs disk (Slot A zeroed/junk, Slot B = verified EROFS+dm-verity)
   # plus ext4 /persist disk pre-populated with root:kvmkit (0:988) 0640 auth.json.
   vmDisks = pkgs.runCommand "kvmkit-vm-disks" {
     nativeBuildInputs = [
@@ -333,12 +340,12 @@ let
     set -euo pipefail
     mkdir -p "$out" persist/kvmkit/state persist/kvmkit/tls persist/ssh persist/chrony
 
-    # 1 GiB raw disk: Slot A (0..512 MiB) deliberately junk; Slot B (512 MiB..1 GiB) valid image.
-    truncate -s 1073741824 "$out/rootfs.img"
+    # Slot A deliberately contains junk. The verified image starts at slot B.
+    truncate -s ${toString (2 * slotBytes)} "$out/rootfs.img"
     printf 'SLOT_A_INTENTIONALLY_INVALID' | dd of="$out/rootfs.img" bs=1 seek=0 conv=notrunc status=none
     dd if=${appliance.rootfsImage}/rootfs.verity.img \
        of="$out/rootfs.img" \
-       bs=1048576 seek=512 conv=notrunc status=none
+       bs=1048576 seek=${toString rootfsSlotMiB} conv=notrunc status=none
 
     # Build ext4 /persist disk and fix inode ownership/modes to root:kvmkit (0:988) 0640.
     install -m 0640 ${testAuthJson} persist/kvmkit/auth.json
@@ -436,15 +443,29 @@ let
     '';
   };
 
+  vm-slot-size-mismatch = runQemuVm {
+    name = "kvmkit-vm-slot-size-mismatch";
+    # The verified image is intact at the expected offset, but the disk has extra space.
+    prepareDisks = "truncate -s +4096 rootfs.img";
+    checkSerialLog = ''
+      grep -Fq 'kvmkit-init: FATAL: rootfs device size does not match two slots' "$out/serial.log" ||
+        { tail -100 "$out/serial.log" >&2; exit 1; }
+      if grep -q 'VM_VERIFY_PASS' "$out/serial.log"; then
+        echo "Unexpected boot with mismatched slot geometry" >&2
+        exit 1
+      fi
+    '';
+  };
+
   vm-verity-corruption = runQemuVm {
     name = "kvmkit-vm-verity-corruption";
     timeoutSecs = 90;
     prepareDisks = ''
-      # Flip 1 byte inside data block 0 (EROFS superblock at +1024 inside Slot B at 512 MiB).
+      # Flip 1 byte inside data block 0 (EROFS superblock at +1024 inside Slot B).
       # The Merkle tree at HASH_OFFSET is untouched, so initramfs userspace root-hash selection
       # chooses Slot B, opens kernel dm-verity in --panic-on-corruption mode, and the very first
       # kernel read during EROFS mount must trigger a dm-verity corruption kernel panic.
-      tamper_offset=$(( 536870912 + 1024 ))
+      tamper_offset=$(( ${toString slotBytes} + 1024 ))
       orig_hex=$(dd if=rootfs.img bs=1 skip="$tamper_offset" count=1 2>/dev/null | od -An -tx1 | tr -d ' \n')
       flipped_val=$(( 0x$orig_hex ^ 0xff ))
       printf "\\$(printf '%03o' "$flipped_val")" \
@@ -480,7 +501,7 @@ let
     name = "kvmkit-vm-same-rootfs-fallback";
     timeoutSecs = 180;
     prepareDisks = ''
-      # Copy the identical verified rootfs into Slot A (0..512 MiB) so BOTH Slot A and Slot B
+      # Copy the identical verified rootfs into Slot A so BOTH Slot A and Slot B
       # contain matching dm-verity superblocks and top root hash blocks, then flip 1 byte at
       # byte 0 of Slot A's data area (simulating power loss after the top hash block landed
       # before the rest of Slot A finished). init.sh must detect the ambiguous dual match,
@@ -764,5 +785,5 @@ let
     '';
 in
 {
-  inherit vm-verity-boot vm-verity-corruption vm-same-rootfs-fallback vm-persist-degraded rugix-bundle-check appliance;
+  inherit vm-verity-boot vm-slot-size-mismatch vm-verity-corruption vm-same-rootfs-fallback vm-persist-degraded rugix-bundle-check appliance;
 }

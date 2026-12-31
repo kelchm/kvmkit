@@ -20,7 +20,7 @@ let
       "Invalid layout version for ${id}";
     {
       inherit (def) manufacturer model platform system supportLevel layoutVersion bootFormat identification;
-    }
+    } // lib.optionalAttrs (def ? rootfsSlotMiB) { inherit (def) rootfsSlotMiB; }
   ) definitions;
 
   mkBoard = { boardId, extraModules ? [ ] }:

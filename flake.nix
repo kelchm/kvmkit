@@ -116,6 +116,10 @@
             '';
           };
           vmTests = import ./os/tests/vm-verity-boot.nix { inherit pkgs nixpkgs; };
+          alternateSlots = import ./os/tests/vm-verity-boot.nix {
+            inherit pkgs nixpkgs;
+            rootfsSlotMiB = 384;
+          };
           featureModulesEval =
             let
               featureAppliance = mkAppliance {
@@ -303,7 +307,7 @@
               verify_json=$(${armPkgs.rm1pe-bootctl}/bin/rm1pe-bootctl verify-fit ${armPkgs.gl-rm1pe-fit}/boot.img)
               # shellcheck disable=SC1091
               . ${armPkgs.gl-rm1pe-rootfs}/verity.env
-              expected_fp=$( { cat ${armPkgs.rv1126b-kernel}/Image ${armPkgs.rv1126b-kernel}/dtbs/rockchip/rv1126bp-gl-rm1pe.dtb ${./os/initramfs/init.sh}; printf '%s' "$ROOT_HASH"; } | sha256sum | cut -d' ' -f1 )
+              expected_fp=$( { cat ${armPkgs.rv1126b-kernel}/Image ${armPkgs.rv1126b-kernel}/dtbs/rockchip/rv1126bp-gl-rm1pe.dtb ${armPkgs.gl-rm1pe-initramfs.initScript}; printf '%s' "$ROOT_HASH"; } | sha256sum | cut -d' ' -f1 )
               actual_hash=$(printf '%s\n' "$verify_json" | jq -r '.verity_roothash')
               actual_fp=$(printf '%s\n' "$verify_json" | jq -r '.boot_fingerprint')
               [ "$actual_hash" = "$ROOT_HASH" ]
@@ -338,9 +342,9 @@
               # Build an authentic valid prior FIT (different kernel bytes -> distinct BOOT_FINGERPRINT)
               # so Rugix OTA promotion runs from a real valid prior Slot A FIT without corrupting boot.
               printf 'prior-kernel-image-v0\n' > "$rugix_work/prior-Image"
-              prior_fp=$( { cat "$rugix_work/prior-Image" ${armPkgs.rv1126b-kernel}/dtbs/rockchip/rv1126bp-gl-rm1pe.dtb ${./os/initramfs/init.sh}; printf '%s' "$ROOT_HASH"; } | sha256sum | cut -d' ' -f1 )
+              prior_fp=$( { cat "$rugix_work/prior-Image" ${armPkgs.rv1126b-kernel}/dtbs/rockchip/rv1126bp-gl-rm1pe.dtb ${armPkgs.gl-rm1pe-initramfs.initScript}; printf '%s' "$ROOT_HASH"; } | sha256sum | cut -d' ' -f1 )
               [ "$prior_fp" != "$expected_fp" ]
-              install -m 0755 ${./os/initramfs/init.sh} "$rugix_work/prior-initrd/init"
+              install -m 0755 ${armPkgs.gl-rm1pe-initramfs.initScript} "$rugix_work/prior-initrd/init"
               install -m 0444 ${armPkgs.gl-rm1pe-rootfs}/salt.bin "$rugix_work/prior-initrd/salt.bin"
               cat ${armPkgs.gl-rm1pe-rootfs}/verity.env > "$rugix_work/prior-initrd/slot.env"
               printf 'BOOT_FINGERPRINT=%s\n' "$prior_fp" >> "$rugix_work/prior-initrd/slot.env"
@@ -619,6 +623,8 @@
         }
         // lib.optionalAttrs (system == "aarch64-linux") {
           inherit (vmTests) vm-verity-boot vm-verity-corruption vm-persist-degraded vm-same-rootfs-fallback rugix-bundle-check;
+          vm-slot-size-mismatch = vmTests.vm-slot-size-mismatch;
+          vm-alternate-slot-size = alternateSlots.vm-verity-boot;
           gl-rm1pe-fit-verify = glRm1peFitVerify;
         });
     };
