@@ -1,56 +1,69 @@
 # Board compatibility and release policy
 
-A release identifies a source revision. A board identifies a hardware target. A deployment determines which updates may replace its system. A single GL-RM1PE with a site-defined network and operator key already makes all three distinctions necessary.
+A release identifies a source revision. A board identifies compatible hardware. A deployment determines which updates may replace its system.
 
-This document proposes the policy for distributing binaries. The [current builder](../internals/os-and-updates.md) produces local images and unsigned Rugix bundles. A build, a matching checksum or a support label grants no permission to publish or install one.
+This is the policy proposed for binary distribution. The [current builder](../internals/os-and-updates.md) creates local images and unsigned Rugix bundles. Neither a successful build nor a support label authorizes publication or installation.
 
-## Version and board identity
+## Identities
 
-Use one project SemVer from the Cargo workspace and one source tag `v<version>`. A tag can qualify a subset of boards. Omission of a target means there is no binary for it at this version. Never substitute an older build under a new name. Correct a published artifact in a new release.
+Use one project SemVer from the Cargo workspace and one source tag `v<version>`. Qualify each target separately at that revision. An omitted board has no binary for that release. Published files and the signed release index are immutable. Adding another target or replacing an artifact requires a new release.
 
 | Identifier | Meaning |
 | --- | --- |
-| Board ID | Stable installation target, such as `gl-rm1pe`. Never reuse it for a different machine. |
-| Platform and system | Shared silicon support and Nix build architecture. Neither establishes device compatibility. |
-| Layout version | Positive integer scoped to a board. Identifies an exact boot, storage, slot and recovery contract. |
-| Security epoch | Minimum allowed security generation for the update stream. SemVer and build time do not raise this floor. |
-| Image identity | Identifies one built system. On the GL-RM1PE this is the verified boot fingerprint. File digests identify the exact transferred bytes. |
+| Board ID | A stable hardware identity such as `gl-rm1pe`. Use lowercase letters and digits in hyphen-separated words. |
+| Platform and system | Shared silicon support and Nix build architecture. Neither establishes hardware compatibility. |
+| Layout version | A positive integer local to a board. Covers boot format, partitions, slot geometry, boot selection and recovery. |
+| Update compatibility value | An exact-match value checked by the installed updater. Incompatible streams need values that older installations already reject. |
+| Security epoch | Security generation provided by a bundle and enforced as a minimum by the running image. Scoped to a board, layout and update authority, independently of SemVer. |
+| Image identity | A board-specific way to identify the running build. On the GL-RM1PE the fingerprint covers the kernel, DTB, init script and verity root. Use a digest of each file to identify its exact bytes. |
 
-A marketing revision can share a board ID only after confirming equivalent hardware identification, boot path, partition geometry, peripheral wiring and recovery. Use distinct IDs when revisions require different images that cannot be safely interchanged. A layout change on the same supported hardware requires a new layout version and a separately reviewed migration. The ordinary updater must reject it before staging. Operators should never have to choose by CPU architecture alone.
+Keep the original board ID bound to the hardware already qualified under it. Assign a new ID to a revision that needs incompatible peripheral wiring, device trees or boot ROM support, even if the vendor kept the model name. Document how to distinguish the units using independent hardware information or explicit manual identification. A common SoC or matching partition labels alone are insufficient. Fail closed when identification is ambiguous.
 
-## Qualification
+A storage change on the same physical hardware needs a new layout version and a separate migration. A site overriding qualified partition, controller or slot settings leaves the tested layout. It must qualify its custom layout independently.
 
-| Level | Evidence for a board |
-| --- | --- |
-| Experimental | A board boots on physical hardware. Bring-up and recovery are still under investigation. |
-| Preview | First install, normal boot, video and input have been demonstrated. Operator instructions and verification limits are published. |
-| Supported | Maintained build and test coverage plus physical update, rollback, interrupted promotion and restore evidence for the supported layout. |
-| Deprecated | Existing target retained with a documented retirement path and last supported revision. |
+## Qualification and publication
 
-Record the source revision, hardware revision when identifiable, tested layout and scope of evidence with each qualification. A preview of a board does not automatically qualify the next image. Simulated targets exercise the builder and never appear as supported products. Runtime media and input controls depend on the actual backend and configuration.
+| Level | Evidence | Eligible distribution |
+| --- | --- | --- |
+| Experimental | Boots on a physical target | Source and local builds |
+| Preview | Recovery entry, first install, normal boot, video and input demonstrated, with operator guidance and limits | Source and local builds until an authenticated installer and local ownership setup exist, then first-install artifacts only |
+| Supported | Physical update, trial failure including watchdog reset, rollback, recovery after interrupted writes, and restore verified for this layout | Verified first-install sets and signed update bundles |
+| Deprecated | Named last release and retirement path | Historical releases only |
+
+For each version, record the qualified hardware revisions, layout, level and scope of evidence. Require build, negative compatibility and applicable VM checks for every candidate. Repeat the affected physical checks for changes to hardware-facing features, boot, storage, updater or trust policy. For an unchanged hardware path, identify the prior evidence being carried forward. Exclude a target from binary distribution if its evidence is incomplete. A simulated target never qualifies a product.
 
 ## Deployment ownership
 
-The same board can run builds with different SSH access, networking, VPNs, certificates and switch mappings. A generic root filesystem can leave a custom installation unreachable even when its signature and board ID are valid. Local health checks can pass in that state.
+- **Site builds** pin the upstream source and supply their own NixOS modules. A project release is input to a rebuild. The operator retains the configuration, lock and recovery artifacts. Site systems trust their own update authority and exclude project update roots. Separate independent profiles with distinct roots or an authenticated profile identifier checked for exact equality when a key is shared.
+- **Project builds** require a separate release profile for project roots and ownership. Keep the shared board builder free of default update roots and login keys. The current generic image has no operator key. A first installer must establish ownership locally, for example by provisioning the operator's SSH public key, without opening an unauthenticated LAN claim window. Define which persistent settings survive replacement and test their migration before distribution.
+- **Changing ownership** requires a deliberate, locally recoverable transition. Never select authority from a URL, hostname or writable marker. Never publish a site image as the project installer.
 
-- **Site builds** pin an upstream input and build with site modules. The operator controls update authorization and retains the exact configuration, lock and fallback pair. A project release is an input to a rebuild. A site may use a dedicated signing root or authorize an exact bundle digest through its own trusted channel. Separate independent site profiles using distinct signing authorities or an authenticated profile identifier if a key is shared.
-- **Project builds** need a first-run ownership mechanism, a defined set of persistent settings and tested migrations for those settings. A project image must not contain a maintainer login key or default password. Never publish a template-derived site image as the generic installer. Today the generic GL-RM1PE image contains no operator key.
-- **Changing ownership** requires an explicit, locally recoverable reprovisioning procedure. A hostname, download URL or mutable marker under `/persist` cannot authorize a switch between the two.
+## Artifacts and signing
 
-## Artifacts and publication
+A board defines a first-install set of one or more files. Examples include a whole-disk image for removable media or the GL-RM1PE's matched FIT and root filesystem. A managed update is a separate signed bundle. The install set and update for a given release, board, layout and profile must describe the same image identity.
 
-Build an inventory from the board registry. Record the source commit, project version, board and layout identity, epoch, architecture, artifact role, filename, byte length and digest. Identify custom builds separately from project distribution. Keep a first-install pair together. Keep updates in their native signed bundle format. A raw FIT, root filesystem or unsigned bundle on its own is never a public release.
+Stage artifacts without private keys. An independent signer checks the approved source revision, locked inputs and build provenance against an independent rebuild or a named trusted builder. Sign approved updates on a separate system and verify them against the intended public roots. Hash the final published bytes after signing. Keep the root CA and index key offline and restrict the update signing key to the signing system.
 
-Stage without signing credentials. On a separate signing system, verify the candidate against the reviewed revision and build inputs, sign each approved update bundle, then hash the **final signed files** and create a versioned release index. Sign the index separately, binding filenames, roles, compatibility metadata, source identity and digests to the same release. Publish the complete verified set together. Never reuse unsigned staging digests for signed artifacts or publish a stale `signed = false` build record as a release index.
+The signed, versioned release index records the project version, source revision, board ID, hardware revisions, layout, update compatibility value, authority and profile, security epoch, supported starting versions, qualification level and evidence, architecture, image identity and artifact roles. Each file has a unique name, byte length and SHA-256. Record the Rugix bundle hash separately from the file digest. Publish the complete verified set together.
 
-The index selects a download. It cannot replace verification of the update itself. A first installer must verify the signed index and the exact pair, confirm hardware identity independently of the downloaded files and validate partition geometry before writing. Unknown or ambiguous hardware needs manual identification and separate bring-up. The existing first-install script takes a board confirmation and verifies the pair and targets. It does not implement a signed index verifier.
+- **First installation.** Obtain the index verification key independently of the download. The index signature authenticates the install set and the update roots embedded in it. Protect that key to the same standard as the update root, but never install it as an update root. Verify every file before writing. Check the running device and existing partitions for an in-place install. For an offline install, require explicit board selection and confirm the destination medium and capacity. The existing installer checks operator confirmation, file integrity and partition targets. It has no signed index verifier.
+- **Updates.** The index selects a download. Every managed installation, including from a local file, must independently verify its bundle with the installed trust policy. A file checksum, staging inventory or index signature alone cannot authorize an update. Keep explicit operator-supplied Rugix hashes outside the managed channel pending separate compatibility testing. Raw-pair staging is a privileged installation or recovery operation outside the managed updater.
 
-## Update acceptance and transition
+## Compatibility and transition
 
-The current [Rugix compatibility rules](../../os/modules/immutable-appliance.nix) require a board and security epoch. The bundle supplies both. The default trust-root list is empty. The current board ID does not distinguish installation owners or layouts.
+Today the installed [Rugix rules](../../os/modules/immutable-appliance.nix) check the exact `kvmkit.board` value and security epoch. On the original GL-RM1PE layout this value is `gl-rm1pe`. A signed bundle can be older at the same epoch. Layout and profile identity are not enforced today.
 
-For a managed binary channel, require authenticated board **and layout** equality, the correct installation authority, an acceptable epoch and a supported starting state before the first target write. Enforce these conditions in the installed system and signed bundle metadata so a local file follows the same policy as a download. Reject missing, unknown and mismatched values. Check fit and size constraints, backing devices and an intact fallback before touching an inactive slot. The [RM1PE boot contract](../internals/boot-rm1pe.md#bcb-ordering) continues to govern trial and promotion.
+For a new managed stream, keep the public board ID stable and allocate a distinct signed compatibility value wherever an old updater must reject that stream, including the first managed layout if incompatible with legacy systems. A new optional field alone cannot protect an older installation. New systems must also reject bundles with missing or mismatched layout, authority or profile and any epoch below the installed floor. Test rejection in both directions before any slot write, including the case where two profiles share the same hardware and signing root.
 
-Existing installations have no authenticated layout or ownership fields. Do not infer either from a matching board name. Do not distribute an incompatible layout under the old compatibility identity. Provision new enforcement through an operator-approved, exact-image transition on the original layout. Verify the resulting boot state, access and update policy before enabling managed updates. Keep unconverted installations on their pinned build path. Test both directions of incompatibility, including an older updater offered a future bundle.
+1. **Before staging**, verify the signature, compatibility, permitted starting version and payload bounds. Require a committed active system, valid persistent storage, reconciled boot state, correct backing devices and an intact bootable fallback. Stop on an armed or ambiguous boot selection.
+2. **Before requesting a trial**, verify the staged payloads, their format, correspondence and readback. The board controller owns one-shot selection. Keep shared persistent data readable by the previous system throughout the rollback window. A destructive layout or state change requires separate reprovisioning with a verified backup.
+3. **Before committing**, require operator-confirmed access or an independent reachability gate for ownership, networking, firewall, VPN or credential changes. The current local health check can commit a managed RM1PE trial before a remote operator has confirmed access. A transition image must hold that automatic commit and have proven local recovery before testing begins.
+4. **Before enabling the channel**, transition existing installations through an operator-approved build on their original layout. Confirm the new enforcement and the retained return path. Never infer layout or ownership from an old board ID alone. A layout migration must declare its recovery method and switch the enforced identity at completion.
 
-Provision public trust roots independently of the download being verified. Keep private keys outside the Nix store and build jobs. Separate release-index signing from board update signing. Rotate roots with an overlap release authorized by the previous trust policy, test recovery with the new roots, then retire the old roots. If the existing authority cannot be trusted, require independent recovery rather than a network-delivered replacement root. A valid signature by itself does not establish freshness. Define rollback and replay policy, including the ability to return to the last known-good image, before enabling unattended updates.
+## Rollback and rotation
+
+A failed one-shot trial can fall back to the original primary until promotion begins. On the GL-RM1PE an interrupted primary write instead boots recovery for [reconciliation](../internals/boot-rm1pe.md#bcb-ordering). After promotion both FITs select the new system. The old root half alone cannot boot it back. Returning to a previous system requires reinstallation.
+
+A managed return is explicit and must satisfy the current board, layout, profile, authority, epoch and certificate policy. Test a retained recovery bundle that meets the new policy before conversion, raising the epoch or retiring a root. If this is impossible, require a proven independent recovery route. There is no remote downgrade override. Automatic updates must move forward in project version and respect signed withdrawals. A withdrawal can stop distribution but cannot recall local copies.
+
+Rotate roots with an overlap release authorized by the previous policy. Retain that release as a required intermediate step for devices that missed it. Check the return path at certificate expiry and verify the new authority before retirement. Replace a compromised leaf through an independently trusted signing path. If no trustworthy authorization path remains, require independent local recovery.
