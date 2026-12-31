@@ -106,6 +106,47 @@ async function watchBrowser(page: Page, expectedRejection = false) {
   return errors
 }
 
+test('same-origin sign-in, upload and sign-out', { tag: '@auth' }, async ({ page, daemon }) => {
+  const errors = await watchBrowser(page)
+  const session = page.waitForResponse((r) => r.url().endsWith('/auth/session'))
+  await page.goto(daemon.url + '/console?view=console')
+  const read = (await session).request()
+  expect(await read.headerValue('referer')).toBeNull()
+  expect(await read.headerValue('x-kvmkit-request')).toBeNull()
+  const password = page.getByLabel('Password')
+  await password.fill(daemon.password)
+  const login = page.waitForResponse((r) => r.url().endsWith('/auth/login'))
+  await page.getByRole('button', { name: 'Sign in' }).click()
+  const response = await login
+  expect(response.status()).toBe(200)
+  expect(await response.request().headerValue('origin')).toBe(daemon.url)
+  expect(await response.request().headerValue('referer')).toBe(daemon.url + '/')
+
+  // Uploads use XMLHttpRequest and inherit the document policy.
+  await page.getByRole('button', { name: 'Virtual media' }).click()
+  const upload = page.waitForResponse((r) => r.url().includes('/api/media/upload?'))
+  await page.getByLabel('Upload image').setInputFiles({
+    name: 'test.iso',
+    mimeType: 'application/octet-stream',
+    buffer: Buffer.alloc(4096),
+  })
+  const uploaded = await upload
+  expect(uploaded.status()).toBe(201)
+  expect(await uploaded.request().headerValue('origin')).toBe(daemon.url)
+  expect(await uploaded.request().headerValue('referer')).toBeNull()
+  await page.getByRole('button', { name: 'Close drawer' }).click()
+
+  await page.locator('#systemBtn').click()
+  const logout = page.waitForResponse((r) => r.url().endsWith('/auth/logout'))
+  await page.getByRole('button', { name: 'Sign out' }).click()
+  const signedOut = await logout
+  expect(signedOut.status()).toBe(204)
+  expect(await signedOut.request().headerValue('origin')).toBe(daemon.url)
+  expect(await signedOut.request().headerValue('referer')).toBe(daemon.url + '/')
+  await expect(password).toBeVisible()
+  expect(errors).toEqual([])
+})
+
 test('rejected password', async ({ page, daemon }) => {
   const errors = await watchBrowser(page, true)
   await page.goto(daemon.url)

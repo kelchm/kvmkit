@@ -25,7 +25,7 @@ The port picker displays the pending or last requested port. `switch-evidence.ts
 
 ## Decisions
 
-**Same-origin requests.** `api.ts` uses the browser’s session cookie and marks mutations with `X-KVMKit-Request: 1`. Uploads use `XMLHttpRequest` so the media drawer can display byte progress and abort a transfer. Attach and detach warn about USB re-enumeration. The target receives a read-only image.
+**Same-origin requests** in `api.ts` use the browser’s session cookie and mark mutations with `X-KVMKit-Request: 1`. Browsers including WebKit can send `Origin: null` on a same-origin POST under the page’s `no-referrer` policy. Mutating fetches use `strict-origin` so the server can verify the origin without receiving the page path or query. Fetches stay on the same origin and reject redirects. Uploads use `XMLHttpRequest`, which retains the page’s `no-referrer` policy and supports progress and cancellation. Attach and detach warn about USB re-enumeration. The target receives a read-only image.
 
 **Stable controls.** Fixed switcher tracks keep the picker and evidence button in place as their labels change. Alerts float over the visible stage so a warning or progress update leaves the toolbar positions unchanged. Narrow portrait screens put the drawer below the stage.
 
