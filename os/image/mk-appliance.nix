@@ -74,7 +74,7 @@ let
 
   mkBundle =
     { fitImage ? null
-    , version ? "0.1.0"
+    , version ? import ../version.nix
     }:
     mkBundleFn {
       boardId = resolvedBoardId;

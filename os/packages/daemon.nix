@@ -23,7 +23,7 @@ let
 in
 rustPlatform.buildRustPackage {
   pname = "kvmkit-daemon";
-  version = "0.1.0";
+  version = import ../version.nix;
 
   src = daemonSrc;
 

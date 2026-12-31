@@ -9,7 +9,7 @@
 , rootfsImage
 , fitImage ? null
 , securityEpoch ? 1
-, version ? "0.1.0"
+, version ? import ../version.nix
 }:
 
 let
