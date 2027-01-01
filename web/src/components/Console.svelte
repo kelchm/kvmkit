@@ -390,6 +390,7 @@
     focused,
     quick,
     small: hostWidth < 360 || hostHeight < 770,
+    split: mobile && hostWidth < 510 && hostHeight < 440 && hostWidth >= 375,
     fullframe:
       mobile && !panel && !captured && !pending && (!layout.detail || zoom !== 'Fit') && playable,
   }}
@@ -563,7 +564,7 @@
       <span class={{ live: true, lost: !playable }}>
         <i></i>{!signal ? 'No signal' : playable ? 'Live' : 'Waiting'}
       </span>
-      {#if signal}<span>{status.video.width} × {status.video.height}</span>{/if}
+      {#if signal}<span class="resolution">{status.video.width} × {status.video.height}</span>{/if}
       {#if !mobile && layout.status === 'standard'}
         {#if signal}<span class="fps">{stats.fps.toFixed(1)} fps</span>{/if}
         <span class="transport">{transport === 'direct' ? 'Direct' : 'WebRTC'}</span>
@@ -1341,6 +1342,24 @@
     grid-template-columns: minmax(0, 1fr) clamp(216px, 32%, 336px);
     grid-template-rows: var(--head) minmax(0, 1fr) calc(var(--bottom) - var(--foot)) var(--foot);
     grid-template-areas: 'head tools' 'screen tools' 'screen dock' 'status dock';
+  }
+  /* A short split window cannot fit the whole header beside the tools. */
+  .mobile.split:not(.fullframe) {
+    --head: 48px;
+    --bottom: 54px;
+    --foot: 28px;
+    --gap: 10px;
+    grid-template-columns: minmax(0, 1fr) 216px;
+    grid-template-rows: var(--head) minmax(0, 1fr) var(--foot) var(--bottom);
+    grid-template-areas: 'head head' 'screen tools' 'status tools' 'dock dock';
+  }
+  .split footer {
+    gap: 5px;
+    padding-inline: 5px;
+    font-size: 11px;
+  }
+  .split .resolution {
+    display: none;
   }
   .landscape.fullframe {
     grid-template-columns: minmax(0, 1fr) 145px;

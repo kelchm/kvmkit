@@ -563,8 +563,13 @@
     }
   }
   @container (height < 230px) {
+    .mobile .groups {
+      margin-top: 0;
+    }
     .mobile .keypad {
       flex: none;
+      padding-block: 3px;
+      gap: 3px;
     }
     .mobile .nav,
     .mobile .special {
@@ -573,6 +578,9 @@
     .mobile .entry,
     .mobile .hold {
       flex: none;
+    }
+    .mobile .modifiers .key {
+      height: 36px;
     }
     .mobile .safety {
       padding-bottom: 0;

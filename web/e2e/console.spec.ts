@@ -569,6 +569,7 @@ test('picture inspection, touchpad and keyboard stay separate on rotation', asyn
   for (const [width, height] of [
     [844, 390],
     [568, 320],
+    [390, 320],
     [320, 568],
     [390, 844],
   ]) {
