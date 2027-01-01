@@ -1,5 +1,5 @@
 import type { ControlClient } from './control-client'
-import { delta } from './hid-input'
+import { delta, preventNativeSwipe } from './hid-input'
 
 const slop = 5
 const scrollStep = 24
@@ -117,6 +117,7 @@ export function touchpadInput(
   }
 
   for (const target of [pad, left, right]) {
+    preventNativeSwipe(target, controller.signal)
     target.addEventListener('mousedown', (e) => e.preventDefault(), options)
     target.addEventListener('contextmenu', (e) => e.preventDefault(), options)
     target.addEventListener('pointerdown', down, options)

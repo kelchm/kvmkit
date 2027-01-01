@@ -1,4 +1,4 @@
-import { expect, test as base, type Page } from '@playwright/test'
+import { expect, test as base, type Locator, type Page } from '@playwright/test'
 import { spawn, execFileSync } from 'node:child_process'
 import { randomUUID } from 'node:crypto'
 import { once } from 'node:events'
@@ -108,7 +108,10 @@ async function watchBrowser(page: Page, expectedRejection = false) {
 
 async function openApplianceMedia(page: Page) {
   await page.locator('#systemBtn').click()
-  await page.locator('#drawer').getByRole('button', { name: /^Virtual media/ }).click()
+  await page
+    .locator('#drawer')
+    .getByRole('button', { name: /^Virtual media/ })
+    .click()
 }
 const transport = (page: Page) =>
   page.getByRole('group', { name: 'Transport' }).getByRole('button', { pressed: true })
@@ -630,6 +633,49 @@ test('picture inspection, touchpad and keyboard stay separate on rotation', asyn
   expect(errors).toEqual([])
 })
 
+async function swipeRight(surface: Locator) {
+  const page = surface.page()
+  const bounds = (await surface.boundingBox())!
+  const x = bounds.x + bounds.width / 2 - 30
+  const y = bounds.y + bounds.height / 2
+  const session = await page.context().newCDPSession(page)
+  const swipe = (type: 'touchStart' | 'touchMove' | 'touchEnd', dx: number) =>
+    session.send('Input.dispatchTouchEvent', {
+      type,
+      touchPoints: type === 'touchEnd' ? [] : [{ x: x + dx, y }],
+    })
+  await swipe('touchStart', 0)
+  await swipe('touchMove', 60)
+  await swipe('touchEnd', 60)
+  await session.detach()
+}
+
+test('the first tap after dragging detail or the touchpad opens View or releases control', async ({
+  page,
+  daemon,
+}, info) => {
+  test.skip(info.project.name !== 'phone', 'Touch profile')
+  const errors = await watchBrowser(page)
+  const btn = (name: string) => page.getByRole('button', { name, exact: true })
+  await page.goto(daemon.url)
+  await page.getByLabel('Password').fill(daemon.password)
+  await btn('Sign in').tap()
+  const detail = page.getByLabel('Magnified view')
+  await expect(detail).toBeVisible()
+  await swipeRight(detail)
+  await btn('View').tap()
+  await expect(btn('View')).toHaveAttribute('aria-expanded', 'true')
+  await btn('Close panel').tap()
+  for (const surface of [page.locator('.touchpad'), btn('Left click'), btn('Right click')]) {
+    await btn('Take control').tap()
+    await expect(surface).toBeVisible()
+    await swipeRight(surface)
+    await btn('Release').tap()
+    await expect(btn('Take control')).toBeEnabled()
+  }
+  expect(errors).toEqual([])
+})
+
 test('landscape keeps the full frame controls reachable and pans with the keypad open', async ({
   page,
   daemon,
@@ -670,17 +716,7 @@ test('landscape keeps the full frame controls reachable and pans with the keypad
   await expect(btn('Enter')).toBeInViewport({ ratio: 0.99 })
   const screen = page.locator('#video')
   const before = await screen.boundingBox()
-  const bounds = await stage.boundingBox()
-  const session = await page.context().newCDPSession(page)
-  const swipe = (type: 'touchStart' | 'touchMove' | 'touchEnd', dx: number) =>
-    session.send('Input.dispatchTouchEvent', {
-      type,
-      touchPoints: type === 'touchEnd' ? [] : [{ x: bounds!.x + 100 + dx, y: bounds!.y + 90 }],
-    })
-  await swipe('touchStart', 0)
-  await swipe('touchMove', 60)
-  await swipe('touchEnd', 60)
-  await session.detach()
+  await swipeRight(stage)
   await expect.poll(async () => (await screen.boundingBox())!.x).toBeGreaterThan(before!.x)
   await expect(btn('Hide keys')).toBeVisible()
   await btn('View').tap()

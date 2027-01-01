@@ -1,5 +1,6 @@
 <script lang="ts">
   import { detailCrop, detailInput, detailZoom, maxZoom, minZoom } from '../lib/detail'
+  import { preventNativeSwipe } from '../lib/hid-input'
   import Icon from './Icon.svelte'
 
   let {
@@ -52,6 +53,7 @@
       },
       signal,
     )
+    preventNativeSwipe(canvas, signal)
     detailInput(canvas, { ...actions, pan: (dx, dy) => pan(-dx / zoom, -dy / zoom) }, signal)
 
     const draw = () => {

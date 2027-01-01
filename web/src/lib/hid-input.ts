@@ -1,5 +1,11 @@
 import type { ControlClientMsg } from './types'
 
+// Linux Chromium can suppress the next button click after a fast swipe,
+// even with touch-action: none. Only use on surfaces driven by pointer events.
+export function preventNativeSwipe(surface: HTMLElement, signal: AbortSignal) {
+  surface.addEventListener('touchmove', (e) => e.preventDefault(), { signal, passive: false })
+}
+
 const bits: Record<string, number> = {
   ControlLeft: 1,
   ShiftLeft: 2,
