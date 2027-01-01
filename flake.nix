@@ -2,7 +2,7 @@
   description = "kvmkit — immutable dm-verity A/B IP-KVM OS, Rust KVM daemon, and Svelte 5 console";
 
   inputs = {
-    nixpkgs.url = "github:NixOS/nixpkgs/cdaea047fcab9e534ffff5011e32872ec500665d";
+    nixpkgs.url = "github:NixOS/nixpkgs/41b72d71dcd37218ba49ae26e11612cbf2e44417";
   };
 
   outputs = { self, nixpkgs }:
