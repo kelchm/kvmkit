@@ -18,7 +18,7 @@ ssh-keygen -lf operator.pub
 
 Use your own public key path. The template expects one plain OpenSSH public key on a single line. The image build checks it with `ssh-keygen`. Compare the fingerprint with your SSH client or agent. Keep the corresponding private key on your workstation. Everything in a flake source can enter the Nix store. Keep passwords, private keys, tokens and live device state out of this directory. A key baked into an image remains authorized until you replace the image.
 
-Edit `configuration.nix` to choose a unique hostname. Keep the board ID at `gl-rm1pe` so bundles match its update slots. For optional services, see the [NixOS feature modules](../../../os/modules/features) under `kvmkit.features`, including `acme`, `vpnNetbird` and `metrics`. The appliance owns its nftables rules. Use `kvmkit.appliance.firewall` for site rules, including `extraInputRules`, instead of the disabled standard NixOS firewall.
+Edit `configuration.nix` to choose a unique hostname. Keep the board ID at `gl-rm1pe` so bundles match its update slots. For optional services, see the [NixOS feature modules](../../../os/modules/features) under `kvmkit.features`, including `vpnTailscale`, `vpnNetbird`, `vpnWireguard`, `acme` and `metrics`. The appliance owns its nftables rules. Use `kvmkit.appliance.firewall` for site rules, including `extraInputRules`, instead of the disabled standard NixOS firewall.
 
 For a direct connection to one computer, leave the switch disabled. For a compatible keyboard-controlled switch you can add a block like this inside the module.
 

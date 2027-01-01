@@ -1,6 +1,6 @@
 # Install kvmkit on a GL-RM1PE
 
-This is an **experimental first installation** for the GL.iNet Comet PoE (GL-RM1PE) with the original partition layout. The procedure requires a root shell on stock Linux, local access to the hardware and recovery equipment. It replaces the vendor recovery image and part of the stock root partition before changing the normal boot path.
+This installs a **preview** build of kvmkit on the GL.iNet Comet PoE (GL-RM1PE) with the original partition layout. The procedure requires a root shell on stock Linux, local access to the hardware and recovery equipment. It replaces the vendor recovery image and part of the stock root partition before changing the normal boot path.
 
 **Use a spare unit and arrange local recovery before writing storage.** One GL-RM1PE running stock V1.7.1 release1 completed a first installation. The test did not establish a serial pinout for other units. Restoring a full factory backup and recovering from a real power cut during promotion have not been demonstrated. A normal reboot is a way out of the initial trial only while the original primary and its filesystem are still usable.
 

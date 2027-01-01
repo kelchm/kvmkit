@@ -1,6 +1,6 @@
 # Security architecture
 
-> Status: **Pre-implementation security design (verified across 4 independent reviews + delta re-check).** This document defines the threat model, trust boundaries, authentication, unified principal and HID ownership lifecycle, session transport, secret handling, local control IPC, virtual media isolation, and signed update trust chain for `kvmkit` before implementation. As each mechanism ships, move settled implementation details into `docs/internals/`.
+> Status: **Security design (verified across 4 independent reviews + delta re-check).** This document defines the intended threat model, trust boundaries, authentication, unified principal and HID ownership lifecycle, session transport, secret handling, local control IPC, virtual media isolation, and signed update trust chain for `kvmkit`. Most mechanisms have shipped; `docs/internals/` is authoritative where the two differ, and settled implementation details should move there as work lands.
 
 ## Usage and threat model
 

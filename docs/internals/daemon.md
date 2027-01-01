@@ -63,3 +63,4 @@ The panel shows a dash for unavailable identifiers. Older daemons supply only th
 - If capture or encoding fails after consuming a keyframe request, the viewer may need to request another keyframe or wait for the next GOP.
 - Linux hardware HDMI audio (`capture::alsa`) currently reports `has_audio() == false` until ALSA PCM→Opus encoding is wired and tested on target hardware (mock mode streams silent Opus DTX frames over WebRTC).
 - `h264_mock` and `SoftwareIpcmEncoder` emit `I_PCM` macroblocks for deterministic zero-dependency decoding; frame size scales linearly with resolution and hardware appliances use `--features rkmpp`.
+- WebRTC playback has no recorded hardware test yet; browser tests exercise it in mock mode.

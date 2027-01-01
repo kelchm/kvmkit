@@ -4,6 +4,8 @@ Open the appliance’s HTTPS address in a browser. For initial access, follow [t
 
 ## Connect the target
 
+On the GL-RM1PE, wire the board as follows:
+
 | From | To |
 | --- | --- |
 | Target’s HDMI output | GL-RM1PE **HD IN** |

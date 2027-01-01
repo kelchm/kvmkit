@@ -1,6 +1,6 @@
 # <img src="web/console.svg" width="30" height="30" alt=""> kvmkit
 
-Control a computer from a browser through HDMI and USB, even when its operating system is offline. kvmkit replaces the firmware on a **GL.iNet Comet PoE (GL-RM1PE)** with an immutable Linux appliance. The connected computer needs no agent.
+Most IP-KVM devices ship with opaque firmware, mutable vendor images, or cloud portals you don't control. `kvmkit` is a clean-room, MIT-licensed alternative: an immutable NixOS appliance, Rust daemon, and browser console you build and own end to end.
 
 [Try the demo](#try-the-mock-demo) · [Use the console](docs/guide/how-to/use-the-console.md) · [Build an image](docs/guide/how-to/build-gl-rm1pe.md) · [Architecture](ARCHITECTURE.md)
 
@@ -8,9 +8,20 @@ Control a computer from a browser through HDMI and USB, even when its operating 
 
 *The desktop and phone consoles with a simulated video feed. The local demo uses a moving test pattern.*
 
-On a desktop, click the picture to take control and press **Shift+Escape** to release. On a phone, drag the magnified view to inspect small text, open **Send keys** for navigation and shortcuts, or choose **Take control** for a touchpad.
+## Why kvmkit
 
-> **Source preview** · The GL-RM1PE is the only [preview target](docs/design/board-releases.md#qualification-and-publication). Installation requires a spare unit, off-board eMMC backups and verified hardware recovery. Try the demo first.
+- **You own the OS and updates.** Images build declaratively from your own Nix flake onto an integrity-checked, read-only root filesystem (EROFS + `dm-verity`) over an ephemeral `/`, with A/B updates via `rugix-ctrl` and operator-confirmed promotion. No opaque vendor OTAs, no mutable rootfs drift, and an unconfirmed update leaves the previous primary boot image in place so a reboot (or independent power cycle if the trial is unreachable) returns to it.
+- **You own the network and remote access.** `kvmkit` has no vendor portal, telemetry, or built-in relay. `kvmkitd` runs unprivileged behind fail-closed `nftables` with no outbound network access, supports Argon2id password sign-in, optional TOTP, and scoped Bearer tokens, and keeps the USB gadget keyboard-and-mouse only until you attach a read-only image. Tailscale, NetBird, WireGuard, and ACME TLS compose as opt-in NixOS modules separate from the KVM daemon, alongside an opt-in Prometheus `/metrics` listener in `kvmkitd`.
+- **Clean-room, auditable stack.** A single Rust daemon binary (`kvmkitd`) embeds the desktop-and-mobile Svelte 5 console (Direct WebCodecs over WebSocket and single-port WebRTC), paired with the `kvmkitctl` CLI—all MIT-licensed. Web and CLI share one serialized HID coordinator so disconnects do not leave stuck keys, and for external hotkey switches without port readback, `kvmkit` reports observed video transitions rather than pretending active-port state is known.
+- **Not locked to one device.** SoC kernels and board boot adapters stay isolated under `platforms/` and `boards/`, hardware I/O sits behind traits in `daemon/`, and site-specific keys, switch ports, and modules live in your downstream flake.
+
+## Status and supported hardware
+
+`kvmkit` is an early [source preview](docs/design/board-releases.md#qualification-and-publication), in active homelab use on the **GL.iNet Comet PoE (GL-RM1PE)**. Hardware tests on one unit (and one eight-port hotkey switch) cover first installation, [a site-built A/B update](docs/internals/os-and-updates.md#known-limits) (returning to the previous image on a normal reboot before confirmation, and promoting after explicit approval), [640×480, 1080p, and 1440p video](docs/internals/daemon.md#known-limits) over Direct WebCodecs (about 60 fps at 1080p; 1440p60 capture delivers fewer than 60 fps) and PNG snapshots, keyboard and mouse HID, read-only ISO attach and detach, and [multi-port hotkey switching](docs/internals/hid-and-switch.md#known-limits) without modifying stock U-Boot or the partition layout.
+
+**Current limits.** Hardware HDMI audio is unavailable. WebRTC playback, factory backup restore, power loss during writes, hardware watchdog reset, firmware setup screens, and signed bundle installation remain unverified on hardware (root corruption and degraded persistence are tested in QEMU). Installation is source-built and requires a spare unit, off-board eMMC backups, and verified hardware recovery.
+
+**More hardware welcome.** The GL-RM1PE is the only target supported today—other GL.iNet models, Raspberry Pi boards, and other single-board computers are not supported yet—but it is not the only intended board. SoC kernels and board support live under `platforms/` and `boards/`, and the daemon reaches capture, encoding, and HID through traits, so additional 64-bit IP-KVM devices and SBCs can be added without forking shared code. Contributions for new targets are welcome. See [Add a board](CONTRIBUTING.md#add-a-board) and the [board release policy](docs/design/board-releases.md).
 
 ## Try the mock demo
 
@@ -24,16 +35,6 @@ KVMKIT_MOCK_PASSWORD=local-demo nix run .#kvmkit-daemon -- \
 ```
 
 Open [the local console](http://127.0.0.1:8080/) in Chromium and sign in with `local-demo`. See the [demo guide](docs/guide/getting-started/demo.md) to build from source with Rust 1.89+, Node.js, and `pnpm`, or to run from GitHub with Nix.
-
-## What works on the GL-RM1PE
-
-Hardware results below come from one unit. Other GL.iNet models, Raspberry Pi boards and other single-board computers are unsupported.
-
-- **Installation and updates.** One GL-RM1PE completed first installation and a [site-built A/B update](docs/internals/os-and-updates.md#known-limits). Before confirmation, a normal reboot returned to the previous image. After confirmation, a normal reboot selected the new image. Stock U-Boot and the partition layout stayed intact.
-- **Video.** [Hardware tests](docs/internals/daemon.md#known-limits) covered 640×480, 1080p, and 1440p. A Direct client (WebCodecs over WebSocket) decoded about 59.8 fps at 1080p60. Capture at 1440p60 delivered fewer than 60 fps. WebRTC uses one UDP port (3478 by default) with no external relays. PNG snapshots work on demand.
-- **USB input and media.** Keyboard, absolute and relative mouse, and read-only ISO attach and detach passed against a Linux target (read-only `.img` files are also accepted, without a recorded hardware attach). USB stays keyboard-and-mouse only until an image is attached.
-- **Hotkey switches.** Tests requested all eight ports on [one switch](docs/internals/hid-and-switch.md#known-limits) and captured video after each request. The console shows the last requested port and any observed HDMI transition. The switch cannot report which computer is selected. Verify the picture before typing.
-- **Missing or unverified.** Hardware HDMI audio is unavailable. Factory backup restore, power loss during writes, hardware watchdog reset, firmware setup screens, and signed bundle installation remain unverified on hardware. Root corruption and degraded persistence have been tested in a VM.
 
 ## Build, install, and operate
 
