@@ -284,9 +284,14 @@
     coarse.addEventListener('change', updateTouch)
     control = new ControlClient(stage, {
       status: (next) => {
-        if (next.switch.pending_port !== null && status.switch.pending_port === null) {
-          control.release()
+        if (
+          next.switch.last_requested_port !== sw.last_requested_port ||
+          next.switch.evidence !== sw.evidence
+        ) {
           dismissed = false
+        }
+        if (next.switch.pending_port !== null && sw.pending_port === null) {
+          control.release()
           detail = { x: 0.5, y: 0.5, zoom: 2 }
           if (panel === 'keys' || panel === 'ports') close(false)
         }
@@ -299,7 +304,11 @@
       },
       capture: (value) => (captured = value),
       pending: (value) => (pending = value),
-      online: (value) => (online = value),
+      online: (value) => {
+        online = value
+        // A reconnect can miss an entire request, even one with the same outcome.
+        if (value) dismissed = false
+      },
       error: (message) => (error = message),
       expired: signedOut,
     })

@@ -154,9 +154,10 @@ it('keeps physical mouse clicks available with a touch layout', () => {
   expect(sent).toEqual([{ type: 'acquire_capture' }])
 })
 
-it('allows only local touch gestures behind the keypad', () => {
+it.each([false, true])('keeps touch gestures local behind the keypad (blocked: %s)', (blocked) => {
   const { pointer, sent, state } = setup()
   state.panelOpen = true
+  state.blocked = blocked
   pointer('pointerdown')
   pointer('pointerup')
   pointer('pointerdown', { pointerType: 'touch' })

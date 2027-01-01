@@ -721,6 +721,13 @@ test('mouse control follows the input device and switch warnings survive hidden 
       JSON.stringify({ switch: 'hidden', status: 'hidden' }),
     ),
   )
+  let disconnect: () => void
+  await page.routeWebSocket('**/api/ws/control', (socket) => {
+    socket.connectToServer()
+    disconnect = () => {
+      void socket.close()
+    }
+  })
   const mouse: number[] = []
   page.on('websocket', (ws) => {
     if (ws.url().endsWith('/api/ws/control'))
@@ -747,6 +754,9 @@ test('mouse control follows the input device and switch warnings survive hidden 
     await expect(page.locator('.alerts')).toContainText('Requested port 1 · No transition observed')
     await page.getByRole('button', { name: 'Dismiss switch warning' }).click()
     await expect(page.locator('.alerts')).toBeEmpty()
+    // An identical request could have been made while disconnected.
+    disconnect!()
+    await expect(page.locator('.alerts')).toContainText('Requested port 1 · No transition observed')
   }
   await page.setViewportSize({ width: 680, height: 800 })
   await expect(page.getByLabel('Magnified view')).toBeVisible()

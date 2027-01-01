@@ -31,9 +31,8 @@ export function stageInput(stage: HTMLElement, state: () => StageState) {
   let drag: { id: number; grant: number; relative: boolean } | undefined
 
   function picture(s: StageState, pointerType = 'mouse') {
-    // A phone panel shares the screen with video. Keep local gestures
-    // available while the keypad is open, without enabling mouse capture.
-    if (!s.playable || s.blocked || (s.panelOpen && pointerType === 'mouse')) return
+    // Touch only moves the local picture, even while a job owns the keyboard.
+    if (!s.playable || (pointerType === 'mouse' && (s.blocked || s.panelOpen))) return
     const video = stage.querySelector<HTMLCanvasElement | HTMLVideoElement>('#video')
     const rect = video?.getBoundingClientRect()
     if (video && rect?.width && rect.height) return { video, rect }
