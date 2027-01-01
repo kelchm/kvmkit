@@ -99,7 +99,7 @@ impl Board {
     }
 
     fn approve(&self, bytes: &[u8]) {
-        let digest = format!("{:x}", Sha256::digest(bytes));
+        let digest = hex::encode(Sha256::digest(bytes));
         self.ok(&["promote", "--expected-fit-sha256", &digest]);
     }
 
@@ -399,7 +399,7 @@ fn diagnostic_accepts_absolute_and_relative_data_and_raw_or_zstd_newc() {
         let value: Value = serde_json::from_str(&b.ok(&["verify-fit", "image"])).unwrap();
         assert_eq!(
             value,
-            json!({"header_size":2048,"total_bytes":bytes.len(),"fit_sha256":format!("{:x}",Sha256::digest(&bytes)),"images":["fdt","kernel","ramdisk","resource"],"verity_roothash":A,"boot_fingerprint":fingerprint(b"kernel",A),"dtb_matches_resource":true})
+            json!({"header_size":2048,"total_bytes":bytes.len(),"fit_sha256":hex::encode(Sha256::digest(&bytes)),"images":["fdt","kernel","ramdisk","resource"],"verity_roothash":A,"boot_fingerprint":fingerprint(b"kernel",A),"dtb_matches_resource":true})
         );
     }
 }
@@ -506,7 +506,7 @@ fn failed_primary_write_leaves_recovery_armed_until_reconciliation() {
     let mut f = Fixture::new(B);
     f.resource.resize(64 * 1024, 0);
     let trial = f.build();
-    let digest = format!("{:x}", Sha256::digest(&trial));
+    let digest = hex::encode(Sha256::digest(&trial));
     for initial in [false, true] {
         let b = Board::new();
         b.trial();
@@ -625,7 +625,7 @@ fn first_install_requires_explicit_promotion_of_the_running_trial() {
     let b = Board::new();
     b.write("boot", "stock");
     b.write("recovery", fit(A));
-    let digest = format!("{:x}", Sha256::digest(fit(A)));
+    let digest = hex::encode(Sha256::digest(fit(A)));
     assert_eq!(b.ok(&["get_default"]), "{\"group\":\"b\"}\n");
     b.ok(&["reconcile"]);
     b.fails(&["commit", "a"], "install-gl-rm1pe.sh --promote-boot");
@@ -688,7 +688,7 @@ fn stock_boot_stays_protected_after_a_temporary_request() {
     assert_eq!(b.state()["try_next"], Value::Null);
     b.write("active-slot", "A");
     b.fails(&["commit", "a"], "invalid managed primary");
-    let digest = format!("{:x}", Sha256::digest(fit(A)));
+    let digest = hex::encode(Sha256::digest(fit(A)));
     b.fails(
         &["promote", "--expected-fit-sha256", &digest],
         "invalid managed primary",
@@ -909,7 +909,7 @@ fn staging_writes_only_the_selected_half_and_verified_fit_extent() {
     let b = Board::new();
     let (image, hash) = trial_pair();
     let candidate = fit(&hash);
-    let digest = format!("{:x}", Sha256::digest(&candidate));
+    let digest = hex::encode(Sha256::digest(&candidate));
     b.write("candidate", [&candidate[..], &[0xcc; 512]].concat());
     b.write("recovery", vec![0xdd; candidate.len() + 512]);
     b.write("rootfs.img", &image);
@@ -955,7 +955,10 @@ fn installer_checks_targets_backups_and_running_trial() {
         "uboot", "misc", "boot", "recovery", "factory", "rootfs", "gpt",
     ] {
         b.write(&format!("backup/{name}.img"), name);
-        manifest.push_str(&format!("{:x}  {name}.img\n", Sha256::digest(name)));
+        manifest.push_str(&format!(
+            "{}  {name}.img\n",
+            hex::encode(Sha256::digest(name))
+        ));
     }
     b.write("manifest", &manifest);
     let run = |args: &[&str], error: Option<&str>| {

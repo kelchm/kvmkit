@@ -20,7 +20,6 @@ use std::sync::{
 };
 
 use anyhow::{Context, Result, bail};
-use argon2::password_hash::SaltString;
 use argon2::{Algorithm, Argon2, Params, PasswordHasher, Version};
 use base64::Engine;
 use clap::{Subcommand, ValueEnum};
@@ -30,8 +29,7 @@ use kvmkit_core::auth_schema::{
 };
 use kvmkit_core::ipc_protocol::IpcRequest;
 use kvmkit_core::protocol::AuthScope;
-use rand::RngCore;
-use rand::rngs::OsRng;
+use rand::{TryRng, rngs::SysRng};
 use sha2::{Digest, Sha256};
 use time::OffsetDateTime;
 use time::format_description::well_known::Rfc3339;
@@ -266,15 +264,20 @@ fn report_notify(socket_path: &Path, outcome: NotifyOutcome) {
     }
 }
 
+fn random_bytes<const N: usize>() -> Result<Zeroizing<[u8; N]>> {
+    let mut bytes = Zeroizing::new([0; N]);
+    SysRng
+        .try_fill_bytes(&mut *bytes)
+        .context("OS randomness unavailable")?;
+    Ok(bytes)
+}
+
 /// Hash a password using Argon2id (`m=65536, t=3, p=1`, 16-byte CSPRNG salt, 32-byte key).
 pub fn hash_password_argon2id(password: &str) -> Result<String> {
     if password.is_empty() {
         bail!("password must not be empty");
     }
-    let mut salt_bytes = [0u8; 16];
-    OsRng.fill_bytes(&mut salt_bytes);
-    let salt = SaltString::encode_b64(&salt_bytes)
-        .map_err(|err| anyhow::anyhow!("failed to encode Argon2 salt: {err}"))?;
+    let salt = random_bytes::<16>()?;
     let params = Params::new(
         ARGON2_MEMORY_KIB,
         ARGON2_TIME_COST,
@@ -284,7 +287,7 @@ pub fn hash_password_argon2id(password: &str) -> Result<String> {
     .map_err(|err| anyhow::anyhow!("invalid Argon2id parameters: {err}"))?;
     let argon2 = Argon2::new(Algorithm::Argon2id, Version::V0x13, params);
     let hash = argon2
-        .hash_password(password.as_bytes(), &salt)
+        .hash_password_with_salt(password.as_bytes(), &*salt)
         .map_err(|err| anyhow::anyhow!("failed to hash password with Argon2id: {err}"))?;
     Ok(hash.to_string())
 }
@@ -313,8 +316,7 @@ pub fn init_totp_in_file(
         bail!("TOTP account must not be empty");
     }
 
-    let mut raw_secret = Zeroizing::new([0u8; 20]);
-    OsRng.fill_bytes(raw_secret.as_mut());
+    let raw_secret = random_bytes::<20>()?;
     let base32_secret = Zeroizing::new(encode_rfc4648_base32_nopad(raw_secret.as_ref()));
 
     let _lock = AuthFileLock::acquire(auth_file)?;
@@ -368,16 +370,13 @@ pub fn create_token_in_file(
     auth.version = 1;
 
     let id = loop {
-        let mut id_bytes = [0u8; 8];
-        OsRng.fill_bytes(&mut id_bytes);
-        let candidate = hex::encode(id_bytes);
+        let candidate = hex::encode(random_bytes::<8>()?);
         if !auth.tokens.iter().any(|t| t.id == candidate) {
             break candidate;
         }
     };
 
-    let mut secret_bytes = Zeroizing::new([0u8; 32]);
-    OsRng.fill_bytes(secret_bytes.as_mut());
+    let secret_bytes = random_bytes::<32>()?;
     let secret = Zeroizing::new(
         base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(secret_bytes.as_ref()),
     );
@@ -572,8 +571,7 @@ pub fn write_auth_file_atomic(auth_file: &Path, auth: &AuthFile) -> Result<()> {
         Zeroizing::new(serde_json::to_vec_pretty(auth).context("failed to serialize auth.json")?);
     payload.push(b'\n');
 
-    let mut suffix = [0u8; 8];
-    OsRng.fill_bytes(&mut suffix);
+    let suffix = random_bytes::<8>()?;
     let file_name = auth_file
         .file_name()
         .and_then(|n| n.to_str())
@@ -947,7 +945,7 @@ fn format_optional_unix(ts: Option<i64>) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use argon2::{PasswordHash, PasswordVerifier};
+    use argon2::{PasswordVerifier, password_hash::phc::PasswordHash};
     use std::os::unix::fs::PermissionsExt;
 
     #[test]
@@ -980,6 +978,9 @@ mod tests {
         assert!(hash_str.starts_with("$argon2id$v=19$m=65536,t=3,p=1$"));
 
         let parsed = PasswordHash::new(hash_str).expect("valid PHC string");
+        // kvmkitd accepts only these lengths.
+        assert_eq!(parsed.salt.expect("salt").len(), 16);
+        assert_eq!(parsed.hash.expect("digest").len(), ARGON2_OUTPUT_LEN);
         Argon2::default()
             .verify_password(b"correct horse battery staple", &parsed)
             .expect("password must verify");

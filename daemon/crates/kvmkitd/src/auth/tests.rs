@@ -108,7 +108,9 @@ fn password_phc_pins_every_parameter_and_randomizes_salt() {
     let phc = AuthManager::hash_password("example").unwrap();
     assert!(phc.starts_with("$argon2id$v=19$m=65536,t=3,p=1$"));
     assert_ne!(phc, hash_password("example").unwrap());
-    assert!(crypto::Password::parse(&phc).is_some());
+    let parsed = crypto::Password::parse(&phc).unwrap();
+    assert!(parsed.verify("example").unwrap());
+    assert!(!parsed.verify("wrong").unwrap());
     for (old, new) in [
         ("argon2id", "argon2i"),
         ("v=19", "v=16"),
