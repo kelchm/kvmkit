@@ -5,7 +5,6 @@ interface StageState {
   control: ControlClient
   captured: boolean
   blocked: boolean
-  mobile: boolean
   inspecting: boolean
   playable: boolean
   relative: boolean
@@ -31,7 +30,7 @@ export function stageInput(stage: HTMLElement, state: () => StageState) {
   let drag: { id: number; grant: number; relative: boolean } | undefined
 
   function picture(s: StageState) {
-    if (!s.playable || s.blocked || s.inspecting) return
+    if (!s.playable || s.blocked) return
     const video = stage.querySelector<HTMLCanvasElement | HTMLVideoElement>('#video')
     const rect = video?.getBoundingClientRect()
     if (video && rect?.width && rect.height) return { video, rect }
@@ -52,11 +51,11 @@ export function stageInput(stage: HTMLElement, state: () => StageState) {
     'pointerdown',
     (e) => {
       const s = state()
-      if (s.inspecting) return
+      if (s.inspecting && e.pointerType !== 'mouse') return
       e.preventDefault()
       const image = picture(s)
       if (!image || !inside(e, image.rect)) return
-      const mouse = e.pointerType === 'mouse' && !s.mobile
+      const mouse = e.pointerType === 'mouse'
       if (mouse && s.captured) {
         const grant = s.control.grant
         if (grant === undefined) return
@@ -88,7 +87,7 @@ export function stageInput(stage: HTMLElement, state: () => StageState) {
     const image = picture(s)
     const up = e.type === 'pointerup'
     if (drag?.id === e.pointerId) {
-      if (!image || !s.captured || s.mobile || drag.grant !== s.control.grant) return cancelDrag()
+      if (!image || !s.captured || drag.grant !== s.control.grant) return cancelDrag()
       // Pointer capture keeps the matching release routed here outside the picture.
       s.control.pointer(mouseMessage(e, image.rect, drag.relative))
       if (up || !e.buttons) drag = undefined
@@ -97,7 +96,7 @@ export function stageInput(stage: HTMLElement, state: () => StageState) {
     const previous = local.get(e.pointerId)
     if (!previous) {
       // Never import a press that began in the margin or under an earlier grant.
-      if (up || e.pointerType !== 'mouse' || e.buttons || !image || !s.captured || s.mobile) return
+      if (up || e.pointerType !== 'mouse' || e.buttons || !image || !s.captured) return
       if (inside(e, image.rect)) s.control.pointer(mouseMessage(e, image.rect, s.relative))
       return
     }
@@ -105,7 +104,7 @@ export function stageInput(stage: HTMLElement, state: () => StageState) {
       local.delete(e.pointerId)
       const start = click
       click = undefined
-      if (!image || !start || s.mobile || s.captured || e.button !== 0) return
+      if (!image || !start || s.captured || e.button !== 0) return
       if (
         distance(start, e) <= 4 &&
         inside(e, image.rect) &&
@@ -117,6 +116,7 @@ export function stageInput(stage: HTMLElement, state: () => StageState) {
     if (click && distance(click, e) <= 4) return
     click = undefined
     local.set(e.pointerId, e)
+    if (s.inspecting) return
     if (local.size === 2) {
       const [a, b] = local.values()
       s.zoomTo(Math.max(10, Math.min(400, Math.round(pinchScale * distance(a, b)))))
@@ -137,7 +137,7 @@ export function stageInput(stage: HTMLElement, state: () => StageState) {
     'wheel',
     (e) => {
       const s = state()
-      if (!s.captured || s.mobile || (e.buttons && !drag)) return
+      if (!s.captured || (e.buttons && !drag)) return
       if (drag && drag.grant !== s.control.grant) return
       const image = picture(s)
       if (!image || !inside(e, image.rect)) return

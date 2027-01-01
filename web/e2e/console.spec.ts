@@ -407,7 +407,7 @@ test('embedded console', async ({ page, daemon }, info) => {
       }),
   )
   await expect(button('Take control')).toBeVisible()
-  await expect(page.getByText('Control taken over')).toBeVisible()
+  await expect(page.getByText('Control ended elsewhere')).toBeVisible()
   await click('Dismiss')
   await click('Send keys')
   await page.screenshot({ path: info.outputPath('keys.png') })
@@ -554,6 +554,7 @@ test('picture inspection, touchpad and keyboard stay separate on rotation', asyn
   await btn('Magnify more').tap()
   await expect(page.locator('output')).toHaveText('2.5×')
   await detail.tap()
+  const crop = await page.locator('.spot').boundingBox()
   await expect(stage).toHaveAttribute('aria-pressed', 'false')
   expect(sent.filter((m) => m.type !== 'ping')).toEqual([])
   const initial = await stage.boundingBox()
@@ -561,6 +562,8 @@ test('picture inspection, touchpad and keyboard stay separate on rotation', asyn
   expect(await stage.boundingBox()).toEqual(initial)
   await btn('Shift').tap()
   await btn('Hide keys').tap()
+  await expect(page.locator('output')).toHaveText('2.5×')
+  await expect.poll(() => page.locator('.spot').boundingBox()).toEqual(crop)
   await btn('Send keys').tap()
   await btn('Enter').tap()
   await expect
@@ -583,6 +586,8 @@ test('picture inspection, touchpad and keyboard stay separate on rotation', asyn
   expect(streams).toBe(1)
   await btn('Take control').tap()
   await expect(pad).toBeVisible()
+  await page.locator('.pad-top').tap()
+  await page.locator('footer').tap()
   await stage.tap()
   await expect(btn('Release')).toBeVisible()
   expect(sent.filter((m) => m.type.startsWith('mouse'))).toEqual([])
@@ -599,4 +604,118 @@ test('picture inspection, touchpad and keyboard stay separate on rotation', asyn
   await btn('Close panel').tap()
   await painted()
   expect(errors).toEqual([])
+})
+
+test('video loss pauses pointing but preserves boot keys until explicit release', async ({
+  page,
+  daemon,
+}) => {
+  const errors = await watchBrowser(page)
+  let silent = false
+  let disconnect: () => void = () => {
+    throw new Error('No video socket')
+  }
+  const keys: string[] = []
+  const mouse: number[] = []
+  page.on('websocket', (ws) => {
+    if (ws.url().endsWith('/api/ws/control'))
+      ws.on('framesent', (frame) => {
+        const m = JSON.parse(frame.payload.toString())
+        if (m.type === 'key' && m.down) keys.push(m.code)
+        if (m.type === 'mouse_abs') mouse.push(m.buttons)
+      })
+  })
+  await page.routeWebSocket('**/api/ws/video', (socket) => {
+    const source = socket.connectToServer()
+    disconnect = () => {
+      socket.close()
+    }
+    source.onMessage((data) => {
+      if (!silent) socket.send(data)
+    })
+  })
+  await page.goto(daemon.url)
+  await page.getByLabel('Password').fill(daemon.password)
+  await page.getByRole('button', { name: 'Sign in' }).click()
+  const stage = page.locator('#stage')
+  const capture = page.locator('#capture')
+  const live = page.locator('footer .live')
+  await expect(live).toHaveText('Live')
+  await capture.click()
+  await expect(capture).toHaveText('Release')
+  const signal = async (present: boolean) => {
+    const response = await page.request.post(daemon.url + '/api/display/simulate-signal', {
+      headers: { Origin: daemon.url, 'X-KVMKit-Request': '1' },
+      data: { present },
+    })
+    expect(response.ok()).toBe(true)
+  }
+  await signal(false)
+  await expect(live).toHaveText('No signal')
+  await page.keyboard.press('F2')
+  await signal(true)
+  await expect(live).toHaveText('Live')
+  silent = true
+  disconnect()
+  await expect(page.locator('#blank')).toBeVisible()
+  await page.keyboard.press('Delete')
+  await expect.poll(() => keys).toEqual(['F2', 'Delete'])
+  await expect(capture).toHaveText('Release')
+  silent = false
+  await expect(live).toHaveText('Live')
+  silent = true
+  await expect(live).toHaveText('Waiting')
+  await expect(page.locator('#blank')).toBeVisible()
+  await stage.click()
+  await page.keyboard.press('F2')
+  await expect.poll(() => keys).toEqual(['F2', 'Delete', 'F2'])
+  expect(mouse.filter(Boolean)).toEqual([])
+  await page.keyboard.press('Shift+Escape')
+  await expect(capture).toBeDisabled()
+  silent = false
+  await expect(capture).toBeEnabled()
+  expect(errors).toEqual([])
+})
+
+test('mouse control follows the input device and switch warnings survive hidden bars', async ({
+  page,
+  daemon,
+}) => {
+  await page.addInitScript(() =>
+    localStorage.setItem(
+      'kvmkit.layout.v1',
+      JSON.stringify({ switch: 'hidden', status: 'hidden' }),
+    ),
+  )
+  const mouse: number[] = []
+  page.on('websocket', (ws) => {
+    if (ws.url().endsWith('/api/ws/control'))
+      ws.on('framesent', (f) => {
+        const m = JSON.parse(f.payload.toString())
+        if (m.type === 'mouse_abs') mouse.push(m.buttons)
+      })
+  })
+  await page.goto(daemon.url)
+  await page.getByLabel('Password').fill(daemon.password)
+  await page.getByRole('button', { name: 'Sign in' }).click()
+  const capture = page.locator('#capture')
+  const picture = page.locator('#video')
+  await expect(capture).toBeEnabled()
+  const original = await picture.boundingBox()
+  await capture.click()
+  await expect(capture).toHaveText('Release')
+  expect(await picture.boundingBox()).toEqual(original)
+  await capture.click()
+  if (!(await page.locator('#picker').count())) {
+    await page.locator('#more').click()
+    await page.getByRole('button', { name: 'Choose port' }).click()
+    await page.locator('#drawer .port').first().click()
+    await expect(page.locator('.alerts')).toContainText('Requested port 1 · No transition observed')
+  }
+  await page.setViewportSize({ width: 680, height: 800 })
+  await expect(page.getByLabel('Magnified view')).toBeVisible()
+  await page.locator('#stage').click()
+  await expect(capture).toHaveText('Release')
+  await page.locator('#stage').click()
+  await expect.poll(() => mouse.slice(-2)).toEqual([1, 0])
 })

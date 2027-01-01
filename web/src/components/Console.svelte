@@ -88,6 +88,9 @@
   let blocked = $derived(!online || !!job || requesting || result.busy)
   let signal = $derived(status.video.signal)
   const playable = $derived(signal && ready && !videoError)
+  const live = $derived(playable && online && stats.fps > 0)
+  // Session-local inspection survives a keypad round trip, never a port change.
+  let detail = $state.raw({ x: 0.5, y: 0.5, zoom: 2 })
   const inspecting = $derived(
     mobile &&
       layout.detail &&
@@ -264,7 +267,6 @@
   $effect(() => {
     void mobile
     void landscape
-    void playable
     untrack(() => {
       if (mobile) focused = false
       if (panel === 'scale' && mobile) close(false)
@@ -279,6 +281,7 @@
       status: (next) => {
         if (next.switch.pending_port !== null && status.switch.pending_port === null) {
           control.release()
+          detail = { x: 0.5, y: 0.5, zoom: 2 }
           if (panel === 'keys' || panel === 'ports') close(false)
         }
         status = next
@@ -294,29 +297,32 @@
       error: (message) => (error = message),
       expired: signedOut,
     })
-    const stop = stageInput(stage, () => ({
-      control,
-      captured,
-      blocked: blocked || (!!panel && !mobile),
-      mobile,
-      inspecting,
-      playable,
-      relative,
-      zoom,
-      zoomTo: (value) => {
-        zoom = value
-        if (value === 'Fit') scale(value)
-      },
-      pan: (x, y) => {
-        pan = {
-          x: rect.left + (rect.width - width) / 2 + x,
-          y: rect.top + (rect.height - height) / 2 + y,
-        }
-      },
-    }))
+    // Losing video stops pointer gestures, including a held drag. An idle
+    // keyboard grant must survive HDMI renegotiation during POST.
+    $effect(() => {
+      if (!playable) return
+      return stageInput(stage, () => ({
+        control,
+        captured,
+        blocked: blocked || !!panel,
+        inspecting,
+        playable,
+        relative,
+        zoom,
+        zoomTo: (value) => {
+          zoom = value
+          if (value === 'Fit') scale(value)
+        },
+        pan: (x, y) => {
+          pan = {
+            x: rect.left + (rect.width - width) / 2 + x,
+            y: rect.top + (rect.height - height) / 2 + y,
+          }
+        },
+      }))
+    })
     return () => {
       coarse.removeEventListener('change', updateTouch)
-      stop()
       control.close()
       uploadController?.abort()
     }
@@ -324,7 +330,18 @@
 </script>
 
 <svelte:head><title>{appName} · kvmkit</title></svelte:head>
-<svelte:window onkeydown={hotkey} />
+<svelte:window
+  onkeydown={hotkey}
+  onmousedown={(e) => {
+    // Tapping passive chrome must not blur the keyboard sink.
+    if (
+      captured &&
+      e.target instanceof Element &&
+      (!e.target.closest('button,input,select,textarea,a') || stage.contains(e.target))
+    )
+      e.preventDefault()
+  }}
+/>
 <svelte:document onfullscreenchange={() => (full = !!document.fullscreenElement)} />
 {#snippet more()}<Icon name="down" size={14} />{/snippet}
 {#snippet actions()}
@@ -388,6 +405,7 @@
     landscape,
     compact,
     focused,
+    overlayStatus: !mobile && layout.status === 'hidden',
     quick,
     small: hostWidth < 360 || hostHeight < 770,
     split: mobile && hostWidth < 510 && hostHeight < 440 && hostWidth >= 375,
@@ -518,6 +536,9 @@
         onclick={() => close()}
       ></button>{/if}
     <div class="alerts" role="status">
+      {#if result.warning && port != null && (!showPorts || focused || (compact && hideStatus))}
+        <div>Requested port {port} · {result.label}</div>
+      {/if}
       {#if !online}<div>Control disconnected · Reconnecting…</div>{/if}
       {#if videoError}
         <div>
@@ -561,8 +582,8 @@
 
   {#if !hideStatus}
     <footer>
-      <span class={{ live: true, lost: !playable }}>
-        <i></i>{!signal ? 'No signal' : playable ? 'Live' : 'Waiting'}
+      <span class={{ live: true, lost: !live }}>
+        <i></i>{!signal ? 'No signal' : live ? 'Live' : 'Waiting'}
       </span>
       {#if signal}<span class="resolution">{status.video.width} × {status.video.height}</span>{/if}
       {#if !mobile && layout.status === 'standard'}
@@ -647,7 +668,7 @@
           }}
         />
       {:else if panel === 'ports'}
-        <Ports {caps} {sw} {blocked} {request} />
+        <Ports {caps} {sw} {result} {blocked} {request} />
       {:else if panel === 'device'}
         <div class="scroller">
           <div class="section">
@@ -733,9 +754,9 @@
     </aside>
   {:else if mobile}
     {#if inspecting}
-      <Detail {stage} />
+      <Detail {stage} {detail} />
     {:else if captured}
-      <Touchpad {control} {blocked} />
+      <Touchpad {control} blocked={blocked || !playable} />
     {:else if !signal || pending || !playable || result.busy}
       <div class="empty">
         {#if result.warning && showPorts}
@@ -1158,6 +1179,7 @@
     width: 33%;
   }
   .focused header,
+  .overlayStatus footer,
   .focused footer {
     position: absolute;
     z-index: 3;
@@ -1171,8 +1193,13 @@
   .focused header {
     top: 6px;
   }
+  .overlayStatus footer,
   .focused footer {
     bottom: 6px;
+    pointer-events: none;
+  }
+  .overlayStatus footer {
+    grid-area: screen;
   }
   .focused .actions {
     padding-left: 0;

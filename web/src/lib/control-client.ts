@@ -128,7 +128,7 @@ export class ControlClient {
   }
   private superseded() {
     this.clear()
-    this.events.error('Control taken over')
+    this.events.error('Control ended elsewhere')
   }
   // A gesture may only continue under the grant it started with.
   get grant() {

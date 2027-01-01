@@ -22,9 +22,13 @@ With a KVM switch, use its shared HDMI output and keyboard or hotkey socket in p
 
 The appliance emulates a keyboard and two pointing devices over USB. Closing the console releases held keys and buttons. A pending release after a USB interruption is retried when control is requested again.
 
-### Use a phone
+If the target restarts, an existing keyboard capture stays active through HDMI renegotiation and video reconnection. You can still press a boot key when the picture goes blank. Pointer input and new capture requests wait for video. An interrupted mouse drag releases control. A port change, loss of focus or a control connection drop also ends capture.
 
-1. **Inspect.** Tap a point in the picture or drag the detail view to read small text. Pinch or use the magnification buttons. These gestures stay local. Choose **View** → **Full frame** to use the entire viewing area instead. Use **Fit** with **Detail** to restore the magnifier.
+### Use a phone or small window
+
+Small windows use the phone layout. A physical mouse can still take control by clicking the picture. Picture touches stay local.
+
+1. **Inspect.** Tap a point in the picture or drag the detail view to read small text. Pinch or use the magnification buttons. These gestures stay local. Choose **View** → **Full frame** to use the entire viewing area instead. Use **Fit** with **Detail** to restore the magnifier. It remembers the inspected area while you open and close the keypad.
 2. **Send keys.** Open the keypad for arrows, Esc and Enter. **Special** includes function keys, Ctrl+C and virtual terminals. A selected modifier applies to the next shortcut. **Text** types ASCII using a US keyboard layout. **Hold** repeats a boot key for a chosen duration. Use **Cancel** to stop a text or hold job.
 3. **Take control.** Move a finger on the touchpad to point, tap it to click, or use the left and right buttons. Hold a button while moving to drag. Scroll with two fingers. **Release** returns to viewing. Rotating between portrait and landscape releases live control.
 

@@ -56,7 +56,6 @@ function setup() {
     control,
     captured: false,
     blocked: false,
-    mobile: false,
     inspecting: false,
     playable: true,
     relative: false,
@@ -133,9 +132,9 @@ it('rejects letterbox starts and exits, unowned drags and cancelled clicks', () 
   expect(sent).toEqual([])
 })
 
-it.each(['mobile', 'blocked', 'inspecting'] as const)('ignores mouse input when %s', (flag) => {
+it('ignores mouse input while blocked', () => {
   const { state, pointer, control, capture, sent } = setup()
-  state[flag] = true
+  state.blocked = true
   pointer('pointerdown')
   pointer('pointerup')
   control.acquire()

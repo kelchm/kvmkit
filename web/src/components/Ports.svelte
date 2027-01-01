@@ -1,18 +1,19 @@
 <script lang="ts">
   import type { Capabilities, SwitchState } from '../lib/types'
-  import { evidence } from '../lib/switch-evidence'
+  import type { evidence } from '../lib/switch-evidence'
   let {
     caps,
     sw,
+    result,
     blocked,
     request,
   }: {
     caps: Capabilities
     sw: SwitchState
+    result: ReturnType<typeof evidence>
     blocked: boolean
     request: (n: number) => void
   } = $props()
-  let result = $derived(evidence(sw.evidence, caps.switch_has_readback, sw.last_requested_port))
   let port = $derived(sw.pending_port ?? sw.last_requested_port)
 </script>
 
@@ -40,7 +41,9 @@
       >
         <span class="portid">{p.port}</span>
         <span>
-          {p.name}{#if p.port === sw.last_requested_port}<small>Send port {p.port} again</small>{/if}
+          {p.name}{#if p.port === sw.last_requested_port}<small>
+              Send port {p.port} again
+            </small>{/if}
         </span>
       </button>
     {/each}

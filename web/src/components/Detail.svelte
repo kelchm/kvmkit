@@ -2,7 +2,10 @@
   import { detailCrop, detailInput, detailZoom, maxZoom, minZoom } from '../lib/detail'
   import Icon from './Icon.svelte'
 
-  let { stage }: { stage: HTMLButtonElement } = $props()
+  let {
+    stage,
+    detail,
+  }: { stage: HTMLButtonElement; detail: { x: number; y: number; zoom: number } } = $props()
   let closeup = $state<HTMLCanvasElement>()
   let zoom = $state(2)
 
@@ -21,7 +24,9 @@
     const { signal } = listeners
     const picture = () => overview.querySelector<HTMLCanvasElement | HTMLVideoElement>('#video')
     // Fractions keep the same target in view when the phone rotates.
-    let center = { x: 0.5, y: 0.5 }
+    const saved = detail
+    zoom = saved.zoom
+    let center = { x: saved.x, y: saved.y }
     function pan(dx: number, dy: number) {
       const rect = picture()?.getBoundingClientRect()
       if (!rect?.width || !rect.height) return
@@ -119,6 +124,7 @@
     observer.observe(canvas)
     document.addEventListener('visibilitychange', update, { signal })
     return () => {
+      Object.assign(saved, center, { zoom })
       listeners.abort()
       observer.disconnect()
       cancelAnimationFrame(frame)

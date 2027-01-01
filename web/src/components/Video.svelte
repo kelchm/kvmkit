@@ -26,25 +26,63 @@
   } = $props()
   let canvas = $state<HTMLCanvasElement>()!,
     video = $state<HTMLVideoElement>()!
+  $effect(() => {
+    if (!signal) ready = false
+  })
+
   onMount(() => {
     ready = false
     stats({ mbps: 0, fps: 0 })
+    // A quiet socket need not close. Expire the last picture independently
+    // of transport retries, using actual draws rather than incoming bytes.
+    let lastFrame = -Infinity
+    function drawn() {
+      lastFrame = performance.now()
+      ready = signal
+    }
+    const watchdog = window.setInterval(() => {
+      if (performance.now() - lastFrame > 2000) ready = false
+    }, 1000)
+    let stop: (() => void) | undefined
+    let callback: number | undefined
+    const player = video
     try {
-      if (direct) return directVideo(canvas, stats, fallback, (value) => (ready = value))
-      return webRtcVideo(
-        video,
-        hasAudio,
-        stats,
-        (e) => {
-          ready = false
-          failed(e)
-        },
-        () => signal,
-      )
+      if (direct) {
+        stop = directVideo(canvas, stats, fallback, (value) => {
+          if (value) drawn()
+          else ready = false
+        })
+      } else {
+        stop = webRtcVideo(
+          player,
+          hasAudio,
+          stats,
+          (e) => {
+            ready = false
+            failed(e)
+          },
+          () => signal,
+        )
+        if (typeof player.requestVideoFrameCallback === 'function') {
+          const frame = () => {
+            drawn()
+            callback = player.requestVideoFrameCallback(frame)
+          }
+          callback = player.requestVideoFrameCallback(frame)
+        } else {
+          player.addEventListener('timeupdate', drawn)
+        }
+      }
     } catch (e) {
       ready = false
       if (direct) fallback(false)
       else failed(e)
+    }
+    return () => {
+      clearInterval(watchdog)
+      if (callback !== undefined) player.cancelVideoFrameCallback(callback)
+      player?.removeEventListener('timeupdate', drawn)
+      stop?.()
     }
   })
 </script>
@@ -58,7 +96,7 @@
   {#if direct}
     <canvas id="video" width="0" height="0" bind:this={canvas} data-rendered={ready}></canvas>
   {:else}
-    <video id="video" bind:this={video} autoplay playsinline {muted} onplaying={() => (ready = true)}>
+    <video id="video" bind:this={video} autoplay playsinline {muted}>
       <track kind="captions" />
     </video>
   {/if}
