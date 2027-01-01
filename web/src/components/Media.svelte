@@ -25,7 +25,10 @@
   let attached = $derived(media.attached_image)
   let pending = $state(false)
   function size(bytes: number) {
-    return bytes >= 2 ** 30 ? (bytes / 2 ** 30).toFixed(1) + ' GiB' : Math.ceil(bytes / 2 ** 20) + ' MiB'
+    if (bytes > 0 && bytes < 2 ** 20) return '<1 MiB'
+    return bytes >= 2 ** 30
+      ? (bytes / 2 ** 30).toFixed(1) + ' GiB'
+      : Math.floor(bytes / 2 ** 20) + ' MiB'
   }
   async function change(action: () => Promise<unknown>) {
     pending = true
@@ -48,15 +51,21 @@
     <dl>
       <dt>Attached</dt>
       <dd>{attached ?? 'None'}</dd>
-      <dt>USB class</dt>
-      <dd>{media.usb_class}</dd>
-      <dt>Free space</dt>
-      <dd>{size(media.free_bytes)}</dd>
+      <dt>Available for upload</dt>
+      <dd>{size(Math.max(0, media.free_bytes - media.min_free_bytes))}</dd>
     </dl>
+    {#if attached}
+      <p class="warn">
+        Eject on the target first. Detaching briefly disconnects the keyboard and mouse.
+      </p>
+      <button class="primary" disabled={pending || blocked} onclick={() => change(detachMedia)}>
+        Detach
+      </button>
+    {/if}
   </section>
   <section>
     <label>
-      On device<select
+      On the appliance<select
         value={image?.name}
         disabled={!image || pending}
         onchange={(e) => (selected = e.currentTarget.value)}
@@ -66,15 +75,11 @@
           </option>{:else}<option>No images</option>{/each}
       </select>
     </label>
-    <p class="warn">
-      Attach and detach re-enumerate USB. The target briefly loses its keyboard and mouse.
-    </p>
+    {#if !attached}
+      <p class="warn">Attaching briefly disconnects the target’s keyboard and mouse.</p>
+    {/if}
     <div class="row stretch">
-      {#if attached}
-        <button class="primary" disabled={pending || blocked} onclick={() => change(detachMedia)}>
-          Detach
-        </button>
-      {:else}
+      {#if !attached}
         <button
           class="primary"
           disabled={pending || blocked || !image}
@@ -97,7 +102,7 @@
     </div>
   </section>
   <section>
-    <h3>Upload from device</h3>
+    <h3>Upload local image</h3>
     <input
       aria-label="Upload image"
       type="file"
@@ -116,7 +121,7 @@
 
 <style>
   .badge {
-    color: var(--good);
+    color: var(--green);
     border: 1px solid currentColor;
     font-size: 11px;
     border-radius: 5px;

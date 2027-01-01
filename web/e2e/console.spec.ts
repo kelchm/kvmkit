@@ -1,4 +1,4 @@
-import { expect, test as base, type Page } from '@playwright/test'
+import { expect, test as base, type Locator, type Page } from '@playwright/test'
 import { spawn, execFileSync } from 'node:child_process'
 import { randomUUID } from 'node:crypto'
 import { once } from 'node:events'
@@ -106,6 +106,16 @@ async function watchBrowser(page: Page, expectedRejection = false) {
   return errors
 }
 
+async function openApplianceMedia(page: Page) {
+  await page.locator('#systemBtn').click()
+  await page
+    .locator('#drawer')
+    .getByRole('button', { name: /^Virtual media/ })
+    .click()
+}
+const transport = (page: Page) =>
+  page.getByRole('group', { name: 'Transport' }).getByRole('button', { pressed: true })
+
 test('same-origin sign-in, upload and sign-out', { tag: '@auth' }, async ({ page, daemon }) => {
   const errors = await watchBrowser(page)
   let logins = 0
@@ -127,7 +137,7 @@ test('same-origin sign-in, upload and sign-out', { tag: '@auth' }, async ({ page
   expect(await response.request().headerValue('referer')).toBe(daemon.url + '/')
 
   // Uploads use XMLHttpRequest and inherit the document policy.
-  await page.getByRole('button', { name: 'Virtual media' }).click()
+  await openApplianceMedia(page)
   await expect(page.locator('form#login, input[type=password]')).toHaveCount(0)
   const upload = page.waitForResponse((r) => r.url().includes('/api/media/upload?'))
   await page.getByLabel('Upload image').setInputFiles({
@@ -139,7 +149,7 @@ test('same-origin sign-in, upload and sign-out', { tag: '@auth' }, async ({ page
   expect(uploaded.status()).toBe(201)
   expect(await uploaded.request().headerValue('origin')).toBe(daemon.url)
   expect(await uploaded.request().headerValue('referer')).toBeNull()
-  await page.getByRole('button', { name: 'Close drawer' }).click()
+  await page.getByRole('button', { name: 'Close panel' }).click()
 
   await page.locator('#systemBtn').click()
   const logout = page.waitForResponse((r) => r.url().endsWith('/auth/logout'))
@@ -195,75 +205,84 @@ test('a failed decoder after playback stays on Direct until the viewer retries',
   await expect(picture).toHaveAttribute('data-rendered', 'true')
   rejectStream()
   await expect(page.getByText('Direct video stopped.')).toBeVisible()
-  await expect(page.getByRole('button', { name: 'Transport' })).toHaveText('Direct')
+  await page.locator('#more').click()
+  await expect(transport(page)).toHaveText('Direct')
+  await page.locator('#more').click()
   await page.getByRole('button', { name: 'Retry video' }).click()
   await expect(picture).toHaveAttribute('data-rendered', 'true')
   expect(offers).toBe(0)
 })
 
-test('automatic fallback does not override a manual Direct selection', { tag: '@video' }, async ({
-  page,
-  daemon,
-}) => {
-  await page.addInitScript(() => {
-    Object.defineProperty(window, 'VideoDecoder', { value: undefined })
-  })
-  await page.goto(daemon.url)
-  await page.getByLabel('Password').fill(daemon.password)
-  await page.getByRole('button', { name: 'Sign in' }).click()
-  const transport = page.getByRole('button', { name: 'Transport' })
-  await expect(transport).toHaveText('WebRTC')
-  await transport.click()
-  await page.getByRole('button', { name: 'Direct · WebCodecs' }).click()
-  await expect(page.getByText('Direct video unavailable.')).toBeVisible()
-  await expect(transport).toHaveText('Direct')
-  await expect(page.locator('video#video')).toHaveCount(0)
-})
-
-test('silent WebRTC can be retried over Direct', { tag: '@video' }, async ({ page, daemon }, info) => {
-  const errors = await watchBrowser(page)
-  await page.clock.install()
-  await page.addInitScript(() => {
-    // Model a peer that never delivers media and never emits a failed ICE state.
-    Object.defineProperty(window, 'RTCPeerConnection', {
-      value: class {
-        iceConnectionState = 'checking'
-        addTransceiver() {}
-        createOffer() {
-          return new Promise(() => {})
-        }
-        async getStats() {
-          return new Map()
-        }
-        close() {}
-      },
+test(
+  'automatic fallback does not override a manual Direct selection',
+  { tag: '@video' },
+  async ({ page, daemon }) => {
+    await page.addInitScript(() => {
+      Object.defineProperty(window, 'VideoDecoder', { value: undefined })
     })
-  })
-  await page.goto(daemon.url)
-  await page.getByLabel('Password').fill(daemon.password)
-  await page.getByRole('button', { name: 'Sign in' }).click()
-  const transport = page.getByRole('button', { name: 'Transport' })
-  await transport.click()
-  await page.getByRole('button', { name: 'WebRTC', exact: true }).click()
-  await expect(page.locator('video#video')).toBeAttached()
-  await expect(page.locator('#blank')).toContainText('Connecting video')
-  await page.clock.fastForward(21000)
-  await expect(page.locator('#blank')).toContainText('Video unavailable')
-  await expect(page.getByText('WebRTC unavailable.')).toBeVisible()
-  const direct = page.getByRole('button', { name: 'Try Direct' })
-  await expect(direct).toBeInViewport({ ratio: 1 })
-  expect(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth)).toBe(true)
-  if (info.project.use.browserName === 'chromium') {
-    await page.screenshot({ path: info.outputPath('transport-error.png') })
-  }
-  await direct.click()
-  await expect(transport).toHaveText('Direct')
-  await expect(page.locator('video#video')).toHaveCount(0)
-  if (info.project.use.browserName === 'chromium') {
-    await expect(page.locator('canvas#video')).toHaveAttribute('data-rendered', 'true')
-  }
-  expect(errors).toEqual([])
-})
+    await page.goto(daemon.url)
+    await page.getByLabel('Password').fill(daemon.password)
+    await page.getByRole('button', { name: 'Sign in' }).click()
+    await page.locator('#more').click()
+    await expect(transport(page)).toHaveText('WebRTC')
+
+    await page.getByRole('button', { name: 'Direct' }).click()
+    await expect(page.getByText('Direct video unavailable.')).toBeVisible()
+    await expect(transport(page)).toHaveText('Direct')
+    await expect(page.locator('video#video')).toHaveCount(0)
+  },
+)
+
+test(
+  'silent WebRTC can be retried over Direct',
+  { tag: '@video' },
+  async ({ page, daemon }, info) => {
+    const errors = await watchBrowser(page)
+    await page.clock.install()
+    await page.addInitScript(() => {
+      // Model a peer that never delivers media and never emits a failed ICE state.
+      Object.defineProperty(window, 'RTCPeerConnection', {
+        value: class {
+          iceConnectionState = 'checking'
+          addTransceiver() {}
+          createOffer() {
+            return new Promise(() => {})
+          }
+          async getStats() {
+            return new Map()
+          }
+          close() {}
+        },
+      })
+    })
+    await page.goto(daemon.url)
+    await page.getByLabel('Password').fill(daemon.password)
+    await page.getByRole('button', { name: 'Sign in' }).click()
+    await page.locator('#more').click()
+
+    await page.getByRole('button', { name: 'WebRTC', exact: true }).click()
+    await page.locator('#more').click()
+    await expect(page.locator('video#video')).toBeAttached()
+    await expect(page.locator('#blank')).toContainText('Connecting video')
+    await page.clock.fastForward(21000)
+    await expect(page.locator('#blank')).toContainText('Video unavailable')
+    await expect(page.getByText('WebRTC unavailable.')).toBeVisible()
+    const direct = page.getByRole('button', { name: 'Try Direct' })
+    await expect(direct).toBeInViewport({ ratio: 1 })
+    expect(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth)).toBe(true)
+    if (info.project.use.browserName === 'chromium') {
+      await page.screenshot({ path: info.outputPath('transport-error.png') })
+    }
+    await direct.click()
+    await page.locator('#more').click()
+    await expect(transport(page)).toHaveText('Direct')
+    await expect(page.locator('video#video')).toHaveCount(0)
+    if (info.project.use.browserName === 'chromium') {
+      await expect(page.locator('canvas#video')).toHaveAttribute('data-rendered', 'true')
+    }
+    expect(errors).toEqual([])
+  },
+)
 
 test('embedded console', async ({ page, daemon }, info) => {
   const errors = await watchBrowser(page)
@@ -274,14 +293,14 @@ test('embedded console', async ({ page, daemon }, info) => {
   })
   const button = (name: string) => page.getByRole('button', { name, exact: true })
   const click = (name: string) => button(name).click()
-  const close = () => click('Close drawer')
+  const close = () => click('Close panel')
   await page.goto(daemon.url)
   const password = page.getByLabel('Password')
   await password.fill(daemon.password)
   const capabilities = page.waitForResponse((r) => r.url().endsWith('/api/capabilities'))
   await click('Sign in')
   const caps = await (await capabilities).json()
-  await expect(page.locator('#systemBtn')).toContainText(caps.appliance_name)
+  await expect(page.locator('#systemBtn')).toHaveAttribute('title', caps.appliance_name)
   await expect(page.locator('canvas#video')).toHaveAttribute('data-rendered', 'true')
   await expect
     .poll(() =>
@@ -290,17 +309,17 @@ test('embedded console', async ({ page, daemon }, info) => {
     .toBeGreaterThan(0)
   await page.screenshot({ path: info.outputPath('stage.png') })
   const phone = info.project.name === 'phone'
-  await expect(page.locator('#thumb')).toBeVisible({ visible: phone })
+  const compact = info.project.name === 'compact'
+  await expect(page.locator('.closeup')).toBeVisible({ visible: phone })
   expect(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth)).toBe(true)
   for (const id of [
     'systemBtn',
-    'mediaBtn',
     'picker',
     'more',
-    'displayBtn',
     'capture',
     'keysBtn',
-    'snap',
+    ...(phone ? [] : ['snap']),
+    ...(compact || phone ? [] : ['mediaBtn']),
   ]) {
     await expect(page.locator('#' + id)).toBeInViewport({ ratio: 1 })
   }
@@ -311,8 +330,8 @@ test('embedded console', async ({ page, daemon }, info) => {
     current.forEach((n, i) => expect(Math.abs(n - original[i])).toBeLessThanOrEqual(1))
   }
   for (const port of [1, 3, 3]) {
-    const repeat = (await page.locator('#portNum').textContent()) === String(port)
-    await click('Choose port')
+    const repeat = (await page.locator('#portNum').allTextContents())[0] === String(port)
+    await page.locator('#picker').click()
     // Sample the transient phase in the browser, even on a busy runner.
     const sample = await page.evaluateHandle(() => ({
       boxes: new Promise<number[]>((resolve) => {
@@ -331,7 +350,7 @@ test('embedded console', async ({ page, daemon }, info) => {
       }),
     }))
     await page
-      .locator('#popup .port')
+      .locator('#drawer .port')
       .nth(port - 1)
       .click()
     stable(await sample.evaluate((s) => s.boxes))
@@ -343,22 +362,37 @@ test('embedded console', async ({ page, daemon }, info) => {
     stable(await boxes(page))
   }
   const stage = page.locator('#stage')
-  await stage.click()
-  await expect(button('Captured')).toBeVisible()
+  if (!phone) {
+    await page.locator('#keysBtn').press('Enter')
+    await expect(page.locator('#drawer')).toBeFocused()
+    await page.keyboard.press('Escape')
+    await expect(page.locator('#keysBtn')).toBeFocused()
+    await click('View')
+    await page.locator('.shield').click({ position: { x: 10, y: 100 } })
+    await expect(page.locator('#drawer')).toHaveCount(0)
+    expect(messages).not.toContain('acquire_capture')
+  }
+  await (phone ? page.locator('#capture') : stage).click()
+  await expect(button('Release')).toBeVisible()
+  if (!phone) {
+    await stage.dblclick()
+    await expect(page.locator('#zoom')).toHaveText('Fit')
+    await expect(button('Release')).toBeVisible()
+  }
   await page.keyboard.press('a')
   await expect.poll(() => messages.filter((m) => m === 'key').length).toBe(2)
   await page.keyboard.press('Shift+Escape')
-  await expect(button('Capture off')).toBeVisible()
-  await stage.click()
-  await expect(button('Captured')).toBeVisible()
+  await expect(button('Take control')).toBeVisible()
+  await (phone ? page.locator('#capture') : stage).click()
+  await expect(button('Release')).toBeVisible()
   await page.evaluate(() => window.dispatchEvent(new Event('blur')))
-  await expect(button('Capture off')).toBeVisible()
+  await expect(button('Take control')).toBeVisible()
   await expect.poll(() => messages.filter((m) => m === 'release_all').length).toBe(2)
-  await click('Capture off')
-  await click('Captured')
-  await expect(button('Capture off')).toBeVisible()
-  await stage.click()
-  await expect(button('Captured')).toBeVisible()
+  await click('Take control')
+  await click('Release')
+  await expect(button('Take control')).toBeVisible()
+  await (phone ? page.locator('#capture') : stage).click()
+  await expect(button('Release')).toBeVisible()
   // A second connection taking the lease must revoke capture even without blur.
   await page.evaluate(
     () =>
@@ -375,36 +409,42 @@ test('embedded console', async ({ page, daemon }, info) => {
         }
       }),
   )
-  await expect(button('Capture off')).toBeVisible()
-  await click('Keys')
+  await expect(button('Take control')).toBeVisible()
+  await expect(page.getByText('Control ended elsewhere')).toBeVisible()
+  await click('Take control')
+  await expect(button('Release')).toBeVisible()
+  await expect(page.getByText('Control ended elsewhere')).toBeHidden()
+  await click('Release')
+  await expect(button('Take control')).toBeVisible()
+  await click('Send keys')
   await page.screenshot({ path: info.outputPath('keys.png') })
-  await click('Paste')
+  if (compact) await click('More')
+  await click('Text')
   await page.getByLabel('ASCII text').fill('a'.repeat(512))
-  await click('Send')
+  await click('Send text')
   for (const job of ['Paste', 'BIOS hold']) {
     if (job === 'BIOS hold') {
-      await click('BIOS hold')
+      await click('Hold')
       await click('Start hold')
     }
     await expect(page.locator('#jobPill')).toContainText(job)
-    await expect(button('Choose port')).toBeDisabled()
+    await expect(page.locator('#picker')).toBeDisabled()
     await click('Cancel')
     await expect(page.locator('#jobPill')).toBeHidden()
-    await expect(button('Choose port')).toBeEnabled()
+    await expect(page.locator('#picker')).toBeEnabled()
   }
-  await close()
-  await click('Virtual media')
+  await page.locator('#keysBtn').click()
+  if (compact || phone) await openApplianceMedia(page)
+  else await click('Virtual media')
   const drawer = page.locator('#drawer')
   await expect(drawer.getByText('Read-only')).toBeVisible()
   await expect(drawer.locator('input:not([type=file])')).toHaveCount(0)
-  await page
-    .getByLabel('Upload image')
-    .setInputFiles({
-      name: 'test.iso',
-      mimeType: 'application/octet-stream',
-      buffer: Buffer.alloc(4096),
-    })
-  await expect(drawer.getByText(/re-enumerate USB/)).toBeVisible()
+  await page.getByLabel('Upload image').setInputFiles({
+    name: 'test.iso',
+    mimeType: 'application/octet-stream',
+    buffer: Buffer.alloc(4096),
+  })
+  await expect(drawer.getByText(/briefly disconnects/)).toBeVisible()
   await click('Attach')
   await expect(button('Detach')).toBeVisible()
   await expect(button('Delete')).toBeDisabled()
@@ -414,60 +454,410 @@ test('embedded console', async ({ page, daemon }, info) => {
   await click('Delete')
   await expect(drawer.locator('select')).toBeDisabled()
   await close()
-  await click('Display')
+  await page.locator('#systemBtn').click()
+  await page.getByRole('button', { name: /^Video source/ }).click()
   const idr = page.waitForResponse((r) => r.url().endsWith('/video/idr'))
-  await click('Force IDR')
+  await click('Request keyframe')
   expect((await idr).status()).toBe(204)
   const edid = page.waitForResponse((r) => r.url().endsWith('/display/edid'))
   await page.getByLabel('EDID mode').selectOption('720p60')
   expect((await (await edid).json()).edid_mode).toBe('720p60')
   await click('Simulate signal loss')
-  await expect(page.locator('#blank')).toHaveText('No HDMI signal')
+  await expect(page.locator('#blank')).toContainText('Waiting for HDMI')
+  await expect(button('Retry')).toHaveCount(0)
+  await expect(button('Take control')).toBeDisabled()
   await click('Restore signal')
   await expect(page.locator('#blank')).toBeHidden()
-  await click('Layout')
-  await click('bar')
-  await page.screenshot({ path: info.outputPath('layout.png') })
-  await expect(page.locator('#ports')).toBeVisible()
-  await drawer.getByRole('button', { name: 'hidden', exact: true }).first().click()
-  await expect(page.locator('#switcher')).toBeHidden()
-  await click('dropdown')
-  await expect(page.locator('#switcher')).toBeVisible()
+  await close()
+  await click('View')
+  if (!phone) {
+    await click('Customize layout')
+    await click('bar')
+    await page.screenshot({ path: info.outputPath('layout.png') })
+    await expect(page.locator('#ports')).toBeVisible({ visible: !compact })
+    await drawer.getByRole('button', { name: 'hidden', exact: true }).first().click()
+    await expect(page.locator('#switcher')).toBeHidden()
+    await click('dropdown')
+    await expect(page.locator('#switcher')).toBeVisible()
+    await click('Done')
+  }
   await click('Light theme')
   await expect(page.locator('html')).toHaveAttribute('data-theme', 'light')
   await click('Dark theme')
-  await close()
   const download = page.waitForEvent('download')
-  await click('Snapshot')
+  await click('Save snapshot')
   const bytes = await readFile(await (await download).path())
   expect(bytes.subarray(0, 8).toString('hex')).toBe('89504e470d0a1a0a')
-  await click('Transport')
+  await click('View')
   await click('WebRTC')
   await expect
     .poll(() => page.locator('video#video').evaluate((video: HTMLVideoElement) => video.videoWidth))
     .toBeGreaterThan(0)
-  await click('Transport')
-  await click('Direct · WebCodecs')
+  await click('Direct')
   await expect(page.locator('canvas#video')).toHaveAttribute('data-rendered', 'true')
-  await click('Scale')
   await click('200%')
-  await expect(page.locator('#zoom')).toHaveText('200%')
-  await click('Scale')
+  await expect(button('200%')).toHaveAttribute('aria-pressed', 'true')
   await click('Fit')
-  await click('Focus')
-  await expect(page.locator('header')).toBeHidden()
-  await page.keyboard.press('Shift+F11')
-  await click('View')
-  await click('Customize layout')
-  await drawer.getByRole('button', { name: 'hidden', exact: true }).last().click()
-  await expect(page.locator('footer')).toBeHidden()
+  if (!phone) {
+    await click('Focus')
+    await expect(button('Exit focus')).toBeVisible()
+    await page.keyboard.press('Shift+F11')
+    await click('View')
+    await click('Customize layout')
+    await drawer.getByRole('button', { name: 'hidden', exact: true }).last().click()
+    await page.getByLabel('Keys', { exact: true }).uncheck()
+    await close()
+    await expect(page.locator('footer')).toBeHidden()
+    await click('View')
+    await expect(drawer.getByRole('button', { name: 'Send keys' })).toBeVisible()
+  }
   await close()
-  await click('View')
-  await expect(page.locator('#popup #keysBtn')).toBeVisible()
+  await page.locator('#systemBtn').click()
   await click('Sign out')
   await expect(password).toBeVisible()
-  expect((await (await page.request.get(daemon.url + '/api/auth/session')).json()).authenticated).toBe(
-    false,
-  )
+  expect(
+    (await (await page.request.get(daemon.url + '/api/auth/session')).json()).authenticated,
+  ).toBe(false)
   expect(errors).toEqual([])
+})
+
+test('picture inspection, touchpad and keyboard stay separate on rotation', async ({
+  page,
+  daemon,
+}, info) => {
+  test.skip(info.project.name !== 'phone', 'Touch profile')
+  const errors = await watchBrowser(page)
+  const sent: { type: string; buttons?: number; keys?: string[] }[] = []
+  let streams = 0
+  page.on('websocket', (ws) => {
+    if (ws.url().endsWith('/api/ws/video')) streams++
+    if (ws.url().endsWith('/api/ws/control'))
+      ws.on('framesent', (f) => sent.push(JSON.parse(f.payload.toString())))
+  })
+  await page.addInitScript(() =>
+    localStorage.setItem('kvmkit.layout.v1', JSON.stringify({ switch: 'bar', status: 'hidden' })),
+  )
+  await page.goto(daemon.url)
+  await page.getByLabel('Password').fill(daemon.password)
+  await page.getByRole('button', { name: 'Sign in' }).tap()
+  const btn = (name: string) => page.getByRole('button', { name, exact: true })
+  const stage = page.locator('#stage')
+  const pad = page.locator('.touchpad')
+  const detail = page.getByLabel('Magnified view')
+  // The mock has an opaque blue field. A mounted but never painted canvas is transparent.
+  async function painted() {
+    await expect
+      .poll(() =>
+        detail.evaluate((c: HTMLCanvasElement) => {
+          const [, , blue, alpha] = c
+            .getContext('2d')!
+            .getImageData(c.width / 2, c.height / 2, 1, 1).data
+          return blue > 0 && alpha === 255
+        }),
+      )
+      .toBe(true)
+  }
+  await painted()
+  // A crop that meets the edge must still remember the selected point.
+  await stage.tap({ position: { x: 370, y: 200 } })
+  const spot = page.locator('.spot')
+  await expect.poll(async () => (await spot.boundingBox())!.x).toBeGreaterThan(180)
+  await btn('Magnify more').tap()
+  await btn('Magnify more').tap()
+  await expect.poll(async () => (await spot.boundingBox())!.width).toBeLessThan(130)
+  const selection = (await spot.boundingBox())!
+  const picture = (await stage.boundingBox())!
+  expect(selection.x + selection.width).toBeGreaterThan(picture.x + 370)
+  expect(selection.y + selection.height).toBeGreaterThan(picture.y + 200)
+  await stage.tap({ position: { x: 65, y: 80 } })
+  await btn('Magnify less').tap()
+  await expect(page.locator('output')).toHaveText('2.5×')
+  await detail.tap()
+  await expect.poll(async () => (await spot.boundingBox())!.width).toBeGreaterThan(130)
+  const crop = await spot.boundingBox()
+  await expect(stage).toHaveAttribute('aria-pressed', 'false')
+  expect(sent.filter((m) => m.type !== 'ping')).toEqual([])
+  const initial = await stage.boundingBox()
+  await btn('Send keys').tap()
+  expect(await stage.boundingBox()).toEqual(initial)
+  await btn('Shift').tap()
+  await btn('Hide keys').tap()
+  await expect(page.locator('output')).toHaveText('2.5×')
+  await expect.poll(() => page.locator('.spot').boundingBox()).toEqual(crop)
+  await btn('Send keys').tap()
+  await btn('Enter').tap()
+  await expect
+    .poll(() => sent.filter((m) => m.type === 'key_combo'))
+    .toEqual([{ type: 'key_combo', keys: ['Enter'] }])
+  for (const [width, height] of [
+    [844, 390],
+    [568, 320],
+    [390, 320],
+    [320, 568],
+    [390, 844],
+  ]) {
+    await page.setViewportSize({ width, height })
+    await expect(page.locator('#ports')).toHaveCount(0)
+    await expect.poll(() => stage.evaluate((n) => n.clientHeight)).toBeGreaterThanOrEqual(175)
+    for (const name of ['Esc', 'Enter', 'ArrowUp', 'ArrowDown', 'ArrowLeft', 'ArrowRight']) {
+      await expect(btn(name)).toBeInViewport({ ratio: 0.99 })
+    }
+  }
+  expect(streams).toBe(1)
+  await btn('Take control').tap()
+  await expect(pad).toBeVisible()
+  await page.locator('.pad-top').tap()
+  await page.locator('footer').tap()
+  await stage.tap()
+  await expect(btn('Release')).toBeVisible()
+  expect(sent.filter((m) => m.type.startsWith('mouse'))).toEqual([])
+  await pad.tap()
+  await btn('Right click').tap()
+  await expect
+    .poll(() => sent.filter((m) => m.type === 'mouse_rel').map((m) => m.buttons))
+    .toEqual([1, 0, 2, 0])
+  await page.setViewportSize({ width: 844, height: 390 })
+  await expect(btn('Take control')).toBeVisible()
+  await expect.poll(() => sent.filter((m) => m.type === 'release_all').length).toBe(1)
+  await btn('View').tap()
+  await btn('WebRTC').tap()
+  await btn('Close panel').tap()
+  await painted()
+  const video = page.locator('video#video')
+  await btn('Take control').tap()
+  await expect(pad).toBeVisible()
+  await video.evaluate((node: HTMLVideoElement) => node.pause())
+  await expect(pad).toBeHidden()
+  await expect(page.locator('footer .live')).toHaveText('Waiting')
+  await btn('Resume video').tap()
+  await expect(pad).toBeVisible()
+  await btn('Release').tap()
+  await painted()
+  await expect(btn('Take control')).toBeEnabled()
+  expect(errors).toEqual([])
+})
+
+async function swipeRight(surface: Locator) {
+  const page = surface.page()
+  const bounds = (await surface.boundingBox())!
+  const x = bounds.x + bounds.width / 2 - 30
+  const y = bounds.y + bounds.height / 2
+  const session = await page.context().newCDPSession(page)
+  const swipe = (type: 'touchStart' | 'touchMove' | 'touchEnd', dx: number) =>
+    session.send('Input.dispatchTouchEvent', {
+      type,
+      touchPoints: type === 'touchEnd' ? [] : [{ x: x + dx, y }],
+    })
+  await swipe('touchStart', 0)
+  await swipe('touchMove', 60)
+  await swipe('touchEnd', 60)
+  await session.detach()
+}
+
+test('the first tap after dragging detail or the touchpad opens View or releases control', async ({
+  page,
+  daemon,
+}, info) => {
+  test.skip(info.project.name !== 'phone', 'Touch profile')
+  const errors = await watchBrowser(page)
+  const btn = (name: string) => page.getByRole('button', { name, exact: true })
+  await page.goto(daemon.url)
+  await page.getByLabel('Password').fill(daemon.password)
+  await btn('Sign in').tap()
+  const detail = page.getByLabel('Magnified view')
+  await expect(detail).toBeVisible()
+  await swipeRight(detail)
+  await btn('View').tap()
+  await expect(btn('View')).toHaveAttribute('aria-expanded', 'true')
+  await btn('Close panel').tap()
+  for (const surface of [page.locator('.touchpad'), btn('Left click'), btn('Right click')]) {
+    await btn('Take control').tap()
+    await expect(surface).toBeVisible()
+    await swipeRight(surface)
+    await btn('Release').tap()
+    await expect(btn('Take control')).toBeEnabled()
+  }
+  expect(errors).toEqual([])
+})
+
+test('landscape keeps the full frame controls reachable and pans with the keypad open', async ({
+  page,
+  daemon,
+}, info) => {
+  test.skip(info.project.name !== 'phone', 'Touch profile')
+  const errors = await watchBrowser(page)
+  const sent: string[] = []
+  page.on('websocket', (ws) => {
+    if (ws.url().endsWith('/api/ws/control'))
+      ws.on('framesent', (f) => sent.push(JSON.parse(f.payload.toString()).type))
+  })
+  await page.setViewportSize({ width: 844, height: 390 })
+  await page.goto(daemon.url)
+  await page.getByLabel('Password').fill(daemon.password)
+  const btn = (name: string) => page.getByRole('button', { name, exact: true })
+  await btn('Sign in').tap()
+  await expect(btn('Take control')).toBeEnabled()
+  const stage = page.locator('#stage')
+  await btn('View').tap()
+  await btn('Full frame').tap()
+  await btn('Close panel').tap()
+  for (const [width, height] of [
+    [568, 320],
+    [844, 390],
+  ]) {
+    await page.setViewportSize({ width, height })
+    for (const name of ['Send keys', 'Take control', 'View'])
+      await expect(btn(name)).toBeInViewport({ ratio: 0.99 })
+  }
+  await btn('View').tap()
+  await btn('Detail').tap()
+  await btn('200%').tap()
+  await btn('Close panel').tap()
+  await expect(btn('View')).toBeInViewport({ ratio: 0.99 })
+  await btn('View').tap()
+  await expect(btn('200%')).toHaveAttribute('aria-pressed', 'true')
+  await btn('Send keys').tap()
+  await expect(btn('Enter')).toBeInViewport({ ratio: 0.99 })
+  const screen = page.locator('#video')
+  const before = await screen.boundingBox()
+  await swipeRight(stage)
+  await expect.poll(async () => (await screen.boundingBox())!.x).toBeGreaterThan(before!.x)
+  await expect(btn('Hide keys')).toBeVisible()
+  await btn('View').tap()
+  await expect(btn('View')).toHaveAttribute('aria-expanded', 'true')
+  await btn('Fit').tap()
+  await btn('Close panel').tap()
+  await expect(page.getByLabel('Magnified view')).toBeVisible()
+  expect(sent.filter((type) => type !== 'ping')).toEqual([])
+  expect(errors).toEqual([])
+})
+
+test('video loss pauses pointing but preserves boot keys until explicit release', async ({
+  page,
+  daemon,
+}) => {
+  const errors = await watchBrowser(page)
+  let silent = false
+  let disconnect: () => void = () => {
+    throw new Error('No video socket')
+  }
+  const keys: string[] = []
+  const mouse: number[] = []
+  page.on('websocket', (ws) => {
+    if (ws.url().endsWith('/api/ws/control'))
+      ws.on('framesent', (frame) => {
+        const m = JSON.parse(frame.payload.toString())
+        if (m.type === 'key' && m.down) keys.push(m.code)
+        if (m.type === 'mouse_abs') mouse.push(m.buttons)
+      })
+  })
+  await page.routeWebSocket('**/api/ws/video', (socket) => {
+    const source = socket.connectToServer()
+    disconnect = () => {
+      socket.close()
+    }
+    source.onMessage((data) => {
+      if (!silent) socket.send(data)
+    })
+  })
+  await page.goto(daemon.url)
+  await page.getByLabel('Password').fill(daemon.password)
+  await page.getByRole('button', { name: 'Sign in' }).click()
+  const stage = page.locator('#stage')
+  const capture = page.locator('#capture')
+  const live = page.locator('footer .live')
+  await expect(live).toHaveText('Live')
+  await capture.click()
+  await expect(capture).toHaveText('Release')
+  const signal = async (present: boolean) => {
+    const response = await page.request.post(daemon.url + '/api/display/simulate-signal', {
+      headers: { Origin: daemon.url, 'X-KVMKit-Request': '1' },
+      data: { present },
+    })
+    expect(response.ok()).toBe(true)
+  }
+  await signal(false)
+  await expect(live).toHaveText('No signal')
+  if (await page.locator('.dock').count()) {
+    await page.getByText('Keyboard active · Pointer paused').tap()
+    await expect(stage).toBeFocused()
+  }
+  await page.keyboard.press('F2')
+  await signal(true)
+  await expect(live).toHaveText('Live')
+  silent = true
+  disconnect()
+  await expect(page.locator('#blank')).toBeVisible()
+  await page.keyboard.press('Delete')
+  await expect.poll(() => keys).toEqual(['F2', 'Delete'])
+  await expect(capture).toHaveText('Release')
+  silent = false
+  await expect(live).toHaveText('Live')
+  silent = true
+  await expect(live).toHaveText('Waiting')
+  await expect(page.locator('#blank')).toBeVisible()
+  await stage.click()
+  await page.keyboard.press('F2')
+  await expect.poll(() => keys).toEqual(['F2', 'Delete', 'F2'])
+  expect(mouse.filter(Boolean)).toEqual([])
+  await page.keyboard.press('Shift+Escape')
+  await expect(capture).toBeDisabled()
+  silent = false
+  await expect(capture).toBeEnabled()
+  expect(errors).toEqual([])
+})
+
+test('mouse control follows the input device and switch warnings survive hidden bars', async ({
+  page,
+  daemon,
+}) => {
+  await page.addInitScript(() =>
+    localStorage.setItem(
+      'kvmkit.layout.v1',
+      JSON.stringify({ switch: 'hidden', status: 'hidden' }),
+    ),
+  )
+  let disconnect: () => void
+  await page.routeWebSocket('**/api/ws/control', (socket) => {
+    socket.connectToServer()
+    disconnect = () => {
+      void socket.close()
+    }
+  })
+  const mouse: number[] = []
+  page.on('websocket', (ws) => {
+    if (ws.url().endsWith('/api/ws/control'))
+      ws.on('framesent', (f) => {
+        const m = JSON.parse(f.payload.toString())
+        if (m.type === 'mouse_abs') mouse.push(m.buttons)
+      })
+  })
+  await page.goto(daemon.url)
+  await page.getByLabel('Password').fill(daemon.password)
+  await page.getByRole('button', { name: 'Sign in' }).click()
+  const capture = page.locator('#capture')
+  const picture = page.locator('#video')
+  await expect(capture).toBeEnabled()
+  const original = await picture.boundingBox()
+  await capture.click()
+  await expect(capture).toHaveText('Release')
+  expect(await picture.boundingBox()).toEqual(original)
+  await capture.click()
+  if (!(await page.locator('#picker').count())) {
+    await page.locator('#more').click()
+    await page.getByRole('button', { name: 'Choose port' }).click()
+    await page.locator('#drawer .port').first().click()
+    await expect(page.locator('.alerts')).toContainText('Requested port 1 · No transition observed')
+    await page.getByRole('button', { name: 'Dismiss switch warning' }).click()
+    await expect(page.locator('.alerts')).toBeEmpty()
+    // An identical request could have been made while disconnected.
+    disconnect!()
+    await expect(page.locator('.alerts')).toContainText('Requested port 1 · No transition observed')
+  }
+  await page.setViewportSize({ width: 680, height: 800 })
+  await expect(page.getByLabel('Magnified view')).toBeVisible()
+  await page.locator('#stage').click()
+  await expect(capture).toHaveText('Release')
+  await page.locator('#stage').click()
+  await expect.poll(() => mouse.slice(-2)).toEqual([1, 0])
 })

@@ -5,6 +5,7 @@
 ## Before you start
 
 - **Bugs and small fixes:** open an issue or pull request directly.
+- **New hardware targets:** contributions adding other 64-bit IP-KVM boards or SBCs are welcome. Open an issue first to align on the boot contract, storage layout, and recovery path, then follow [Add a board](#add-a-board).
 - **Anything larger:** open an issue first and describe what you want to change. Hardware boot contracts, storage layouts, and wire surfaces are tight by design, and a short alignment saves wasted work.
 
 ## Making a change

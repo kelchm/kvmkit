@@ -30,8 +30,8 @@ Build the web bundle first. The daemon embeds the files present in `web/dist` at
 
 1. Open [http://127.0.0.1:8080/](http://127.0.0.1:8080/) in a current Chromium browser and use the demo password `local-demo`.
 2. Open the port picker and choose a different input. Before the first request the button reads **Select port**. The test pattern changes. The port indicator records your request. A real hotkey switch cannot confirm its current position.
-3. Try **Snapshot** to download the generated frame. Click the video to capture input, then press **Shift+Escape** to release it.
-4. Open the appliance name to view **System** and sign out. Stop the daemon with Ctrl+C in the terminal.
+3. Try **View** → **Save snapshot** to download the generated frame. On desktop, click the picture to capture input and press **Shift+Escape** to release it. On a phone, try the magnifier and **Send keys**.
+4. Open the appliance name to inspect **System** or **Sign out**. Stop the daemon with Ctrl+C in the terminal.
 
 The HTTP listener is restricted to your workstation, metrics are off and WebRTC uses an available loopback UDP port. If TCP port 8080 is occupied, choose another port in both the command and the URL. Only use throwaway data for the demo. Mock uploads can leave files on your workstation under the temporary `kvmkit-mock-<pid>` directory.
 

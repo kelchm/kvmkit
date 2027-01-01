@@ -2,7 +2,7 @@
   import { onMount, tick } from 'svelte'
   import { login, ApiError } from '../lib/api'
   import type { SessionInfo } from '../lib/types'
-  import Icon from './Icon.svelte'
+  import mark from '../../console.svg'
   let { session, signedIn }: { session: SessionInfo; signedIn: (s: SessionInfo) => void } = $props()
   let password = $state<HTMLInputElement>()!
   let code = $state<HTMLInputElement>()
@@ -37,7 +37,7 @@
 
 <div class="center">
   <div class="card">
-    <h1><Icon name="system" size={27} />kvmkit</h1>
+    <h1><img src={mark} width="27" height="27" alt="" />kvmkit</h1>
     {#if !session.configured}
       <h2>Password required</h2>
       <p>Run <code>kvmkitctl auth set-password</code> on the appliance.</p>
@@ -91,16 +91,13 @@
     font-weight: 600;
     letter-spacing: -0.6px;
   }
-  h1 :global(svg) {
-    color: var(--accent);
-  }
   input,
   button {
     height: 40px;
   }
   input[readonly] {
-    color: var(--second);
-    background: var(--panel);
+    color: var(--mid);
+    background: var(--chrome);
   }
   form > label + label {
     margin-top: 16px;

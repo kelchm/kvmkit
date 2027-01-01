@@ -1,6 +1,6 @@
 # Architecture
 
-> **One GL-RM1PE completed first installation and a site-built A/B update.** This document maps the repository boundaries, core guarantees, and settled technical decisions. Detailed subsystem behavior lives in [`docs/internals/daemon.md`](docs/internals/daemon.md), [`docs/internals/hid-and-switch.md`](docs/internals/hid-and-switch.md), [`docs/internals/web-console.md`](docs/internals/web-console.md), [`docs/internals/os-and-updates.md`](docs/internals/os-and-updates.md), and [`docs/internals/boot-rm1pe.md`](docs/internals/boot-rm1pe.md).
+> **Preview status:** The GL.iNet Comet PoE (GL-RM1PE) is the first preview target; additional 64-bit hardware follows the same layered boundaries below. This document maps the repository boundaries, core guarantees, and settled technical decisions. Detailed subsystem behavior lives in [`docs/internals/daemon.md`](docs/internals/daemon.md), [`docs/internals/hid-and-switch.md`](docs/internals/hid-and-switch.md), [`docs/internals/web-console.md`](docs/internals/web-console.md), [`docs/internals/os-and-updates.md`](docs/internals/os-and-updates.md), and [`docs/internals/boot-rm1pe.md`](docs/internals/boot-rm1pe.md).
 
 `kvmkit` separates appliance OS management from KVM data-plane handling so each layer stays small, testable, and reusable across 64-bit hardware.
 

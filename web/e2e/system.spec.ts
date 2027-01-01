@@ -42,6 +42,7 @@ test('System separates release, image and host builds without shifting', async (
   })
   await page.goto('https://console.example.test/')
   await page.locator('#systemBtn').click()
+  await page.getByRole('button', { name: 'System', exact: true }).click()
   const drawer = page.locator('#drawer')
   const value = (label: string) => drawer.getByText(label, { exact: true }).locator('+ dd')
   await expect(value('OS build')).toHaveText(legacy.build_id)

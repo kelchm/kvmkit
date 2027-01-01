@@ -13,4 +13,4 @@ If the console asks for a code after you submit the password, enter the code and
 
 Use the appliance’s HTTPS address and the username `admin` for the saved login. If you already have a password-only entry, edit that entry to add the username. Keep a separate entry for each appliance.
 
-To sign out, open **System** and select **Sign out**.
+To sign out, open the appliance name and select **Sign out**.

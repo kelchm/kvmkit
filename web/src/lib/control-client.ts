@@ -1,10 +1,12 @@
 import { getSession } from './api'
-import { keyMessage } from './hid-input'
+import { keyMessage, type PointerMessage } from './hid-input'
 import type { ControlClientMsg, ControlServerMsg, SystemStatus, CaptureEvent } from './types'
 
+type PointerSource = 'stage' | 'touchpad'
 interface Events {
   status: (status: SystemStatus) => void
   capture: (owned: boolean) => void
+  pending: (value: boolean) => void
   signal: (event: CaptureEvent) => void
   error: (message: string) => void
   online: (connected: boolean) => void
@@ -16,6 +18,7 @@ export class ControlClient {
   private requested = false
   private pendingReleases = 0
   private modifiers = 0
+  private dragOwner?: PointerSource
   private delay = 500
   private retry?: number
   private heartbeat?: number
@@ -80,7 +83,7 @@ export class ControlClient {
         break
       case 'status':
         if (this.generation !== undefined && msg.status.hid.owner_generation > this.generation)
-          this.clear()
+          this.superseded()
         this.events.status(msg.status)
         break
       case 'capture_state':
@@ -94,9 +97,13 @@ export class ControlClient {
           // A blur may already have queued release_all behind this grant.
           if (this.requested) {
             this.generation = msg.owner_generation
+            this.events.pending(false)
             this.events.capture(true)
           }
-        } else if (this.generation !== undefined && msg.owner_generation >= this.generation) this.clear()
+        } else if (this.generation !== undefined && msg.owner_generation >= this.generation) {
+          if (msg.reason === 'superseded') this.superseded()
+          else this.clear()
+        }
         break
       case 'capture_event':
         this.events.signal(msg.event)
@@ -115,14 +122,27 @@ export class ControlClient {
     return true
   }
   private clear() {
+    if (this.requested && this.generation === undefined) this.events.pending(false)
     this.requested = false
     this.generation = undefined
     this.modifiers = 0
+    this.dragOwner = undefined
     this.events.capture(false)
+  }
+  private superseded() {
+    this.clear()
+    this.events.error('Control ended elsewhere')
+  }
+  // A gesture may only continue under the grant it started with.
+  get grant() {
+    return this.socket?.readyState === WebSocket.OPEN ? this.generation : undefined
   }
   acquire() {
     this.stage.focus({ preventScroll: true })
-    if (!this.requested) this.requested = this.send({ type: 'acquire_capture' })
+    if (!this.requested && this.send({ type: 'acquire_capture' })) {
+      this.requested = true
+      this.events.pending(true)
+    }
   }
   release = () => {
     if (this.requested && this.send({ type: 'release_all' })) this.pendingReleases++
@@ -146,8 +166,14 @@ export class ControlClient {
   combo(keys: string[]) {
     if (!this.send({ type: 'key_combo', keys })) this.events.error('Control disconnected')
   }
-  pointer(msg: ControlClientMsg) {
-    if (this.generation !== undefined) this.send(msg)
+  // Button masks describe the entire mouse. A second surface must neither
+  // release a held button nor start a drag midway through a rejected press.
+  canPoint(source: PointerSource) {
+    return this.dragOwner === undefined || this.dragOwner === source
+  }
+  pointer(msg: PointerMessage, source: PointerSource = 'stage') {
+    if (this.generation === undefined || !this.canPoint(source)) return
+    if (this.send(msg)) this.dragOwner = msg.buttons ? source : undefined
   }
   close() {
     this.listeners.abort()
