@@ -1,6 +1,6 @@
 # <img src="web/console.svg" width="30" height="30" alt=""> kvmkit
 
-Most IP-KVM devices ship with opaque firmware, mutable vendor images, or cloud portals you don't control. `kvmkit` is a clean-room, MIT-licensed alternative: an immutable NixOS appliance, Rust daemon, and browser console you build and own end to end.
+`kvmkit` is a clean-room, MIT-licensed IP-KVM stack—an immutable NixOS appliance, Rust daemon, and browser console you build and operate end to end without vendor firmware, mutable root images, or cloud portals.
 
 [Try the demo](#try-the-mock-demo) · [Use the console](docs/guide/how-to/use-the-console.md) · [Build an image](docs/guide/how-to/build-gl-rm1pe.md) · [Architecture](ARCHITECTURE.md)
 
@@ -10,8 +10,8 @@ Most IP-KVM devices ship with opaque firmware, mutable vendor images, or cloud p
 
 ## Why kvmkit
 
-- **You own the OS and updates.** Images build declaratively from your own Nix flake onto an integrity-checked, read-only root filesystem (EROFS + `dm-verity`) over an ephemeral `/`, with A/B updates via `rugix-ctrl` and operator-confirmed promotion. No opaque vendor OTAs, no mutable rootfs drift, and an unconfirmed update leaves the previous primary boot image in place so a reboot (or independent power cycle if the trial is unreachable) returns to it.
-- **You own the network and remote access.** `kvmkit` has no vendor portal, telemetry, or built-in relay. `kvmkitd` runs unprivileged behind fail-closed `nftables` with no outbound network access, supports Argon2id password sign-in, optional TOTP, and scoped Bearer tokens, and keeps the USB gadget keyboard-and-mouse only until you attach a read-only image. Tailscale, NetBird, WireGuard, and ACME TLS compose as opt-in NixOS modules separate from the KVM daemon, alongside an opt-in Prometheus `/metrics` listener in `kvmkitd`.
+- **You own the OS and updates.** Images build declaratively from your own Nix flake onto an integrity-checked, read-only root filesystem (EROFS + `dm-verity`) over an ephemeral `/`, with A/B updates via `rugix-ctrl` and operator-confirmed promotion. Updates come from your own builds, root filesystems stay immutable, and an unconfirmed update leaves the previous primary boot image in place so a reboot (or independent power cycle if the trial is unreachable) returns to it.
+- **You own the network and remote access.** `kvmkit` has no vendor portal, telemetry, or built-in relay. `kvmkitd` runs unprivileged behind fail-closed `nftables` with no outbound network access, supports Argon2id password sign-in, optional TOTP, and scoped Bearer tokens, and keeps the USB gadget keyboard-and-mouse only until you attach a read-only image. Tailscale, NetBird, WireGuard, and ACME TLS compose as opt-in NixOS modules separate from the KVM daemon, and Prometheus `/metrics` is opt-in on the NixOS appliance (standalone `kvmkitd` binds `127.0.0.1:9100` by default).
 - **Clean-room, auditable stack.** A single Rust daemon binary (`kvmkitd`) embeds the desktop-and-mobile Svelte 5 console (Direct WebCodecs over WebSocket and single-port WebRTC), paired with the `kvmkitctl` CLI—all MIT-licensed. Web and CLI share one serialized HID coordinator so disconnects do not leave stuck keys, and for external hotkey switches without port readback, `kvmkit` reports observed video transitions rather than pretending active-port state is known.
 - **Not locked to one device.** SoC kernels and board boot adapters stay isolated under `platforms/` and `boards/`, hardware I/O sits behind traits in `daemon/`, and site-specific keys, switch ports, and modules live in your downstream flake.
 

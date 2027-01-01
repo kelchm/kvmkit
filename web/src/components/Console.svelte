@@ -302,7 +302,10 @@
         if (event.type !== 'signal_lost')
           Object.assign(status.video, { width: event.width, height: event.height, fps: event.fps })
       },
-      capture: (value) => (captured = value),
+      capture: (value) => {
+        captured = value
+        if (value && error === 'Control ended elsewhere') error = ''
+      },
       pending: (value) => (pending = value),
       online: (value) => {
         online = value
@@ -325,10 +328,7 @@
         playable,
         relative,
         zoom,
-        zoomTo: (value) => {
-          zoom = value
-          if (value === 'Fit') scale(value)
-        },
+        zoomTo: (value) => (zoom = value),
         pan: (x, y) => {
           pan = {
             x: rect.left + (rect.width - width) / 2 + x,
@@ -454,7 +454,8 @@
                 : (sw.pending_port != null ? 'Requesting ' : 'Requested ') +
                   port +
                   ' · ' +
-                  portName)}
+                  portName +
+                  (mobile ? ' · ' + result.label : ''))}
             disabled={blocked}
             aria-expanded={panel === 'ports'}
             onclick={(e) => show('ports', e.currentTarget)}

@@ -22,5 +22,7 @@ for (const value of Object.keys(cases) as SwitchEvidence[]) {
 }
 
 it('does not call a previous request idle after its observation is interrupted', () => {
-  expect(evidence('idle', false, 3).label).toBe('Observation interrupted')
+  const state = evidence('idle', false, 3)
+  expect(state.label).toBe('Observation interrupted')
+  expect(state.warning).toBe(true)
 })

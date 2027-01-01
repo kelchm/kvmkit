@@ -10,7 +10,7 @@ interface StageState {
   playable: boolean
   relative: boolean
   zoom: Scale
-  zoomTo: (scale: Scale) => void
+  zoomTo: (scale: number) => void
   pan: (x: number, y: number) => void
 }
 
