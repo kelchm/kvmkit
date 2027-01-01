@@ -600,9 +600,39 @@ test('picture inspection, touchpad and keyboard stay separate on rotation', asyn
   await expect(btn('Take control')).toBeVisible()
   await expect.poll(() => sent.filter((m) => m.type === 'release_all').length).toBe(1)
   await btn('View').tap()
+  await btn('200%').tap()
+  await btn('Send keys').tap()
+  const screen = page.locator('#video')
+  const before = await screen.boundingBox()
+  const bounds = await stage.boundingBox()
+  const session = await page.context().newCDPSession(page)
+  const swipe = (type: 'touchStart' | 'touchMove' | 'touchEnd', dx: number) =>
+    session.send('Input.dispatchTouchEvent', {
+      type,
+      touchPoints: type === 'touchEnd' ? [] : [{ x: bounds!.x + 100 + dx, y: bounds!.y + 90 }],
+    })
+  await swipe('touchStart', 0)
+  await swipe('touchMove', 60)
+  await swipe('touchEnd', 60)
+  await session.detach()
+  await expect.poll(async () => (await screen.boundingBox())!.x).toBeGreaterThan(before!.x)
+  expect(sent.filter((m) => m.type === 'acquire_capture')).toHaveLength(1)
+  await btn('View').tap()
+  await btn('Fit').tap()
   await btn('WebRTC').tap()
   await btn('Close panel').tap()
   await painted()
+  const video = page.locator('video#video')
+  await btn('Take control').tap()
+  await expect(pad).toBeVisible()
+  await video.evaluate((node: HTMLVideoElement) => node.pause())
+  await expect(pad).toBeHidden()
+  await expect(page.locator('footer .live')).toHaveText('Waiting')
+  await btn('Resume video').tap()
+  await expect(pad).toBeVisible()
+  await btn('Release').tap()
+  await painted()
+  await expect(btn('Take control')).toBeEnabled()
   expect(errors).toEqual([])
 })
 
@@ -652,6 +682,10 @@ test('video loss pauses pointing but preserves boot keys until explicit release'
   }
   await signal(false)
   await expect(live).toHaveText('No signal')
+  if (await page.locator('.dock').count()) {
+    await page.getByText('Keyboard active · Pointer paused').tap()
+    await expect(stage).toBeFocused()
+  }
   await page.keyboard.press('F2')
   await signal(true)
   await expect(live).toHaveText('Live')
@@ -711,6 +745,8 @@ test('mouse control follows the input device and switch warnings survive hidden 
     await page.getByRole('button', { name: 'Choose port' }).click()
     await page.locator('#drawer .port').first().click()
     await expect(page.locator('.alerts')).toContainText('Requested port 1 · No transition observed')
+    await page.getByRole('button', { name: 'Dismiss switch warning' }).click()
+    await expect(page.locator('.alerts')).toBeEmpty()
   }
   await page.setViewportSize({ width: 680, height: 800 })
   await expect(page.getByLabel('Magnified view')).toBeVisible()

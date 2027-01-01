@@ -57,6 +57,7 @@ function setup() {
     captured: false,
     blocked: false,
     inspecting: false,
+    panelOpen: false,
     playable: true,
     relative: false,
     zoom: 'Fit' as const,
@@ -143,6 +144,26 @@ it('ignores mouse input while blocked', () => {
   pointer('pointerup')
   pointer('wheel', { deltaY: 1 })
   expect(sent).toEqual([{ type: 'acquire_capture' }])
+})
+
+it('keeps physical mouse clicks available with a touch layout', () => {
+  const { pointer, sent, state } = setup()
+  state.inspecting = true
+  pointer('pointerdown')
+  pointer('pointerup')
+  expect(sent).toEqual([{ type: 'acquire_capture' }])
+})
+
+it('allows only local touch gestures behind the keypad', () => {
+  const { pointer, sent, state } = setup()
+  state.panelOpen = true
+  pointer('pointerdown')
+  pointer('pointerup')
+  pointer('pointerdown', { pointerType: 'touch' })
+  pointer('pointermove', { pointerType: 'touch', clientX: 140 })
+  pointer('pointerup', { pointerType: 'touch', clientX: 140 })
+  expect(state.pan).toHaveBeenCalledWith(40, 0)
+  expect(sent).toEqual([])
 })
 
 it('keeps taps, pan, pinch and touch cancellation local even with a live grant', () => {

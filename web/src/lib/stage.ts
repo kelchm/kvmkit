@@ -5,6 +5,7 @@ interface StageState {
   control: ControlClient
   captured: boolean
   blocked: boolean
+  panelOpen: boolean
   inspecting: boolean
   playable: boolean
   relative: boolean
@@ -29,8 +30,10 @@ export function stageInput(stage: HTMLElement, state: () => StageState) {
   let pinchScale = 0
   let drag: { id: number; grant: number; relative: boolean } | undefined
 
-  function picture(s: StageState) {
-    if (!s.playable || s.blocked) return
+  function picture(s: StageState, pointerType = 'mouse') {
+    // A phone panel shares the screen with video. Keep local gestures
+    // available while the keypad is open, without enabling mouse capture.
+    if (!s.playable || s.blocked || (s.panelOpen && pointerType === 'mouse')) return
     const video = stage.querySelector<HTMLCanvasElement | HTMLVideoElement>('#video')
     const rect = video?.getBoundingClientRect()
     if (video && rect?.width && rect.height) return { video, rect }
@@ -53,7 +56,7 @@ export function stageInput(stage: HTMLElement, state: () => StageState) {
       const s = state()
       if (s.inspecting && e.pointerType !== 'mouse') return
       e.preventDefault()
-      const image = picture(s)
+      const image = picture(s, e.pointerType)
       if (!image || !inside(e, image.rect)) return
       const mouse = e.pointerType === 'mouse'
       if (mouse && s.captured) {
@@ -84,7 +87,7 @@ export function stageInput(stage: HTMLElement, state: () => StageState) {
 
   function moveOrLift(e: PointerEvent) {
     const s = state()
-    const image = picture(s)
+    const image = picture(s, e.pointerType)
     const up = e.type === 'pointerup'
     if (drag?.id === e.pointerId) {
       if (!image || !s.captured || drag.grant !== s.control.grant) return cancelDrag()

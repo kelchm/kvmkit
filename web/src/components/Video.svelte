@@ -13,6 +13,7 @@
     failed,
     fallback,
     ready = $bindable(),
+    resume = $bindable(),
   }: {
     direct: boolean
     signal: boolean
@@ -23,6 +24,7 @@
     failed: (e: unknown) => void
     fallback: (played: boolean) => void
     ready: boolean
+    resume: (() => Promise<void>) | undefined
   } = $props()
   let canvas = $state<HTMLCanvasElement>()!,
     video = $state<HTMLVideoElement>()!
@@ -32,11 +34,15 @@
 
   onMount(() => {
     ready = false
+    resume = undefined
     stats({ mbps: 0, fps: 0 })
     // A quiet socket need not close. Expire the last picture independently
     // of transport retries, using actual draws rather than incoming bytes.
+    const player = video
     let lastFrame = -Infinity
     function drawn() {
+      // WebKit can deliver video frame callbacks for a paused MediaStream.
+      if (player?.paused) return
       lastFrame = performance.now()
       ready = signal
     }
@@ -45,7 +51,6 @@
     }, 1000)
     let stop: (() => void) | undefined
     let callback: number | undefined
-    const player = video
     try {
       if (direct) {
         stop = directVideo(canvas, stats, fallback, (value) => {
@@ -96,7 +101,18 @@
   {#if direct}
     <canvas id="video" width="0" height="0" bind:this={canvas} data-rendered={ready}></canvas>
   {:else}
-    <video id="video" bind:this={video} autoplay playsinline {muted}>
+    <video
+      id="video"
+      bind:this={video}
+      autoplay
+      playsinline
+      {muted}
+      onpause={() => {
+        ready = false
+        resume = () => video.play()
+      }}
+      onplaying={() => (resume = undefined)}
+    >
       <track kind="captions" />
     </video>
   {/if}

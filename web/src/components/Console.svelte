@@ -77,6 +77,8 @@
   let uploadController: AbortController | undefined
   let progress = $state<number | null>(null)
   let requesting = $state(false)
+  let dismissed = $state(false)
+  let resume = $state<(() => Promise<void>) | undefined>()
 
   let sw = $derived(status.switch)
   let result = $derived(evidence(sw.evidence, caps.switch_has_readback, sw.last_requested_port))
@@ -158,6 +160,9 @@
     void tick().then(() => {
       if (panel === next) drawer?.focus({ preventScroll: true })
     })
+  }
+  function keepKeyboardFocus(e: MouseEvent) {
+    if (captured || pending) e.preventDefault()
   }
   function take() {
     if (captured || pending) {
@@ -281,6 +286,7 @@
       status: (next) => {
         if (next.switch.pending_port !== null && status.switch.pending_port === null) {
           control.release()
+          dismissed = false
           detail = { x: 0.5, y: 0.5, zoom: 2 }
           if (panel === 'keys' || panel === 'ports') close(false)
         }
@@ -304,7 +310,8 @@
       return stageInput(stage, () => ({
         control,
         captured,
-        blocked: blocked || !!panel,
+        blocked,
+        panelOpen: !!panel,
         inspecting,
         playable,
         relative,
@@ -360,12 +367,8 @@
     class="primary"
     aria-pressed={captured}
     disabled={!pending && !captured && (blocked || !playable)}
-    onpointerdown={(e) => {
-      if (captured || pending) e.preventDefault()
-    }}
-    onmousedown={(e) => {
-      if (captured || pending) e.preventDefault()
-    }}
+    onpointerdown={keepKeyboardFocus}
+    onmousedown={keepKeyboardFocus}
     onclick={take}
     title={captured ? 'Release with Shift+Escape' : undefined}
   >
@@ -513,6 +516,7 @@
           stats={(value) => (stats = value)}
           failed={videoFailed}
           {fallback}
+          bind:resume
           bind:ready
         />
       {/key}
@@ -522,7 +526,9 @@
             ? 'Waiting for HDMI'
             : videoError
               ? 'Video unavailable'
-              : 'Connecting video…'}
+              : resume
+                ? 'Video paused'
+                : 'Connecting video…'}
           {#if !signal && !result.busy}<small>
               Check the video source or send a wake key.
             </small>{/if}
@@ -536,10 +542,31 @@
         onclick={() => close()}
       ></button>{/if}
     <div class="alerts" role="status">
-      {#if result.warning && port != null && (!showPorts || focused || (compact && hideStatus))}
-        <div>Requested port {port} · {result.label}</div>
+      {#if !dismissed && result.warning && port != null && (!showPorts || focused || (compact && hideStatus))}
+        <div>
+          Requested port {port} · {result.label}
+          <button
+            onpointerdown={keepKeyboardFocus}
+            onmousedown={keepKeyboardFocus}
+            aria-label="Dismiss switch warning"
+            onclick={() => (dismissed = true)}
+          >
+            <Icon name="close" />
+          </button>
+        </div>
       {/if}
       {#if !online}<div>Control disconnected · Reconnecting…</div>{/if}
+      {#if resume && !videoError && signal}
+        <div>
+          <button
+            onpointerdown={keepKeyboardFocus}
+            onmousedown={keepKeyboardFocus}
+            onclick={() => resume && run(resume)}
+          >
+            Resume video
+          </button>
+        </div>
+      {/if}
       {#if videoError}
         <div>
           {videoError}
@@ -755,8 +782,10 @@
   {:else if mobile}
     {#if inspecting}
       <Detail {stage} {detail} />
+    {:else if captured && !playable}
+      <div class="empty">Keyboard active · Pointer paused</div>
     {:else if captured}
-      <Touchpad {control} blocked={blocked || !playable} />
+      <Touchpad {control} {blocked} />
     {:else if !signal || pending || !playable || result.busy}
       <div class="empty">
         {#if result.warning && showPorts}

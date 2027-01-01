@@ -22,7 +22,7 @@ With a KVM switch, use its shared HDMI output and keyboard or hotkey socket in p
 
 The appliance emulates a keyboard and two pointing devices over USB. Closing the console releases held keys and buttons. A pending release after a USB interruption is retried when control is requested again.
 
-If the target restarts, an existing keyboard capture stays active through HDMI renegotiation and video reconnection. You can still press a boot key when the picture goes blank. Pointer input and new capture requests wait for video. An interrupted mouse drag releases control. A port change, loss of focus or a control connection drop also ends capture.
+If the target restarts, an existing keyboard capture stays active through HDMI renegotiation and video reconnection. You can still press a boot key when the picture goes blank. Pointer input and new capture requests wait for video. If the browser pauses WebRTC playback, choose **Resume video**. An interrupted mouse drag releases control. A port change, loss of focus or a control connection drop also ends capture.
 
 ### Use a phone or small window
 
@@ -32,7 +32,7 @@ Small windows use the phone layout. A physical mouse can still take control by c
 2. **Send keys.** Open the keypad for arrows, Esc and Enter. **Special** includes function keys, Ctrl+C and virtual terminals. A selected modifier applies to the next shortcut. **Text** types ASCII using a US keyboard layout. **Hold** repeats a boot key for a chosen duration. Use **Cancel** to stop a text or hold job.
 3. **Take control.** Move a finger on the touchpad to point, tap it to click, or use the left and right buttons. Hold a button while moving to drag. Scroll with two fingers. **Release** returns to viewing. Rotating between portrait and landscape releases live control.
 
-The keypad works without live capture and can release held input from another window. Opening a panel releases live control. In compact desktop windows, open **Send keys** → **More** for the full keypad.
+You can pan a zoomed picture by touch with the keypad open. The keypad works without live capture and can release held input from another window. Opening a panel releases live control. In compact desktop windows, open **Send keys** → **More** for the full keypad.
 
 ## Change inputs
 
