@@ -2,7 +2,7 @@
 
 `kvmkit` replaces the stock firmware on a **GL.iNet Comet PoE (GL-RM1PE)** with an immutable Linux IP-KVM OS and an agentless browser console for HDMI video, USB keyboard and mouse input, read-only virtual media, and hotkey KVM switching.
 
-The GL-RM1PE is the only [preview target](docs/design/board-releases.md#qualification-and-publication). First installation has been verified on one unit. Start with the local mock demo below before touching hardware. This is pre-release software. Installation requires a spare unit, off-board eMMC backups, and verified hardware recovery.
+The GL-RM1PE is the only [preview target](docs/design/board-releases.md#qualification-and-publication). This is a source preview. Try the local mock demo before touching hardware. Installation requires a spare unit, off-board eMMC backups, and verified hardware recovery.
 
 ## Try the mock demo
 
@@ -21,11 +21,11 @@ Open `http://127.0.0.1:8080/` in Chromium and sign in with `local-demo`. See the
 
 Other GL.iNet models, Raspberry Pi boards, and other single-board computers are not supported yet.
 
-- **Installation.** Verified on one GL-RM1PE unit through a one-shot recovery trial and explicit promotion to normal boot with a verified read-only root filesystem, leaving stock U-Boot and the stock partition layout untouched.
-- **Video.** 1080p60 Direct video (WebCodecs over WebSocket) measured about 59.8 fps on one unit. 1440p60 input works below 60 fps. WebRTC runs over one UDP port (3478 by default) with no external relays, and PNG snapshots work on demand.
+- **Installation and updates.** One GL-RM1PE completed first installation and a [site-built A/B update](docs/internals/os-and-updates.md#known-limits). Before confirmation, a normal reboot returned to the previous image. After confirmation, a normal reboot selected the new image. Stock U-Boot and the partition layout stayed intact.
+- **Video.** [Hardware tests](docs/internals/daemon.md#known-limits) covered 640×480, 1080p, and 1440p. A Direct client (WebCodecs over WebSocket) decoded about 59.8 fps at 1080p60. Capture at 1440p60 delivered fewer than 60 fps. WebRTC uses one UDP port (3478 by default) with no external relays. PNG snapshots work on demand.
 - **USB input and media.** Keyboard, absolute and relative mouse, and read-only ISO attach and detach passed against a Linux target (read-only `.img` files are also accepted, without a recorded hardware attach). USB stays keyboard-and-mouse only until an image is attached.
-- **Hotkey switches.** One switch was tested across two channels. Hotkey switches have no port readback, so the console shows the last requested port and observed HDMI transitions. Verify the screen before typing.
-- **Missing or unverified.** Hardware HDMI audio is unavailable (mock mode sends silent Opus only). Factory backup restore, physical power loss during promotion or updates, a follow-up A/B update, hardware watchdog reset, and firmware setup screens remain unverified on hardware (root corruption and degraded-persist fallback run in QEMU/KVM).
+- **Hotkey switches.** Tests requested all eight ports on [one switch](docs/internals/hid-and-switch.md#known-limits) and captured video after each request. The console shows the last requested port and any observed HDMI transition. The switch cannot report which computer is selected. Verify the picture before typing.
+- **Missing or unverified.** Hardware HDMI audio is unavailable. Factory backup restore, power loss during writes, hardware watchdog reset, firmware setup screens, and signed bundle installation remain unverified on hardware. Root corruption and degraded persistence have been tested in a VM.
 
 ## Build, install, and operate
 
