@@ -378,10 +378,8 @@ impl Controller {
         target.sync_all()?;
         fit::refresh_block_cache(&target)?;
         target.seek(offset)?;
-        let mut digest = Sha256::new();
         ensure!(
-            io::copy(&mut target.take(len), &mut digest)? == len
-                && digest.finalize()[..] == expected,
+            sha256_exact(&mut target, len).context("reading back rootfs")? == expected,
             "rootfs readback SHA-256 mismatch"
         );
 
@@ -578,11 +576,10 @@ impl Controller {
         boot.write_all(&fit.bytes)?;
         boot.sync_all()?;
         boot.rewind()?;
-        let mut readback = Sha256::new();
         let len = fit.bytes.len() as u64;
-        let read = std::io::copy(&mut boot.take(len), &mut readback)?;
         ensure!(
-            read == len && readback.finalize() == Sha256::digest(&fit.bytes),
+            Sha256::digest(&fit.bytes)
+                == sha256_exact(&mut boot, len).context("reading back boot")?,
             "boot readback mismatch"
         );
         bcb.write(false)?;
@@ -590,11 +587,40 @@ impl Controller {
     }
 }
 
+// Hash exactly `len` bytes from the current position. A short read is an error.
+fn sha256_exact(source: &mut impl Read, len: u64) -> io::Result<[u8; 32]> {
+    let mut digest = Sha256::new();
+    let mut buffer = vec![0; 64 * 1024];
+    let mut remaining = len;
+    while remaining > 0 {
+        let size = remaining.min(buffer.len() as u64) as usize;
+        source.read_exact(&mut buffer[..size])?;
+        digest.update(&buffer[..size]);
+        remaining -= size as u64;
+    }
+    Ok(digest.finalize().into())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use std::os::unix::fs::symlink;
     use tempfile::TempDir;
+
+    #[test]
+    fn readback_hash_covers_exactly_the_requested_extent() {
+        let data: Vec<u8> = (0..150_000u32).map(|n| n as u8).collect();
+        for len in [0, 1, 64 * 1024, 64 * 1024 + 1, data.len()] {
+            let mut source = data.as_slice();
+            assert_eq!(
+                Sha256::digest(&data[..len]),
+                sha256_exact(&mut source, len as u64).unwrap()
+            );
+            assert_eq!(source.len(), data.len() - len);
+        }
+        let short = sha256_exact(&mut data.as_slice(), data.len() as u64 + 1).unwrap_err();
+        assert_eq!(short.kind(), ErrorKind::UnexpectedEof);
+    }
 
     fn add_sysfs_block(
         root: &Path,

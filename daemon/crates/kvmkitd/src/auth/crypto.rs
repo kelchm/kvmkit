@@ -1,9 +1,8 @@
 use argon2::{
-    Algorithm, Argon2, Params, PasswordHasher, Version,
-    password_hash::{PasswordHash, SaltString},
+    Algorithm, Argon2, Params, PasswordHasher, Version, password_hash::phc::PasswordHash,
 };
-use hmac::{Hmac, Mac};
-use rand::{RngCore, rngs::OsRng};
+use hmac::{Hmac, KeyInit, Mac};
+use rand::{TryRng, rngs::SysRng};
 use sha1::Sha1;
 use subtle::ConstantTimeEq;
 use zeroize::{ZeroizeOnDrop, Zeroizing};
@@ -29,7 +28,7 @@ fn kdf() -> Argon2<'static> {
 
 pub(super) fn random_bytes<const N: usize>() -> Result<Zeroizing<[u8; N]>, AuthError> {
     let mut bytes = Zeroizing::new([0; N]);
-    OsRng
+    SysRng
         .try_fill_bytes(&mut *bytes)
         .map_err(|_| AuthError::Internal("OS randomness unavailable".into()))?;
     Ok(bytes)
@@ -39,10 +38,9 @@ pub fn hash_password(password: &str) -> Result<String, AuthError> {
     if password.is_empty() {
         return Err(AuthError::ConfigInvalid("empty password".into()));
     }
-    let salt = SaltString::encode_b64(&*random_bytes::<16>()?)
-        .map_err(|_| AuthError::Internal("salt encoding failed".into()))?;
+    let salt = random_bytes::<16>()?;
     kdf()
-        .hash_password(password.as_bytes(), &salt)
+        .hash_password_with_salt(password.as_bytes(), &*salt)
         .map(|phc| phc.to_string())
         .map_err(|_| AuthError::Internal("password hashing failed".into()))
 }
@@ -66,12 +64,8 @@ impl Password {
         {
             return None;
         }
-        let mut salt = [0; 16];
-        if phc.salt?.decode_b64(&mut salt).ok()?.len() != salt.len() {
-            return None;
-        }
         Some(Self {
-            salt,
+            salt: phc.salt?.as_ref().try_into().ok()?,
             digest: phc.hash?.as_bytes().try_into().ok()?,
         })
     }
@@ -153,5 +147,19 @@ mod tests {
         let mut digest = [0; 32];
         kdf().hash_password_into(b"", &salt, &mut digest).unwrap();
         assert!(!Password { salt, digest }.verify("").unwrap());
+    }
+
+    // Produced by argon2 0.5.3. Either OS slot may read a hash the other one wrote.
+    #[test]
+    fn argon2_0_5_hash_verifies_and_reencodes_identically() {
+        const STORED: &str = "$argon2id$v=19$m=65536,t=3,p=1$ABEiM0RVZneImaq7zN3u/w$xjp+gPKaJR/w8QZ8UdCP8SWUGZxdK9SlHZU0jzogWIM";
+        let password = "correct horse battery staple";
+        let stored = Password::parse(STORED).unwrap();
+        assert!(stored.verify(password).unwrap());
+        assert!(!stored.verify("wrong password").unwrap());
+        let encoded = kdf()
+            .hash_password_with_salt(password.as_bytes(), &stored.salt)
+            .unwrap();
+        assert_eq!(encoded.to_string(), STORED);
     }
 }

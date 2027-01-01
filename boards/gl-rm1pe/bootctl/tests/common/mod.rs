@@ -51,7 +51,7 @@ pub fn trial_pair() -> (Vec<u8>, String) {
             break;
         }
     }
-    let root = format!("{:x}", hash(children));
+    let root = hex::encode(hash(children));
     image.extend(sb);
     for level in levels.into_iter().rev() {
         image.extend(level);
@@ -65,10 +65,9 @@ pub fn fingerprint(kernel: &[u8], hash: &str) -> String {
 }
 
 pub fn fingerprint_with_init(kernel: &[u8], init: &[u8], hash: &str) -> String {
-    format!(
-        "{:x}",
-        Sha256::digest([kernel, DTB, init, hash.as_bytes()].concat())
-    )
+    hex::encode(Sha256::digest(
+        [kernel, DTB, init, hash.as_bytes()].concat(),
+    ))
 }
 
 pub fn slot_env(kernel: &[u8], hash: &str) -> String {

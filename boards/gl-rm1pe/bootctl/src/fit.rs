@@ -154,7 +154,7 @@ fn verify(mut bytes: Vec<u8>) -> Result<VerifiedFit> {
         .chain_update(slot.root_hash.as_bytes())
         .finalize();
     ensure!(
-        format!("{fingerprint:x}") == slot.boot_fingerprint,
+        hex::encode(fingerprint) == slot.boot_fingerprint,
         "BOOT_FINGERPRINT mismatch"
     );
     let images = images.keys().map(|s| (*s).to_owned()).collect();
@@ -163,7 +163,7 @@ fn verify(mut bytes: Vec<u8>) -> Result<VerifiedFit> {
         header_size,
         total_bytes,
         images,
-        fit_sha256: format!("{:x}", Sha256::digest(&bytes)),
+        fit_sha256: hex::encode(Sha256::digest(&bytes)),
         verity_roothash: slot.root_hash,
         rootfs_bytes: slot.total_bytes,
         boot_fingerprint: slot.boot_fingerprint,
@@ -199,8 +199,7 @@ impl VerifiedFit {
     }
 
     fn matches_root(&self, block: &Block) -> bool {
-        let hash = self.salted_hash(block);
-        format!("{hash:x}") == self.verity_roothash
+        hex::encode(self.salted_hash(block)) == self.verity_roothash
     }
 
     fn check_superblock(&self, sb: &Block) -> Result<()> {
