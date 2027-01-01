@@ -32,7 +32,7 @@ stdenv.mkDerivation (finalAttrs: {
     inherit (finalAttrs) pname version src;
     inherit pnpm;
     fetcherVersion = 5;
-    hash = "sha256-BBtUXfHk5rxs31RkYg4aypH2u4kEFZrR45Sj9U4pi54=";
+    hash = "sha256-VdSUMCiyZdMM3ud4g6VB7TafCdEgND6XVi4ft3ic8FI=";
     env = {
       npm_config_manage_package_manager_versions = "false";
       pnpm_config_manage_package_manager_versions = "false";
