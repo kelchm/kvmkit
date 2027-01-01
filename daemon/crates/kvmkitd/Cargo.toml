@@ -55,4 +55,4 @@ zeroize.workspace = true
 [dev-dependencies]
 hyper = { version = "1.13.1", features = ["client", "http2"] }
 tempfile = "3.26.0"
-tokio-tungstenite = "0.29.0"
+tokio-tungstenite = "0.30.0"
