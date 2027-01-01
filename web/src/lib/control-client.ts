@@ -5,6 +5,7 @@ import type { ControlClientMsg, ControlServerMsg, SystemStatus, CaptureEvent } f
 interface Events {
   status: (status: SystemStatus) => void
   capture: (owned: boolean) => void
+  pending: (value: boolean) => void
   signal: (event: CaptureEvent) => void
   error: (message: string) => void
   online: (connected: boolean) => void
@@ -80,7 +81,7 @@ export class ControlClient {
         break
       case 'status':
         if (this.generation !== undefined && msg.status.hid.owner_generation > this.generation)
-          this.clear()
+          this.superseded()
         this.events.status(msg.status)
         break
       case 'capture_state':
@@ -94,9 +95,13 @@ export class ControlClient {
           // A blur may already have queued release_all behind this grant.
           if (this.requested) {
             this.generation = msg.owner_generation
+            this.events.pending(false)
             this.events.capture(true)
           }
-        } else if (this.generation !== undefined && msg.owner_generation >= this.generation) this.clear()
+        } else if (this.generation !== undefined && msg.owner_generation >= this.generation) {
+          if (msg.reason === 'superseded') this.superseded()
+          else this.clear()
+        }
         break
       case 'capture_event':
         this.events.signal(msg.event)
@@ -115,14 +120,26 @@ export class ControlClient {
     return true
   }
   private clear() {
+    if (this.requested && this.generation === undefined) this.events.pending(false)
     this.requested = false
     this.generation = undefined
     this.modifiers = 0
     this.events.capture(false)
   }
+  private superseded() {
+    this.clear()
+    this.events.error('Control taken over')
+  }
+  // A gesture may only continue under the grant it started with.
+  get grant() {
+    return this.socket?.readyState === WebSocket.OPEN ? this.generation : undefined
+  }
   acquire() {
     this.stage.focus({ preventScroll: true })
-    if (!this.requested) this.requested = this.send({ type: 'acquire_capture' })
+    if (!this.requested && this.send({ type: 'acquire_capture' })) {
+      this.requested = true
+      this.events.pending(true)
+    }
   }
   release = () => {
     if (this.requested && this.send({ type: 'release_all' })) this.pendingReleases++

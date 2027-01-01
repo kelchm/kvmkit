@@ -1,13 +1,17 @@
 <script lang="ts">
-  import { onMount, untrack } from 'svelte'
+  import { onMount, tick, untrack } from 'svelte'
   import type { SystemStatus, Capabilities } from '../lib/types'
   import * as api from '../lib/api'
   import { ControlClient } from '../lib/control-client'
   import { evidence } from '../lib/switch-evidence'
-  import { visible, type Layout, type Shortcut } from '../lib/layout-prefs'
+  import { type Layout } from '../lib/layout-prefs'
   import { videoRect, type Scale } from '../lib/hid-input'
   import { stageInput } from '../lib/stage'
   import Icon from './Icon.svelte'
+  import Detail from './Detail.svelte'
+  import Touchpad from './Touchpad.svelte'
+  import Ports from './Ports.svelte'
+  import View from './View.svelte'
   import Keys from './Keys.svelte'
   import Media from './Media.svelte'
   import Display from './Display.svelte'
@@ -25,22 +29,40 @@
     layout: Layout
     signedOut: () => void
   } = $props()
-  const titles = { system: 'System', media: 'Virtual media', display: 'Display & layout', keys: 'Keys' }
-  type Drawer = keyof typeof titles
-  type Menu = 'view' | 'ports' | 'evidence' | 'transport' | 'scale' | 'mouse'
+  const titles = {
+    device: 'Appliance',
+    system: 'System',
+    media: 'Virtual media',
+    usb: 'USB & input',
+    display: 'Video source',
+    keys: 'Send keys',
+    ports: 'Request port',
+    view: 'View',
+    scale: 'Picture size',
+  }
+  type Panel = keyof typeof titles
   let status = $state(untrack(() => initial))
-  let drawer = $state<Drawer>(),
-    menu = $state<Menu>()
-  let customize = $state(false),
-    paste = $state(false),
-    focused = $state(false)
+  let panel = $state<Panel>()
+  let hostWidth = $state(window.innerWidth),
+    hostHeight = $state(window.innerHeight)
+  const coarse = window.matchMedia('(pointer:coarse)')
+  let touch = $state(coarse.matches)
+  let mobile = $derived(hostWidth < 690 || hostHeight < 465 || touch)
+  let landscape = $derived(mobile && hostWidth > hostHeight && hostWidth >= 510)
+  let compact = $derived(!mobile && hostWidth < 1150)
+  let expanded = $state(false)
+  let quick = $derived(!mobile && panel === 'keys' && hostWidth < 1300 && !expanded)
+  let focused = $state(false)
+  let full = $state(false)
+  let pending = $state(false)
+  let launcher: HTMLElement | undefined
+  let drawer = $state<HTMLElement>()
   let error = $state(''),
     online = $state(false),
     captured = $state(false),
     relative = $state(false)
-  let sticky = $state<string[]>([])
-  let stage: HTMLButtonElement
-  let control: ControlClient
+  let stage = $state<HTMLButtonElement>()!
+  let control = $state<ControlClient>()!
   let width = $state(0),
     height = $state(0)
   let zoom = $state<Scale>('Fit'),
@@ -55,10 +77,9 @@
   let uploadController: AbortController | undefined
   let progress = $state<number | null>(null)
   let requesting = $state(false)
-  let dismissed = $state(false)
 
   let sw = $derived(status.switch)
-  let result = $derived(evidence(sw.evidence, caps.switch_has_readback))
+  let result = $derived(evidence(sw.evidence, caps.switch_has_readback, sw.last_requested_port))
   let port = $derived(sw.pending_port ?? sw.last_requested_port)
   let portName = $derived(
     caps.switch_ports.find((p) => p.port === port)?.name ?? sw.last_requested_name ?? 'Select port',
@@ -66,14 +87,44 @@
   let job = $derived(status.hid.active_job)
   let blocked = $derived(!online || !!job || requesting || result.busy)
   let signal = $derived(status.video.signal)
-  let fault = $derived(!result.busy && (!signal || (result.warning && !dismissed)))
+  const playable = $derived(signal && ready && !videoError)
+  const inspecting = $derived(
+    mobile &&
+      layout.detail &&
+      zoom === 'Fit' &&
+      !captured &&
+      !pending &&
+      !panel &&
+      playable &&
+      !result.busy,
+  )
+  const showPorts = $derived(caps.switch_ports.length > 0 && (mobile || layout.switch !== 'hidden'))
+  const bar = $derived(
+    !mobile && !compact && hostHeight >= 600 && showPorts && layout.switch === 'bar',
+  )
+  const action = $derived(
+    pending
+      ? 'Requesting'
+      : captured
+        ? 'Controlling'
+        : panel === 'keys'
+          ? 'Keypad active'
+          : 'Viewing',
+  )
+  const hideStatus = $derived(
+    !mobile && (focused || layout.status === 'hidden') && !captured && !pending && !panel,
+  )
+  const appName = $derived(caps.appliance_name)
+  function shorten(name: string, n: number) {
+    const chars = Array.from(name)
+    return chars.length <= n
+      ? name
+      : chars.slice(0, n - 6).join('') + '…' + chars.slice(-5).join('')
+  }
   let rect = $derived(
     videoRect({ width, height }, signal ? status.video : { width: 1, height: 1 }, zoom, pan),
   )
   let attached = $derived(!!status.media.attached_image)
-  const isSticky = (key: string) => key === 'Alt' || key === 'Ctrl'
-  const show = (name: Shortcut) => visible(layout, name)
-
   function report(e: unknown) {
     if (e instanceof api.ApiError && e.status === 401) return signedOut()
     error = e instanceof Error ? e.message : 'Request failed'
@@ -86,20 +137,42 @@
       report(e)
     }
   }
-  function open(panel: Drawer, extra = false) {
+  function close(restore = true) {
+    panel = undefined
+    expanded = false
+    if (restore) launcher?.focus({ preventScroll: true })
+    launcher = undefined
+  }
+  function show(next: Panel, trigger?: HTMLElement) {
     control.release()
-    menu = undefined
-    drawer = drawer === panel && !extra ? undefined : panel
-    customize = panel === 'display' && extra
-    paste = panel === 'keys' && extra
+    if (panel === next) {
+      close()
+      return
+    }
+    if (trigger) launcher = trigger
+    panel = next
+    expanded = false
+    void tick().then(() => {
+      if (panel === next) drawer?.focus({ preventScroll: true })
+    })
+  }
+  function take() {
+    if (captured || pending) {
+      control.release()
+      return
+    }
+    if (!playable || blocked) return
+    close(false)
+    control.acquire()
   }
   function focus() {
+    if (mobile) return
     control.release()
-    menu = drawer = undefined
+    close(false)
     focused = !focused
   }
   function fullscreen() {
-    menu = undefined
+    close()
     void run(() =>
       document.fullscreenElement
         ? document.exitFullscreen()
@@ -107,7 +180,7 @@
     )
   }
   function signOut() {
-    menu = undefined
+    close(false)
     control.release()
     void run(async () => {
       await api.logout()
@@ -115,41 +188,30 @@
     })
   }
   function hotkey(event: KeyboardEvent) {
-    if (event.shiftKey && event.code === 'F11') {
+    if (!mobile && event.shiftKey && event.code === 'F11') {
       event.preventDefault()
       if (!event.repeat) focus()
     } else if (event.code === 'Escape' && !event.defaultPrevented) {
-      if (menu) menu = undefined
-      else if (drawer) drawer = undefined
+      if (panel) close()
       else if (focused) focus()
     }
   }
   function release() {
-    sticky = []
     control.release()
     void run(api.releaseAllKeys)
-  }
-  function toggle(key: string) {
-    sticky = sticky.includes(key) ? sticky.filter((k) => k !== key) : [...sticky, key]
-  }
-  function combo(keys: string[]) {
-    if (blocked) return
-    control.combo([...new Set([...sticky, ...keys])])
-    sticky = []
   }
   function scale(value: Scale) {
     zoom = value
     pan = { x: 0, y: 0 }
-    menu = undefined
+    if (panel === 'scale') close()
   }
-  async function request(port: number) {
+  async function request(n: number) {
     if (blocked) return
-    menu = undefined
-    dismissed = false
     control.release()
-    sticky = []
+    close(false)
     requesting = true
-    await run(() => api.switchPort(port))
+    scale('Fit')
+    await run(() => api.switchPort(n))
     requesting = false
   }
   async function upload(file: File) {
@@ -165,7 +227,7 @@
     }
   }
   function snapshot() {
-    menu = undefined
+    close()
     void run(async () => {
       const url = URL.createObjectURL(await api.fetchSnapshotBlob())
       const link = document.createElement('a')
@@ -176,7 +238,7 @@
     })
   }
   function selectTransport(value: string) {
-    menu = undefined
+    control?.release()
     muted = true
     allowInitialFallback = false
     transport = value
@@ -185,7 +247,8 @@
     restart++
   }
   function fallback(played: boolean) {
-    if (allowInitialFallback && !played && caps.transports.includes('webrtc')) selectTransport('webrtc')
+    if (allowInitialFallback && !played && caps.transports.includes('webrtc'))
+      selectTransport('webrtc')
     else videoError = played ? 'Direct video stopped.' : 'Direct video unavailable.'
   }
   function videoFailed(e: unknown) {
@@ -193,25 +256,31 @@
     videoError = e instanceof Error ? e.message : 'Video unavailable'
   }
   function audio() {
-    menu = undefined
     if (transport !== 'webrtc') selectTransport('webrtc')
     muted = !muted
   }
-  function retry() {
-    if (result.warning && sw.last_requested_port && (signal || sw.evidence === 'timeout'))
-      void request(sw.last_requested_port)
-    else {
-      allowInitialFallback = false
-      videoError = ''
-      restart++
-      void run(api.forceIdr)
-    }
-  }
+  // Revoke capture before changing interaction surfaces. Keep the video
+  // component mounted during rotation, panel changes and inspection.
+  $effect(() => {
+    void mobile
+    void landscape
+    void playable
+    untrack(() => {
+      if (mobile) focused = false
+      if (panel === 'scale' && mobile) close(false)
+      control?.release()
+    })
+  })
 
   onMount(() => {
+    const updateTouch = () => (touch = coarse.matches)
+    coarse.addEventListener('change', updateTouch)
     control = new ControlClient(stage, {
       status: (next) => {
-        if (next.switch.pending_port !== null) dismissed = false
+        if (next.switch.pending_port !== null && status.switch.pending_port === null) {
+          control.release()
+          if (panel === 'keys' || panel === 'ports') close(false)
+        }
         status = next
       },
       signal: (event) => {
@@ -220,6 +289,7 @@
           Object.assign(status.video, { width: event.width, height: event.height, fps: event.fps })
       },
       capture: (value) => (captured = value),
+      pending: (value) => (pending = value),
       online: (value) => (online = value),
       error: (message) => (error = message),
       expired: signedOut,
@@ -227,7 +297,10 @@
     const stop = stageInput(stage, () => ({
       control,
       captured,
-      blocked,
+      blocked: blocked || (!!panel && !mobile),
+      mobile,
+      inspecting,
+      playable,
       relative,
       zoom,
       zoomTo: (value) => {
@@ -242,206 +315,163 @@
       },
     }))
     return () => {
+      coarse.removeEventListener('change', updateTouch)
       stop()
       control.close()
       uploadController?.abort()
     }
   })
-  let anchor = $state<DOMRect>()
-  function popup(event: MouseEvent, name: Menu) {
-    if (!(event.currentTarget as Element).closest('#popup'))
-      anchor = (event.currentTarget as Element).getBoundingClientRect()
-    menu = menu === name ? undefined : name
-  }
-  function place(node: HTMLElement) {
-    if (!anchor) return
-    const below = anchor.y < window.innerHeight / 2
-    node.style.maxHeight = (below ? window.innerHeight - anchor.bottom - 14 : anchor.top - 14) + 'px'
-    node.style.left =
-      Math.max(
-        8,
-        Math.min(
-          window.innerWidth - node.offsetWidth - 8,
-          anchor.x + (anchor.width - node.offsetWidth) / 2,
-        ),
-      ) + 'px'
-    node.style[below ? 'top' : 'bottom'] =
-      (below ? anchor.bottom + 6 : window.innerHeight - anchor.top + 6) + 'px'
-    node.focus({ preventScroll: true })
-  }
-  function outside(e: Event) {
-    if (menu && e.target instanceof Element && !e.target.closest('#popup,[aria-expanded]'))
-      menu = undefined
-  }
 </script>
 
-<svelte:window onkeydown={hotkey} onpointerdown={outside} onresize={() => (menu = undefined)} />
-{#snippet chevron()}<Icon name="down" size={12} />{/snippet}
-{#snippet ports()}
-  {#each caps.switch_ports as p}
+<svelte:head><title>{appName} · kvmkit</title></svelte:head>
+<svelte:window onkeydown={hotkey} />
+<svelte:document onfullscreenchange={() => (full = !!document.fullscreenElement)} />
+{#snippet more()}<Icon name="down" size={14} />{/snippet}
+{#snippet actions()}
+  {#if mobile || layout.visible.keys}
     <button
-      class="port"
-      title={p.name}
-      aria-label={'Port ' + p.port + ' ' + p.name}
-      aria-current={port === p.port}
-      disabled={blocked}
-      onclick={() => request(p.port)}
+      id="keysBtn"
+      class="outline"
+      aria-expanded={panel === 'keys'}
+      onclick={(e) => show('keys', e.currentTarget)}
     >
-      <b>{p.port}</b><span class="truncate">{p.name}</span>
+      <Icon name="keys" size={18} />{mobile && panel === 'keys' ? 'Hide keys' : 'Send keys'}
     </button>
-  {/each}
-{/snippet}
-{#snippet captureButton()}
+  {/if}
   <button
     id="capture"
-    onmousedown={(e) => {
-      if (captured) e.preventDefault()
-    }}
-    disabled={blocked && !captured}
+    class="primary"
     aria-pressed={captured}
-    title="Release with Shift+Escape"
-    onclick={() => {
-      menu = undefined
-      if (captured) control.release()
-      else control.acquire()
+    disabled={!pending && !captured && (blocked || !playable)}
+    onpointerdown={(e) => {
+      if (captured || pending) e.preventDefault()
     }}
+    onmousedown={(e) => {
+      if (captured || pending) e.preventDefault()
+    }}
+    onclick={take}
+    title={captured ? 'Release with Shift+Escape' : undefined}
   >
-    <Icon name="capture" />{captured ? 'Captured' : 'Capture off'}
+    <Icon name={captured ? 'release' : 'cursor'} />{captured
+      ? 'Release'
+      : pending
+        ? 'Cancel'
+        : 'Take control'}
   </button>
 {/snippet}
-{#snippet streamButtons(hidden: boolean)}
-  {#if show('transport') !== hidden}
-    <button
-      id="transport"
-      aria-label="Transport"
-      aria-expanded={menu === 'transport'}
-      onclick={(e) => popup(e, 'transport')}
-    >
-      {transport === 'direct' ? 'Direct' : 'WebRTC'}{@render chevron()}
-    </button>
-  {/if}
-  {#if caps.has_audio && show('audio') !== hidden}
-    <button id="audio" aria-label="Audio" title="Audio via WebRTC" aria-pressed={!muted} onclick={audio}>
-      <Icon name={muted ? 'muted' : 'audio'} /><span>Audio</span>
-    </button>
-  {/if}
-  {#if show('snapshot') !== hidden}
-    <button id="snap" aria-label="Snapshot" title="Download PNG" disabled={!signal} onclick={snapshot}>
-      <Icon name="snapshot" /><span>Snapshot</span>
-    </button>
-  {/if}
-  {#if show('scale') !== hidden}
-    <button
-      id="zoom"
-      aria-label="Scale"
-      aria-expanded={menu === 'scale'}
-      onclick={(e) => popup(e, 'scale')}
-    >
-      <Icon name="zoom" />{zoom === 'Fit' ? zoom : zoom + '%'}{@render chevron()}
-    </button>
-  {/if}
-  {#if show('display') !== hidden}<button
-      id="displayBtn"
-      aria-expanded={drawer === 'display'}
-      onclick={() => open('display')}
-    >
-      <Icon name="display" />Display
-    </button>{/if}
+{#snippet viewButton()}
+  <button id="more" aria-expanded={panel === 'view'} onclick={(e) => show('view', e.currentTarget)}>
+    <Icon name="view" />View{#if !mobile && !compact}{@render more()}{/if}
+  </button>
 {/snippet}
-{#snippet inputButtons(hidden: boolean)}
-  {#if show('mouse') !== hidden}
-    <button
-      id="mouse"
-      aria-label="Mouse mode"
-      aria-expanded={menu === 'mouse'}
-      onclick={(e) => popup(e, 'mouse')}
-    >
-      <Icon name="mouse" />{relative ? 'Relative' : 'Absolute'}{@render chevron()}
-    </button>
-  {/if}
-  {#if show('capture') !== hidden}{@render captureButton()}{/if}
-  {#if show('keys') !== hidden}<button
-      id="keysBtn"
-      aria-expanded={drawer === 'keys'}
-      onclick={() => open('keys')}
-    >
-      <Icon name="keys" />Keys
-    </button>{/if}
+{#snippet observation()}
+  <span id="result" class={{ warn: result.warning }}>{result.label}</span>
+{/snippet}
+{#snippet mediaButton()}
+  <button
+    id="mediaBtn"
+    aria-label="Virtual media"
+    aria-expanded={panel === 'media'}
+    class={{ selected: attached }}
+    onclick={(e) => show('media', e.currentTarget)}
+  >
+    <Icon name="media" />{attached ? 'Attached' : 'Media'}
+  </button>
 {/snippet}
 
-{#if !focused}
+<div
+  bind:clientWidth={hostWidth}
+  bind:clientHeight={hostHeight}
+  class={{
+    console: true,
+    mobile,
+    landscape,
+    compact,
+    focused,
+    quick,
+    small: hostWidth < 360 || hostHeight < 770,
+    fullframe:
+      mobile && !panel && !captured && !pending && (!layout.detail || zoom !== 'Fit') && playable,
+  }}
+  style:--image-height={Math.min(
+    hostWidth * (signal && status.video.width ? status.video.height / status.video.width : 9 / 16),
+    hostHeight * 0.36,
+  ) + 'px'}
+>
   <header>
-    <div id="appliance" class="group">
+    {#if !focused}
       <button
         id="systemBtn"
-        aria-label={'System · ' + caps.appliance_name}
-        title={caps.appliance_name}
-        aria-expanded={drawer === 'system'}
-        onclick={() => open('system')}
+        aria-label={'Appliance · ' + appName}
+        title={appName}
+        aria-expanded={panel === 'device'}
+        onclick={(e) => show('device', e.currentTarget)}
       >
-        <Icon name="system" size={20} /><span class="truncate">{caps.appliance_name}</span><span
-          class="compact"
-        >
-          System
-        </span>
+        <Icon name="server" size={19} /><span class="id">
+          <span class="caption">Appliance</span><span class="truncate">
+            {shorten(appName, mobile ? 9 : compact ? 12 : 28)}
+          </span>
+        </span>{@render more()}
       </button>
-      {#if caps.has_virtual_media && show('media')}
-        <i></i><button
-          id="mediaBtn"
-          aria-label="Virtual media"
-          class={{ selected: attached }}
-          aria-expanded={drawer === 'media'}
-          onclick={() => open('media')}
-        >
-          <Icon name="media" /><span>Virtual media</span><span class="compact">Media</span>
-        </button>
+      {#if showPorts}
+        <div id="switcher">
+          <button
+            id="picker"
+            aria-label={'Choose port · ' +
+              (port == null
+                ? 'No request'
+                : (sw.pending_port != null ? 'Requesting ' : 'Requested ') +
+                  port +
+                  ' · ' +
+                  portName)}
+            disabled={blocked}
+            aria-expanded={panel === 'ports'}
+            onclick={(e) => show('ports', e.currentTarget)}
+          >
+            {#if !compact && !mobile}<Icon name="ports" />{/if}
+            <span class="id">
+              <span class="request">
+                {#if port != null}{sw.pending_port != null ? 'Requesting' : 'Requested'}
+                  <span class="portid" id="portNum">{port}</span>{/if}
+                {#if mobile}<span class="evidence">{@render observation()}</span>{/if}
+              </span>
+              <span class="truncate" id="portName">
+                {shorten(portName, mobile ? 16 : compact ? 12 : 21)}
+              </span>
+            </span>{@render more()}
+          </button>
+          {#if !mobile && !compact}<span class="evidence">
+              <Icon name="activity" size={15} />{@render observation()}
+            </span>{/if}
+        </div>
       {/if}
-    </div>
-    {#if caps.switch_ports.length && layout.switch !== 'hidden'}
-      <div id="switcher">
-        <button
-          id="picker"
-          title={'Last request · ' + portName}
-          aria-label="Choose port"
-          disabled={blocked}
-          aria-expanded={menu === 'ports'}
-          onclick={(e) => popup(e, 'ports')}
-        >
-          <b id="portNum">{port ?? '–'}</b><span id="portName" class="truncate">
-            {portName}
-          </span>{@render chevron()}
-        </button>
-        <i></i>
-        <button
-          id="evidence"
-          class={{ warn: result.warning }}
-          title={result.explanation}
-          aria-expanded={menu === 'evidence'}
-          onclick={(e) => popup(e, 'evidence')}
-        >
-          <span id="result" class="truncate">{result.label}</span><Icon name="info" size={14} />
-        </button>
-      </div>
-    {/if}
-    <div id="viewport" class="group">
-      {#if show('focus')}<button id="focus" onclick={focus} title="Shift+F11">
-          <Icon name="focus" />Focus
-        </button>{/if}
-      <button id="more" aria-expanded={menu === 'view'} onclick={(e) => popup(e, 'view')}>
-        <Icon name="view" />View{@render chevron()}
+      {#if !mobile}
+        <div class="spacer"></div>
+        {#if !compact && caps.has_virtual_media && layout.visible.media}{@render mediaButton()}{/if}
+        {@render viewButton()}
+      {/if}
+    {:else}
+      <button id="exitFocus" class="outline" onclick={focus}>
+        <Icon name="shrink" />Exit focus
       </button>
-      {#if show('fullscreen')}<i></i><button aria-label="Fullscreen" class="icon" onclick={fullscreen}>
-          <Icon name="full" />
-        </button>{/if}
-    </div>
+    {/if}
+    {#if !mobile}<div class="actions">{@render actions()}</div>{/if}
   </header>
-  {#if caps.switch_ports.length && layout.switch === 'bar'}<nav id="ports" aria-label="Ports">
-      {@render ports()}
-    </nav>{/if}
-{/if}
-
-<main>
-  <div class="surface">
+  {#if bar && !focused}
+    <nav id="ports" aria-label="Pinned ports">
+      {#each caps.switch_ports as p}
+        <button
+          class="outline"
+          title={p.name}
+          disabled={blocked}
+          onclick={(e) => (p.port === port ? show('ports', e.currentTarget) : request(p.port))}
+        >
+          <span class="portid">{p.port}</span><span class="truncate">{shorten(p.name, 14)}</span>
+        </button>
+      {/each}
+    </nav>
+  {/if}
+  <main>
     <button
       id="stage"
       class={{ captured }}
@@ -451,7 +481,7 @@
       bind:clientWidth={width}
       bind:clientHeight={height}
       onclick={(e) => {
-        if (e.detail === 0 && !blocked) control.acquire()
+        if (e.detail === 0 && !mobile && !panel && !captured && !pending) take()
       }}
     >
       {#key restart}
@@ -467,77 +497,197 @@
           bind:ready
         />
       {/key}
-      {#if !signal || !ready}
+      {#if !playable}
         <span id="blank">
-          <Icon name="blank" size={34} />{!signal ? 'No HDMI signal' : videoError ? 'Video unavailable' : 'Connecting video…'}
+          <Icon name="nocable" size={30} />{!signal
+            ? 'Waiting for HDMI'
+            : videoError
+              ? 'Video unavailable'
+              : 'Connecting video…'}
+          {#if !signal && !result.busy}<small>
+              Check the video source or send a wake key.
+            </small>{/if}
         </span>
       {/if}
     </button>
-    <div class="overlay">
-      {#if videoError || error || !online || fault || job || status.hid.held_modifiers.length || status.hid.pending_neutral}
-        <div id="alerts" role="status">
-          {#if !online}<span>Control disconnected</span>{/if}
-          {#if videoError}
-            <div>
-              {videoError}
-              {#if transport === 'webrtc' && caps.transports.includes('direct')}
-                <button onclick={() => selectTransport('direct')}>Try Direct</button>
-              {:else}
-                <button onclick={() => selectTransport(transport)}>Retry video</button>
-              {/if}
-            </div>
-          {/if}
-          {#if error}<div>
-              {error}<button aria-label="Dismiss" onclick={() => (error = '')}>
-                <Icon name="close" />
-              </button>
-            </div>{/if}
-          {#if fault}
-            <div>
-              {signal ? result.label : 'No HDMI signal'}<button disabled={blocked} onclick={retry}>
-                Retry
-              </button>
-              {#if signal}<button aria-label="Dismiss switch warning" onclick={() => (dismissed = true)}>
-                  <Icon name="close" />
-                </button>{/if}
-            </div>
-          {/if}
-          {#if job}
-            <div id="jobPill">
-              {#if job.kind === 'paste'}Paste {job.progress} / {job.total}
-              {:else if job.kind === 'bios_hold'}BIOS hold · {Math.ceil((job.remaining_ms ?? 0) / 1000)} s
-              {:else}{job.label}{/if}
-              {#if job.kind === 'paste' || job.kind === 'bios_hold'}
-                <progress value={job.progress} max={job.total}></progress>
-                <button onclick={() => run(api.cancelHidJob)}>Cancel</button>
-              {/if}
-            </div>
-          {/if}
-          {#if status.hid.held_modifiers.length || status.hid.pending_neutral}
-            <div>
-              {status.hid.pending_neutral
-                ? 'Release pending'
-                : status.hid.held_modifiers.join(' + ')}<button onclick={release}>Release all</button>
-            </div>
-          {/if}
+    {#if panel && !mobile}<button
+        class="shield"
+        tabindex="-1"
+        aria-label="Dismiss panel"
+        onclick={() => close()}
+      ></button>{/if}
+    <div class="alerts" role="status">
+      {#if !online}<div>Control disconnected · Reconnecting…</div>{/if}
+      {#if videoError}
+        <div>
+          {videoError}
+          {#if transport === 'webrtc' && caps.transports.includes('direct')}<button
+              onclick={() => selectTransport('direct')}
+            >
+              Try Direct
+            </button>
+          {:else}<button onclick={() => selectTransport(transport)}>Retry video</button>{/if}
         </div>
       {/if}
-      {#if focused}<button id="exitFocus" onclick={focus}>Exit focus <kbd>Shift+F11</kbd></button>{/if}
+      {#if error}<div>
+          {error}<button aria-label="Dismiss" onclick={() => (error = '')}>
+            <Icon name="close" />
+          </button>
+        </div>{/if}
+      {#if status.hid.pending_neutral}<div>
+          Release pending<button onclick={release}>Release all</button>
+        </div>{/if}
+      {#if job}
+        <div id="jobPill">
+          {#if job.kind === 'paste'}Paste {job.progress} / {job.total}
+          {:else if job.kind === 'bios_hold'}BIOS hold · {Math.ceil((job.remaining_ms ?? 0) / 1000)} s
+          {:else}{job.label}{/if}
+          {#if job.kind === 'paste' || job.kind === 'bios_hold'}<progress
+              value={job.progress}
+              max={job.total}
+            ></progress><button onclick={() => run(api.cancelHidJob)}>Cancel</button>{/if}
+        </div>
+      {/if}
+      {#if progress !== null && panel !== 'media'}
+        <div>
+          Upload {Math.round(progress * 100)}%<button onclick={() => uploadController?.abort()}>
+            Cancel
+          </button>
+        </div>
+      {/if}
     </div>
-  </div>
-  {#if drawer}
-    <aside id="drawer" class={{ left: drawer !== 'keys' }} aria-label={titles[drawer]}>
-      <div class="bar row">
-        <h2>{titles[drawer]}</h2>
-        <button class="icon" aria-label="Close drawer" onclick={() => (drawer = undefined)}>
-          <Icon name="close" />
-        </button>
-      </div>
-      {#if drawer === 'keys'}
-        <Keys {paste} {sticky} {toggle} {combo} {blocked} {release} {run} />
-      {:else if drawer === 'display'}
-        <Display {caps} {status} bind:layout bind:customize {focus} {run} {blocked} />
-      {:else if drawer === 'media'}
+  </main>
+
+  {#if !hideStatus}
+    <footer>
+      <span class={{ live: true, lost: !playable }}>
+        <i></i>{!signal ? 'No signal' : playable ? 'Live' : 'Waiting'}
+      </span>
+      {#if signal}<span>{status.video.width} × {status.video.height}</span>{/if}
+      {#if !mobile && layout.status === 'standard'}
+        {#if signal}<span class="fps">{stats.fps.toFixed(1)} fps</span>{/if}
+        <span class="transport">{transport === 'direct' ? 'Direct' : 'WebRTC'}</span>
+        {#if !compact}<span class="rate">{signal ? stats.mbps.toFixed(1) : '–'} Mbps</span>{/if}
+      {/if}
+      {#if compact && showPorts}{@render observation()}{/if}
+      <div class="spacer"></div>
+      {#if !mobile && captured}<kbd>Shift</kbd><kbd>Esc</kbd>{/if}
+      {#if status.hid.held_modifiers.length}<span class="truncate">
+          {status.hid.held_modifiers.join(' + ')}
+        </span>{/if}
+      <span role="status" class={{ state: true, active: captured || panel === 'keys' }}>
+        <Icon name={panel === 'keys' ? 'keys' : captured ? 'cursor' : 'eye'} size={16} />{action}
+      </span>
+      {#if !mobile && !focused && layout.status !== 'hidden'}
+        <div class="shortcuts">
+          {#if layout.visible.scale}
+            <button
+              id="zoom"
+              aria-label="Scale"
+              aria-expanded={panel === 'scale'}
+              onclick={(e) => show('scale', e.currentTarget)}
+            >
+              <Icon name="fit" size={16} />{zoom === 'Fit' ? zoom : zoom + '%'}{@render more()}
+            </button>
+          {/if}
+          {#if layout.visible.snapshot}<button
+              id="snap"
+              class="sq"
+              aria-label="Snapshot"
+              title="Save snapshot"
+              disabled={!signal}
+              onclick={snapshot}
+            >
+              <Icon name="camera" size={16} />
+            </button>{/if}
+          {#if layout.visible.fullscreen && document.fullscreenEnabled}<button
+              class="sq"
+              aria-label={full ? 'Exit fullscreen' : 'Fullscreen'}
+              onclick={fullscreen}
+            >
+              <Icon name={full ? 'shrink' : 'full'} size={17} />
+            </button>{/if}
+        </div>
+      {/if}
+    </footer>
+  {/if}
+
+  {#if panel}
+    <aside
+      id="drawer"
+      class={{ portPanel: panel === 'ports', scalePanel: panel === 'scale' }}
+      aria-label={titles[panel]}
+      tabindex="-1"
+      bind:this={drawer}
+    >
+      {#if !quick && !(mobile && panel === 'keys')}
+        <div class="paneltitle">
+          {#if panel === 'display' || panel === 'usb' || panel === 'system' || panel === 'media'}
+            <button class="sq" aria-label="Back to appliance" onclick={() => show('device')}>
+              <Icon name="left" />
+            </button>
+          {/if}
+          <h2>{titles[panel]}</h2>
+          <button class="sq" aria-label="Close panel" onclick={() => close()}>
+            <Icon name="close" />
+          </button>
+        </div>
+      {/if}
+      {#if panel === 'keys'}
+        <Keys
+          {mobile}
+          {quick}
+          {blocked}
+          {run}
+          {release}
+          expand={() => (expanded = true)}
+          combo={(keys) => {
+            if (!blocked) control.combo(keys)
+          }}
+        />
+      {:else if panel === 'ports'}
+        <Ports {caps} {sw} {blocked} {request} />
+      {:else if panel === 'device'}
+        <div class="scroller">
+          <div class="section">
+            <div class="line">
+              <strong>{appName}</strong><small>{caps.mock_mode ? 'Mock' : status.board_id}</small>
+            </div>
+          </div>
+          <div class="navlist">
+            {#if caps.has_virtual_media}<button onclick={() => show('media')}>
+                <Icon name="media" />Virtual media<span class="trail">
+                  {attached ? 'Attached' : 'Empty'}
+                </span><Icon name="right" size={15} />
+              </button>{/if}
+            <button onclick={() => show('usb')}>
+              <Icon name="usb" />USB & input<span class="trail">{status.hid.udc_state}</span><Icon
+                name="right"
+                size={15}
+              />
+            </button>
+            <button onclick={() => show('display')}>
+              <Icon name="monitor" />Video source<span class="trail">
+                {signal ? 'HDMI' : 'No signal'}
+              </span><Icon name="right" size={15} />
+            </button>
+            <button onclick={() => show('system')}>
+              <Icon name="info" />System<span class="spacer"></span><Icon name="right" size={15} />
+            </button>
+          </div>
+          <div class="navlist">
+            <button onclick={signOut}><Icon name="logout" />Sign out</button>
+          </div>
+        </div>
+      {:else if panel === 'system'}<System {status} />
+      {:else if panel === 'display' || panel === 'usb'}<Display
+          {caps}
+          {status}
+          {run}
+          {blocked}
+          usb={panel === 'usb'}
+        />
+      {:else if panel === 'media'}
         <Media
           media={status.media}
           {run}
@@ -546,709 +696,723 @@
           {progress}
           cancel={() => uploadController?.abort()}
         />
+      {:else if panel === 'scale'}
+        <div class="navlist">
+          {#each ['Fit', 50, 100, 200] as const as value}
+            <button aria-pressed={value === zoom} onclick={() => scale(value)}>
+              {value === 'Fit' ? value : value + '%'}{#if value === zoom}<Icon
+                  name="check"
+                  size={15}
+                />{/if}
+            </button>
+          {/each}
+        </div>
       {:else}
-        <System {status} {signOut} />
+        <View
+          {caps}
+          {mobile}
+          bind:layout
+          {zoom}
+          {scale}
+          {transport}
+          {selectTransport}
+          {muted}
+          {audio}
+          bind:relative
+          {snapshot}
+          {signal}
+          {focus}
+          {fullscreen}
+          {full}
+          fps={stats.fps}
+          openKeys={() => show('keys')}
+          openPorts={() => show('ports')}
+        />
       {/if}
     </aside>
-  {/if}
-</main>
-
-{#if !focused}
-  {#if layout.status !== 'hidden'}
-    <footer class={{ minimal: layout.status === 'minimal' }}>
-      <div class="group" id="stream">
-        <div class="statline" title={stats.fps.toFixed(1) + ' fps'}>
-          <span class={{ dot: true, off: !signal || !ready }}></span>
-          <span id="mode">
-            {signal
-              ? status.video.width + '×' + status.video.height + ' · ' + status.video.fps + ' Hz'
-              : 'No signal'}
-          </span>
-          <span id="rate">{signal ? stats.mbps.toFixed(1) : '–'} Mbps</span>
-        </div>
-        {@render streamButtons(false)}
-      </div>
-      <div class="group" id="input">{@render inputButtons(false)}</div>
-    </footer>
-  {/if}
-  <nav id="thumb" aria-label="Thumb keyboard">
-    {#each [['Esc', 'Esc'], ['Tab', 'Tab'], ['Ctrl', 'Ctrl'], ['Alt', 'Alt'], ['Backspace', '⌫'], ['Paste', 'Paste'], ['ArrowLeft', '←'], ['ArrowUp', '↑'], ['ArrowDown', '↓'], ['ArrowRight', '→'], ['Enter', 'Enter'], ['Space', 'Space']] as [key, label]}
-      <button
-        aria-label={key}
-        disabled={blocked}
-        aria-pressed={isSticky(key) ? sticky.includes(key) : undefined}
-        class={{ wide: ['Enter', 'Backspace', 'Space', 'Paste'].includes(key) }}
-        onclick={() =>
-          key === 'Paste' ? open('keys', true) : isSticky(key) ? toggle(key) : combo([key])}
-      >
-        {label}
-      </button>
-    {/each}
-  </nav>
-{/if}
-{#if menu}
-  {#key menu}
-    <div id="popup" tabindex="-1" data-menu={menu} {@attach place}>
-      {#if menu === 'view'}
-        <button onclick={() => open('display', true)}>Customize layout</button>
-        <button onclick={focus}>Focus <kbd>Shift+F11</kbd></button>
-        <button onclick={fullscreen}>Fullscreen</button>
-        <button
-          onclick={() => {
-            layout.dark = !layout.dark
-            menu = undefined
-          }}
-        >
-          {layout.dark ? 'Light' : 'Dark'} theme
-        </button>
-        {#if caps.has_virtual_media && !show('media')}<button onclick={() => open('media')}>
-            Virtual media
-          </button>{/if}
-        {#if caps.switch_ports.length && layout.switch === 'hidden'}<button
-            onclick={(e) => popup(e, 'ports')}
-          >
-            Choose port
-          </button>{/if}
-        {@render streamButtons(true)}
-        {@render inputButtons(true)}
-        <hr />
-        <button onclick={signOut}><Icon name="logout" />Sign out</button>
-      {:else if menu === 'ports'}
-        <div class="row">
-          <h3>Request port</h3>
-          <button
-            onclick={() => {
-              layout.switch = layout.switch === 'bar' ? 'dropdown' : 'bar'
-              menu = undefined
-            }}
-          >
-            {layout.switch === 'bar' ? 'Unpin' : 'Pin bar'}
+  {:else if mobile}
+    {#if inspecting}
+      <Detail {stage} />
+    {:else if captured}
+      <Touchpad {control} {blocked} />
+    {:else if !signal || pending || !playable || result.busy}
+      <div class="empty">
+        {#if result.warning && showPorts}
+          <button class="outline" onclick={(e) => show('ports', e.currentTarget)}>
+            Port details <Icon name="right" />
           </button>
-        </div>
-        {@render ports()}
-        <p>{result.explanation}</p>
-      {:else if menu === 'evidence'}
-        <h3>{result.label}</h3>
-        <p>{sw.detail}</p>
-        <p>{result.explanation}</p>
-      {:else if menu === 'transport'}
-        {#each caps.transports as value}<button
-            aria-pressed={transport === value}
-            onclick={() => selectTransport(value)}
-          >
-            {value === 'direct' ? 'Direct · WebCodecs' : 'WebRTC'}
-          </button>{/each}
-      {:else if menu === 'scale'}
-        {#each ['Fit', 50, 100, 200] as const as value}<button
-            aria-pressed={zoom === value}
-            onclick={() => scale(value)}
-          >
-            {value === 'Fit' ? value : value + '%'}
-          </button>{/each}
-        <p>Release capture to drag the image.</p>
-      {:else}
-        {#each ['Absolute', 'Relative'] as value, i}<button
-            aria-pressed={relative === !!i}
-            onclick={() => {
-              control.release()
-              relative = !!i
-              menu = undefined
-            }}
-          >
-            {value}
-          </button>{/each}
-      {/if}
-    </div>
-  {/key}
-{/if}
+        {:else if pending}Requesting control…{/if}
+      </div>
+    {/if}
+  {/if}
+  {#if mobile}
+    <nav class="dock" aria-label="Console tools">{@render actions()}{@render viewButton()}</nav>
+  {/if}
+</div>
 
 <style>
+  .console {
+    -webkit-tap-highlight-color: transparent;
+    --head: 56px;
+    --foot: 34px;
+    flex: 1;
+    min-width: 0;
+    min-height: 0;
+    display: grid;
+    position: relative;
+    grid-template-rows: auto auto minmax(0, 1fr) auto auto;
+    grid-template-columns: minmax(0, 1fr);
+    grid-template-areas: 'head' 'pinned' 'screen' 'tools' 'status';
+    overflow: hidden;
+    background: var(--base);
+    font-variant-numeric: tabular-nums;
+  }
   header,
-  #ports,
-  footer {
-    background: var(--surface);
-    flex: none;
+  footer,
+  .dock,
+  #ports {
+    display: flex;
+    align-items: center;
+    background: var(--chrome);
   }
   header {
-    display: grid;
-    grid-template-columns: minmax(0, 1fr) auto minmax(0, 1fr);
-    align-items: center;
-    padding: 0 12px;
-    height: 50px;
-    border-bottom: 1px solid var(--line);
-  }
-  #appliance {
-    justify-self: start;
-    max-width: 100%;
-  }
-  #viewport {
-    grid-column: 3;
-    justify-self: end;
-  }
-  i {
-    height: 17px;
-    width: 1px;
-    background: var(--line);
-    margin: 0 6px;
-    flex: none;
-  }
-  #systemBtn {
-    font-size: 13px;
-    font-weight: 600;
-    color: var(--fg);
-  }
-  #mediaBtn {
-    flex: none;
-  }
-  .compact {
-    display: none;
-  }
-  #switcher {
-    display: grid;
-    grid-template-columns: 150px 1px 1fr;
-    align-items: center;
-    padding: 0 2px;
-    gap: 2px;
-    border: 1px solid var(--hard);
-    border-radius: 8px;
-    background: var(--bar);
-    height: 35px;
-    width: 352px;
-  }
-  #switcher i {
-    margin: 0;
-  }
-  #portName {
-    letter-spacing: -0.25px;
-  }
-  #switcher button {
-    height: 29px;
-    padding-inline: 8px;
-    border-radius: 5px;
-    justify-content: space-between;
-    gap: 6px;
-    overflow: hidden;
-  }
-  #picker {
-    font: 600 12.5px var(--mono);
-    color: var(--fg);
-  }
-  #switcher span {
-    flex: 1;
-    text-align: left;
-  }
-  b {
-    display: grid;
-    place-items: center;
-    font: 600 11px var(--mono);
-    color: var(--second);
-    background: var(--key);
-    width: 20px;
-    height: 20px;
-    border-radius: 4px;
-    flex: none;
-  }
-  #portNum,
-  .port[aria-current='true'] b {
-    background: var(--active);
-    color: var(--accent);
-  }
-  #evidence {
-    font-size: 12px;
-    font-weight: 400;
-  }
-  #ports {
-    display: grid;
-    grid-template-columns: repeat(8, minmax(0, 1fr));
-    gap: 5px;
-    padding: 7px 14px;
-    border-bottom: 1px solid var(--line);
-  }
-  .port {
-    height: 33px;
-    justify-content: start;
-    background: var(--bar);
-    border-color: var(--line);
-    font: 500 12px var(--mono);
-  }
-  .port[aria-current='true'] {
-    color: var(--accent);
-    border-color: var(--border);
-    background: var(--active);
-  }
-  main {
-    display: flex;
-    flex: 1;
-    min-height: 0;
-    overflow: hidden;
-  }
-  .surface {
-    position: relative;
-    flex: 1;
-    min-height: 0;
+    grid-area: head;
+    height: var(--head);
+    padding: 0 15px;
+    border-bottom: 1px solid var(--stroke);
+    gap: 4px;
     min-width: 0;
   }
+  .spacer {
+    flex: 1;
+    min-width: 0;
+  }
+  .id {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    min-width: 0;
+    text-align: left;
+  }
+  .caption {
+    display: none;
+  }
+  #systemBtn,
+  #picker {
+    font-size: 14px;
+    font-weight: 600;
+    color: var(--text);
+    padding-inline: 7px;
+    gap: 9px;
+    max-width: 26%;
+    flex-shrink: 0;
+    min-width: 0;
+  }
+  #systemBtn :global(svg),
+  #picker :global(svg) {
+    color: var(--mid);
+  }
+  #switcher {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    min-width: 0;
+    border-left: 1px solid var(--stroke);
+    padding-left: 9px;
+    margin-left: 5px;
+    width: min(470px, 44%);
+  }
+  #picker {
+    max-width: 100%;
+    justify-content: flex-start;
+    flex: 1;
+  }
+  .request,
+  .evidence {
+    display: inline-flex;
+    align-items: center;
+    gap: 7px;
+    color: var(--quiet);
+    font-size: 12px;
+    font-weight: 460;
+    white-space: nowrap;
+  }
+  .evidence {
+    min-width: 0;
+  }
+  .console:not(.mobile) #switcher .evidence {
+    width: 161px;
+    flex: none;
+  }
+  #result {
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }
+  .actions,
+  .shortcuts {
+    display: flex;
+    gap: 7px;
+    padding-left: 14px;
+    border-left: 1px solid var(--stroke);
+    margin-left: 6px;
+    align-items: center;
+  }
+  .actions button {
+    white-space: nowrap;
+    padding-inline: 13px;
+  }
+  #capture {
+    min-width: 136px;
+  }
+  #ports {
+    grid-area: pinned;
+    gap: 5px;
+    padding: 5px 15px;
+    border-bottom: 1px solid var(--stroke);
+  }
+  #ports button {
+    flex: 1;
+    justify-content: flex-start;
+    padding-inline: 6px;
+  }
+  main {
+    grid-area: screen;
+    position: relative;
+    min-width: 0;
+    min-height: 0;
+    background: #060709;
+  }
   #stage {
-    display: block;
     position: absolute;
     inset: 0;
+    display: block;
     width: 100%;
     height: 100%;
-    padding: 0;
     border: 0;
     border-radius: 0;
-    background: #050608;
-    overflow: hidden;
-    user-select: none;
     touch-action: none;
+    user-select: none;
     cursor: default;
+    overflow: hidden;
+    padding: 0;
+    background: #060709;
   }
-  #stage.captured {
-    box-shadow: inset 0 0 0 2px var(--accent);
-  }
-  #stage.captured::after,
-  #stage:focus-visible::after {
+  #stage.captured:after {
     content: '';
     position: absolute;
     inset: 0;
-    border: 2px solid var(--accent);
+    border: 2px solid var(--glow);
     pointer-events: none;
+  }
+  #stage:focus-visible {
+    outline: 1px dashed var(--mid);
+  }
+  #blank,
+  .empty {
+    display: flex;
+    flex-direction: column;
+    gap: 8px;
+    align-items: center;
+    justify-content: center;
+    text-align: center;
+    font-size: 15px;
+    white-space: normal;
+    color: var(--quiet);
   }
   #blank {
     position: absolute;
     inset: 0;
-    display: flex;
-    flex-direction: column;
-    align-items: center;
-    justify-content: center;
-    color: #abb6c4;
-    gap: 9px;
     background: #090b0e;
-    font-size: 14px;
+    color: #e3e8ef;
+    padding: 5px;
   }
-  .overlay {
+  #blank small {
+    color: #adbacc;
+  }
+  .shield {
     position: absolute;
-    inset: 10px 8px auto;
+    inset: 0;
+    z-index: 1;
+    width: 100%;
+    height: 100%;
+    border: none;
+    border-radius: 0;
+    cursor: default;
+  }
+  .shield:hover:enabled {
+    background: transparent;
+  }
+  .alerts {
+    position: absolute;
+    z-index: 2;
+    inset: 9px 8px auto;
     display: flex;
     flex-direction: column;
+    gap: 5px;
     align-items: center;
-    gap: 7px;
     pointer-events: none;
+    max-height: calc(100% - 12px);
   }
-  #alerts,
-  #alerts > div {
+  .alerts:has(div) {
+    overflow: auto;
+    pointer-events: auto;
+    width: fit-content;
+    max-width: calc(100% - 16px);
+    margin: auto;
+  }
+  .console:not(.mobile, .quick):has(aside:not(.portPanel)) .alerts {
+    right: 372px;
+  }
+  .console:not(.mobile):has(.portPanel) .alerts {
+    left: 372px;
+  }
+  .alerts > div {
     display: flex;
     align-items: center;
-    justify-content: center;
     gap: 8px;
     flex-wrap: wrap;
+    justify-content: center;
+    max-width: 100%;
+    padding: 6px 10px;
+    pointer-events: auto;
+    color: var(--amber);
+    background: var(--chrome);
+    border: 1px solid var(--strong);
+    border-radius: 9px;
     overflow-wrap: anywhere;
   }
-  #alerts {
-    max-width: 100%;
-    background: var(--panel);
-    border: 1px solid var(--hard);
-    border-radius: 9px;
-    box-shadow: 0 6px 20px var(--shadow);
-    color: var(--amber);
-    font-size: 12px;
-    padding: 4px 10px;
-    gap: 4px 16px;
-    font-variant-numeric: tabular-nums;
-    pointer-events: auto;
-  }
-  #alerts button {
-    height: 28px;
-    border-color: var(--hard);
-    color: var(--fg);
-    font-size: 12px;
+  .alerts button {
+    height: 30px;
+    color: var(--text);
+    background: var(--raised);
+    border-color: var(--strong);
   }
   progress {
-    width: 80px;
-    height: 5px;
-    accent-color: var(--amber);
-  }
-  #exitFocus {
-    background: #14191fe8;
-    border-color: #ffffff38;
-    color: white;
-    pointer-events: auto;
-    border-radius: 20px;
-    font-size: 12px;
-  }
-  aside {
-    width: 360px;
-    display: flex;
-    flex-direction: column;
-    background: var(--panel);
-    border-left: 1px solid var(--line);
-    min-height: 0;
-  }
-  aside.left {
-    order: -1;
-    border-left: 0;
-    border-right: 1px solid var(--line);
-  }
-  .bar {
-    padding: 11px 14px 11px 18px;
-    border-bottom: 1px solid var(--line);
+    width: 70px;
+    height: 6px;
   }
   footer {
-    display: flex;
-    align-items: center;
-    border-top: 1px solid var(--line);
-    padding: 0 14px 0 20px;
-    height: 44px;
-    gap: 6px;
-  }
-  footer.minimal {
-    height: 38px;
-  }
-  .statline {
-    display: flex;
-    align-items: center;
-    gap: 8px;
+    grid-area: status;
+    min-width: 0;
+    font-size: 12px;
+    height: var(--foot);
+    border-top: 1px solid var(--stroke);
+    color: var(--quiet);
+    padding: 0 17px;
+    gap: 14px;
     white-space: nowrap;
-    font: 11.5px var(--mono);
-    font-variant-numeric: tabular-nums;
-    color: var(--second);
-    margin-right: 10px;
-    width: 225px;
-    flex: none;
-    overflow: hidden;
   }
-  .dot {
-    background: var(--good);
-    width: 7px;
+  .live,
+  .state {
+    display: inline-flex;
+    align-items: center;
+    gap: 7px;
+    font-weight: 550;
+    color: var(--text);
+  }
+  .live i {
     height: 7px;
+    width: 7px;
     border-radius: 50%;
-    flex: none;
+    background: var(--green);
   }
-  .dot.off {
+  .live.lost i {
     background: var(--amber);
   }
-  #rate {
-    color: var(--quiet);
-    margin-left: auto;
+  .lost {
+    color: var(--amber);
   }
-  #input {
-    margin-left: auto;
-    flex: none;
+  .state {
+    color: var(--mid);
+    font-weight: 450;
   }
-  #capture {
-    min-width: 108px;
+  .state.active {
+    color: var(--blue);
   }
-  footer #transport {
-    min-width: 88px;
+  .transport {
+    padding-left: 14px;
+    border-left: 1px solid var(--stroke);
   }
-  footer #zoom {
-    min-width: 80px;
+  .shortcuts {
+    gap: 4px;
+    margin-left: 0;
+    padding-left: 8px;
   }
-  #mouse {
-    min-width: 110px;
+  footer button {
+    height: 28px;
+    font-size: 12px;
+    gap: 5px;
+    padding-inline: 7px;
   }
-  #keysBtn {
-    border-color: var(--hard);
-    padding-inline: 12px;
-    color: var(--fg);
-    margin-left: 4px;
+  footer .sq {
+    width: 30px;
   }
-  #thumb {
-    display: none;
+  kbd {
+    border-radius: 4px;
+    font: 11px var(--mono);
+    border: 1px solid var(--strong);
+    padding: 1px 5px;
   }
-  #popup {
-    position: fixed;
-    z-index: 5;
-    background: var(--panel);
-    border: 1px solid var(--hard);
-    box-shadow: 0 9px 28px var(--shadow);
-    border-radius: 10px;
-    width: 242px;
-    max-width: calc(100vw - 16px);
-    padding: 5px;
-    overflow: auto;
+  kbd + kbd {
+    margin-left: -10px;
+  }
+  aside {
+    display: flex;
+    flex-direction: column;
+    min-height: 0;
+    min-width: 0;
+    overflow: hidden;
     outline: none;
   }
-  #popup button {
-    justify-content: start;
-    width: 100%;
-    min-height: 36px;
-    height: auto;
-    padding: 7px 10px;
+  .console:not(.mobile, .quick) aside {
+    position: absolute;
+    z-index: 3;
+    right: 12px;
+    top: calc(var(--head) + 8px);
+    width: 350px;
+    max-height: calc(100% - var(--head) - var(--foot) - 16px);
+    border-radius: 12px;
+    background: var(--chrome);
+    border: 1px solid var(--strong);
+    box-shadow: 0 14px 45px var(--drop);
   }
-  #popup kbd {
-    color: var(--quiet);
-    margin-left: auto;
-    font-size: 11px;
+  .console:not(.mobile, .quick) aside.portPanel {
+    left: 12px;
+    right: auto;
   }
-  #popup p,
-  #popup h3 {
-    padding: 6px 10px;
+  .console:not(.mobile, .quick) aside.scalePanel {
+    width: 200px;
+    top: auto;
+    bottom: calc(var(--foot) + 6px);
   }
-  hr {
-    border: 0;
-    border-top: 1px solid var(--line);
+  .paneltitle {
+    display: flex;
+    flex: none;
+    align-items: center;
+    gap: 6px;
+    padding: 6px 9px 6px 16px;
+    border-bottom: 1px solid var(--stroke);
   }
-  #popup[data-menu='ports'] {
-    width: 352px;
-    display: grid;
-    grid-template-columns: repeat(2, minmax(0, 1fr));
+  .paneltitle h2 {
+    flex: 1;
+  }
+  .paneltitle button {
+    width: 32px;
+    height: 32px;
+  }
+  .line strong {
+    overflow-wrap: anywhere;
+  }
+  .quick aside {
+    grid-area: tools;
+    background: var(--chrome);
+    border-top: 1px solid var(--stroke);
+  }
+  .compact {
+    --head: 50px;
+  }
+  .compact header {
+    padding-inline: 7px;
+    gap: 1px;
+  }
+  .compact #switcher,
+  .compact .actions {
     gap: 4px;
-    padding: 8px;
+    padding-left: 5px;
+    margin-left: 4px;
   }
-  #popup .row,
-  #popup p {
-    grid-column: 1/-1;
+  .compact header button,
+  .compact #systemBtn,
+  .compact #picker {
+    min-width: 0;
+    padding-inline: 6px;
+    gap: 5px;
+    font-size: 12.5px;
   }
-  #popup .row button {
+  .compact footer {
+    padding-inline: 9px;
+    gap: 9px;
+  }
+
+  .compact .actions #capture {
+    min-width: 118px;
+  }
+  #mediaBtn {
+    min-width: 98px;
+  }
+  #ports {
+    overflow: auto;
+  }
+  #ports button {
+    min-width: 84px;
+  }
+  .compact #result {
+    max-width: 125px;
+  }
+  .compact .id {
+    gap: 4px;
+  }
+  .compact #switcher {
+    width: 33%;
+  }
+  .focused header,
+  .focused footer {
+    position: absolute;
+    z-index: 3;
+    right: 6px;
+    width: fit-content;
+    border-radius: 9px;
+    border: 1px solid var(--strong);
+    padding: 5px;
+    height: auto;
+  }
+  .focused header {
+    top: 6px;
+  }
+  .focused footer {
+    bottom: 6px;
+  }
+  .focused .actions {
+    padding-left: 0;
+    border: 0;
+  }
+  .mobile {
+    --head: 59px;
+    --foot: 36px;
+    --bottom: 77px;
+    grid-template-areas: 'head' 'screen' 'status' 'tools' 'dock';
+    grid-template-rows:
+      var(--head) minmax(75px, min(var(--image-height), 100% - 410px)) var(--foot)
+      minmax(0, 1fr) var(--bottom);
+  }
+  .mobile.small {
+    --head: 53px;
+    --foot: 32px;
+    --bottom: 63px;
+    grid-template-rows:
+      var(--head) minmax(75px, min(var(--image-height), 100% - 388px)) var(--foot)
+      minmax(0, 1fr) var(--bottom);
+  }
+  .mobile.fullframe:not(.landscape) {
+    grid-template-rows: var(--head) 1fr var(--foot) 0 var(--bottom);
+  }
+  .mobile header {
+    padding-inline: 10px;
+    gap: 0;
+  }
+  .mobile header button {
+    height: 48px;
+  }
+  .mobile #systemBtn {
+    max-width: 39%;
+    width: 39%;
+    padding: 0 6px;
+    gap: 6px;
+  }
+  .mobile #switcher {
+    flex: 1;
+    max-width: none;
+    margin-left: 6px;
+    padding-left: 7px;
+    min-width: 0;
     width: auto;
-    color: var(--accent);
   }
-  @media (max-width: 1130px) {
-    #switcher {
-      width: 328px;
-      grid-template-columns: 142px 1px 1fr;
-    }
-    #ports {
-      gap: 4px;
-      padding-inline: 8px;
-    }
-    .port {
-      font-size: 11px;
-      padding-inline: 5px;
-      gap: 5px;
-    }
-    footer {
-      padding-inline: 10px;
-    }
-    footer button {
-      gap: 5px;
-      padding-inline: 6px;
-    }
-    #rate,
-    footer #snap span,
-    footer #audio span {
-      display: none;
-    }
-    .statline {
-      width: 144px;
-    }
+  .mobile #picker {
+    gap: 4px;
+    padding: 0 4px;
   }
-  @media (max-width: 925px) {
-    header {
-      padding-inline: 6px;
-      gap: 3px;
-    }
-    header button,
-    footer button {
-      padding-inline: 5px;
-      gap: 4px;
-      font-size: 12px;
-    }
-    .group {
-      gap: 1px;
-    }
-    #systemBtn span:first-of-type,
-    #mediaBtn span:first-of-type,
-    #mode {
-      display: none;
-    }
-    .compact,
-    #rate {
-      display: inline;
-    }
-    #systemBtn {
-      font-size: 12.5px;
-      font-weight: 500;
-      color: var(--second);
-    }
-    i {
-      margin-inline: 3px;
-    }
-    #switcher {
-      width: 320px;
-      grid-template-columns: 140px 1px 1fr;
-    }
-    .statline {
-      gap: 5px;
-      margin-right: 3px;
-      width: 80px;
-    }
-    #capture,
-    #mouse {
-      min-width: 96px;
-    }
-    footer {
-      padding-inline: 7px;
-    }
-    #keysBtn {
-      padding-inline: 8px;
-      margin-left: 2px;
-    }
-    #ports {
-      gap: 3px;
-      padding: 5px;
-    }
-    #ports .port {
-      justify-content: center;
-      padding-inline: 2px;
-      gap: 4px;
-    }
-    aside {
-      width: 324px;
-    }
+  .mobile #systemBtn:only-child {
+    width: 100%;
+    max-width: none;
   }
-  @media (max-width: 760px) {
-    #switcher {
-      width: 324px;
-      grid-template-columns: 146px 1px 1fr;
-    }
-    #switcher button {
-      padding-inline: 5px;
-      gap: 4px;
-    }
-    #appliance i,
-    #more :global(svg:first-child),
-    footer #zoom :global(svg:first-child),
-    footer #displayBtn :global(svg) {
-      display: none;
-    }
-    footer button {
+  .mobile .id {
+    flex: 1;
+    flex-direction: column;
+    align-items: start;
+    gap: 2px;
+    line-height: 1.2;
+  }
+  .mobile .id .truncate {
+    max-width: 100%;
+  }
+  .mobile .caption,
+  .mobile .request {
+    display: flex;
+    font-size: 11px;
+    color: var(--quiet);
+    font-weight: 500;
+    gap: 3px;
+    max-width: 100%;
+    letter-spacing: -0.1px;
+  }
+  .mobile .portid {
+    display: inline;
+    min-width: 0;
+    height: auto;
+    box-shadow: none;
+    background: none;
+    padding: 0;
+    color: var(--mid);
+    font: inherit;
+    font-weight: 600;
+  }
+  .mobile .evidence {
+    font-size: inherit;
+    gap: 4px;
+  }
+  .mobile .portid + .evidence:before {
+    content: '·';
+    margin-left: 1px;
+  }
+  .mobile footer {
+    gap: 10px;
+    padding-inline: 14px;
+    border-bottom: 1px solid var(--stroke);
+  }
+  .mobile aside,
+  .empty,
+  .console > :global(.inspection),
+  .console > :global(.touchpad-mode) {
+    grid-area: tools;
+  }
+  .mobile:not(.landscape) aside {
+    overflow: auto;
+  }
+  .mobile .paneltitle {
+    height: 52px;
+    border-bottom: 0;
+  }
+  .mobile .paneltitle h2 {
+    font-size: 18px;
+  }
+  .mobile .paneltitle button {
+    height: 44px;
+    width: 44px;
+  }
+  .mobile .alerts button {
+    height: 36px;
+  }
+  .mobile .alerts progress {
+    width: 46px;
+  }
+  .dock {
+    grid-area: dock;
+    gap: 7px;
+    border-top: 1px solid var(--stroke);
+    padding: 10px 12px 14px;
+    min-width: 0;
+  }
+  .dock button,
+  .dock #capture {
+    height: 50px;
+    min-width: 0;
+    flex: 1;
+    border-radius: 10px;
+    padding: 0 5px;
+    gap: 6px;
+    font-size: 14px;
+  }
+  .dock #keysBtn {
+    flex: 1.22;
+  }
+  .dock #capture {
+    flex: 1.48;
+  }
+  .dock #capture:not([aria-pressed='true']) {
+    background: var(--raised);
+    border-color: var(--strong);
+    color: var(--text);
+    font-weight: 540;
+  }
+  .small .dock {
+    padding: 7px 9px;
+    gap: 5px;
+  }
+  .small .dock button,
+  .small .dock #capture {
+    height: 45px;
+    font-size: 13px;
+  }
+  .mobile.landscape {
+    --head: 48px;
+    --foot: 28px;
+    --bottom: 54px;
+    grid-template-columns: minmax(0, 1fr) clamp(216px, 32%, 336px);
+    grid-template-rows: var(--head) minmax(0, 1fr) calc(var(--bottom) - var(--foot)) var(--foot);
+    grid-template-areas: 'head tools' 'screen tools' 'screen dock' 'status dock';
+  }
+  .landscape.fullframe {
+    grid-template-columns: minmax(0, 1fr) 145px;
+    grid-template-areas: 'head dock' 'screen dock' 'screen dock' 'status dock';
+  }
+  .landscape.fullframe .dock {
+    flex-direction: column;
+    justify-content: center;
+  }
+  .landscape.fullframe .dock button,
+  .landscape.fullframe .dock #keysBtn,
+  .landscape.fullframe .dock #capture {
+    width: 100%;
+    flex: none;
+  }
+  .landscape .dock {
+    border: 0;
+    border-left: 1px solid var(--stroke);
+    align-self: end;
+    height: var(--bottom);
+    padding: 4px 7px;
+  }
+  .landscape .dock button,
+  .landscape .dock #capture {
+    font-size: 12px;
+    height: 44px;
+    padding: 0 2px;
+  }
+  .landscape .dock button :global(svg) {
+    display: none;
+  }
+  .landscape aside {
+    border-left: 1px solid var(--stroke);
+  }
+  .landscape .paneltitle {
+    height: 44px;
+  }
+  .landscape .paneltitle h2 {
+    font-size: 16px;
+  }
+  .landscape :global(.navlist button) {
+    font-size: 13px;
+  }
+  @media (max-width: 370px), (max-height: 365px) {
+    .mobile header {
       padding-inline: 4px;
     }
-    footer #transport,
-    footer #zoom {
-      min-width: 0;
-    }
-  }
-  @media (min-width: 600px) and (max-width: 699px) {
-    #switcher {
-      width: 292px;
-      grid-template-columns: 132px 1px 1fr;
-    }
-    #evidence :global(svg),
-    #focus :global(svg),
-    #mediaBtn :global(svg),
-    footer #capture :global(svg),
-    footer #keysBtn :global(svg),
-    .statline {
-      display: none;
-    }
-  }
-  @media (max-width: 679px) and (orientation: portrait), (max-width: 599px) {
-    header {
-      height: auto;
-      grid-template-columns: 1fr auto;
-      gap: 0;
-      padding: 3px 8px;
-    }
-    #viewport {
-      grid-column: 2;
-      grid-row: 1;
-    }
-    #switcher {
-      grid-row: 2;
-      grid-column: 1/-1;
-      width: 100%;
-      grid-template-columns: minmax(0, 1fr) 1px minmax(0, 1.15fr);
-      margin: 3px auto 5px;
-      height: 41px;
-      max-width: 440px;
-    }
-    #switcher button {
-      height: 35px;
-    }
-    #evidence {
-      font-size: 11.5px;
-    }
-    header button,
-    header .icon {
-      height: 40px;
-    }
-    header .icon {
-      width: 38px;
-    }
-    #ports {
-      grid-template-columns: repeat(4, minmax(0, 1fr));
+    .mobile #systemBtn {
+      width: 36%;
       gap: 4px;
-      padding: 6px 8px;
     }
-    #ports .port {
-      height: 37px;
-    }
-    #popup button {
-      min-height: 42px;
-    }
-    footer,
-    footer.minimal {
-      height: auto;
-      flex-direction: column;
-      padding: 3px 8px;
-      gap: 0;
-    }
-    footer .group {
-      width: 100%;
-      justify-content: space-around;
-    }
-    footer button {
-      height: 40px;
-      flex: none;
-    }
-    #input {
-      padding-block: 3px;
-      border-top: 1px solid var(--line);
-    }
-    #keysBtn {
-      height: 35px;
-      padding-inline: 13px;
-    }
-    #thumb {
-      display: grid;
-      grid-template-columns: repeat(8, minmax(0, 1fr));
-      padding: 6px 8px 8px;
-      gap: 4px;
-      border-top: 1px solid var(--line);
-    }
-    #thumb button {
-      font-size: 12px;
-      height: 41px;
-      padding: 0;
-    }
-    #thumb .wide {
-      grid-column: span 2;
-    }
-    main {
-      flex-direction: column;
-    }
-    aside,
-    aside.left {
-      order: 1;
-      width: 100%;
-      height: min(72%, 560px);
-      border-inline: 0;
-      border-top: 1px solid var(--hard);
-    }
-    .bar {
-      padding: 6px 12px 6px 16px;
-    }
-    main:has(aside) ~ footer,
-    main:has(aside) ~ #thumb {
+    .mobile #systemBtn :global(.server) {
       display: none;
     }
-    #alerts {
-      padding: 4px 6px;
+    .mobile #systemBtn,
+    .mobile #picker {
+      font-size: 13px;
     }
-    #alerts button {
-      height: 32px;
+    .mobile .request {
+      font-size: 10.5px;
     }
-    progress {
-      width: 48px;
+    .mobile #switcher {
+      padding-left: 2px;
+      margin-left: 2px;
     }
-  }
-  @media (max-width: 369px) {
-    #appliance .compact,
-    footer .statline {
+    .dock #capture :global(svg),
+    .dock #more :global(svg) {
       display: none;
+    }
+    .landscape .dock button,
+    .landscape .dock #capture {
+      font-size: 11px;
     }
   }
 </style>

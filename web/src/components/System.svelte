@@ -1,7 +1,7 @@
 <script lang="ts">
   import type { SystemStatus } from '../lib/types'
-  import Icon from './Icon.svelte'
-  let { status, signOut }: { status: SystemStatus; signOut: () => void } = $props()
+  import mark from '../../console.svg'
+  let { status }: { status: SystemStatus } = $props()
   let os = $derived(status.os)
   let legacy = $derived(os.kvmkit_version == null)
   let build = $derived(legacy ? os.build_id : os.nixos_build_id)
@@ -9,7 +9,7 @@
 
 <div class="scroller">
   <section>
-    <h3 class="truncate" title={status.appliance_name}>{status.appliance_name}</h3>
+    <h3><img src={mark} width="20" height="20" alt="" />{status.appliance_name}</h3>
     <dl>
       <dt>Board</dt>
       <dd class="truncate" title={status.board_id}>{status.board_id}</dd>
@@ -35,7 +35,6 @@
       <dt>TLS expiry</dt>
       <dd class="truncate" title={os.tls_expiry_rfc3339}>{os.tls_expiry_rfc3339 ?? '—'}</dd>
     </dl>
-    <button onclick={signOut}><Icon name="logout" />Sign out</button>
   </section>
   <section>
     <h3>Recent activity</h3>
@@ -50,6 +49,12 @@
 </div>
 
 <style>
+  h3 {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    overflow-wrap: anywhere;
+  }
   dl {
     grid-template-columns: 6.5em minmax(0, 1fr);
     row-gap: 8px;
@@ -60,7 +65,7 @@
   }
   span {
     padding: 1px 5px;
-    border: 1px solid var(--hard);
+    border: 1px solid var(--strong);
     border-radius: 4px;
   }
   .log {

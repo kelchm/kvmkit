@@ -1,12 +1,20 @@
-# kvmkit
+# <img src="web/console.svg" width="30" height="30" alt=""> kvmkit
 
-`kvmkit` replaces the stock firmware on a **GL.iNet Comet PoE (GL-RM1PE)** with an immutable Linux IP-KVM OS and an agentless browser console for HDMI video, USB keyboard and mouse input, read-only virtual media, and hotkey KVM switching.
+Control a computer from a browser through HDMI and USB, even when its operating system is offline. kvmkit replaces the firmware on a **GL.iNet Comet PoE (GL-RM1PE)** with an immutable Linux appliance. The connected computer needs no agent.
 
-The GL-RM1PE is the only [preview target](docs/design/board-releases.md#qualification-and-publication). This is a source preview. Try the local mock demo before touching hardware. Installation requires a spare unit, off-board eMMC backups, and verified hardware recovery.
+[Try the demo](#try-the-mock-demo) · [Use the console](docs/guide/how-to/use-the-console.md) · [Build an image](docs/guide/how-to/build-gl-rm1pe.md) · [Architecture](ARCHITECTURE.md)
+
+![Desktop console and phone keypad showing the same simulated Linux boot menu](docs/images/console.png)
+
+*The desktop and phone consoles with a simulated video feed. The local demo uses a moving test pattern.*
+
+On a desktop, click the picture to take control and press **Shift+Escape** to release. On a phone, drag the magnified view to inspect small text, open **Send keys** for navigation and shortcuts, or choose **Take control** for a touchpad.
+
+> **Source preview** · The GL-RM1PE is the only [preview target](docs/design/board-releases.md#qualification-and-publication). Installation requires a spare unit, off-board eMMC backups and verified hardware recovery. Try the demo first.
 
 ## Try the mock demo
 
-Mock mode runs `kvmkitd` and the embedded web console on Apple-silicon macOS, ARM64 Linux, or x86-64 Linux with a generated test pattern and in-memory input state. Because mock mode simulates hardware, it cannot capture video or control another computer.
+Run the daemon and its embedded web console on Apple silicon macOS, ARM64 Linux or x86-64 Linux. The demo simulates eight switch ports and keeps input in memory. It cannot control another computer.
 
 Run this from a local checkout with Nix (`nix-command` and `flakes` enabled).
 
@@ -15,11 +23,11 @@ KVMKIT_MOCK_PASSWORD=local-demo nix run .#kvmkit-daemon -- \
   --mock --insecure-http --listen 127.0.0.1:8080 --metrics-listen none --webrtc-udp-port 0
 ```
 
-Open `http://127.0.0.1:8080/` in Chromium and sign in with `local-demo`. See the [demo guide](docs/guide/getting-started/demo.md) to build from source with Rust 1.89+, Node.js, and `pnpm`, or to run from GitHub with Nix.
+Open [the local console](http://127.0.0.1:8080/) in Chromium and sign in with `local-demo`. See the [demo guide](docs/guide/getting-started/demo.md) to build from source with Rust 1.89+, Node.js, and `pnpm`, or to run from GitHub with Nix.
 
-## GL-RM1PE support and limits
+## What works on the GL-RM1PE
 
-Other GL.iNet models, Raspberry Pi boards, and other single-board computers are not supported yet.
+Hardware results below come from one unit. Other GL.iNet models, Raspberry Pi boards and other single-board computers are unsupported.
 
 - **Installation and updates.** One GL-RM1PE completed first installation and a [site-built A/B update](docs/internals/os-and-updates.md#known-limits). Before confirmation, a normal reboot returned to the previous image. After confirmation, a normal reboot selected the new image. Stock U-Boot and the partition layout stayed intact.
 - **Video.** [Hardware tests](docs/internals/daemon.md#known-limits) covered 640×480, 1080p, and 1440p. A Direct client (WebCodecs over WebSocket) decoded about 59.8 fps at 1080p60. Capture at 1440p60 delivered fewer than 60 fps. WebRTC uses one UDP port (3478 by default) with no external relays. PNG snapshots work on demand.
@@ -38,6 +46,9 @@ Generic images ship without an SSH key, so GL-RM1PE builds start from a site fla
 
 ## Repository and license
 
+<details>
+<summary>Source tree</summary>
+
 | Path | Contents |
 | --- | --- |
 | `daemon/` | Rust workspace (`kvmkit-core`, `kvmkitd`, `kvmkitctl`) |
@@ -46,6 +57,8 @@ Generic images ship without an SSH key, so GL-RM1PE builds start from a site fla
 | `platforms/` | Rockchip RV1126B kernel build, isolated kernel patches, MPP packaging, and FIT tooling |
 | `boards/` | GL-RM1PE board module, device tree, and boot controller (`rm1pe-bootctl`) |
 | `examples/`, `scripts/`, `docs/` | Site template, first-install script, operator guides, and internals |
+
+</details>
 
 See [ARCHITECTURE.md](ARCHITECTURE.md) for system boundaries and guarantees, [docs/internals/](docs/internals/) for subsystem details, [SECURITY.md](SECURITY.md) to report vulnerabilities, and [CONTRIBUTING.md](CONTRIBUTING.md) before opening a pull request.
 

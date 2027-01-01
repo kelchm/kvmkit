@@ -5,135 +5,159 @@ interface StageState {
   control: ControlClient
   captured: boolean
   blocked: boolean
+  mobile: boolean
+  inspecting: boolean
+  playable: boolean
   relative: boolean
   zoom: Scale
   zoomTo: (scale: Scale) => void
   pan: (x: number, y: number) => void
 }
 
-// Uncaptured drags pan locally. Once captured, the target gets the drag and its
-// matching button-up, even if the pointer has moved beyond the image.
+function inside(e: MouseEvent, r: DOMRect) {
+  return e.clientX >= r.left && e.clientX < r.right && e.clientY >= r.top && e.clientY < r.bottom
+}
+
+function distance(a: PointerEvent, b: PointerEvent) {
+  return Math.hypot(a.clientX - b.clientX, a.clientY - b.clientY)
+}
+
 export function stageInput(stage: HTMLElement, state: () => StageState) {
   const controller = new AbortController()
   const options = { signal: controller.signal }
-  const touches = new Map<number, PointerEvent>()
-  const activeDrags = new Set<number>()
-  let dragged = false,
-    distance = 0,
-    startedCaptured = false
-  let start: PointerEvent | undefined
-  const rect = () => stage.querySelector('#video')!.getBoundingClientRect()
-  function pointer(e: MouseEvent, wheel = 0) {
-    const s = state(),
-      r = rect()
-    if (!s.captured || s.blocked || !r.width || !r.height) return
-    const pointerId = 'pointerId' in e ? (e as PointerEvent).pointerId : undefined
-    const activeDrag = pointerId !== undefined && activeDrags.has(pointerId)
-    const outside =
-      e.clientX < r.left || e.clientX > r.right || e.clientY < r.top || e.clientY > r.bottom
-    if (outside && !(activeDrag && (e.type === 'pointerup' || (e.type === 'pointermove' && e.buttons !== 0))))
-      return
-    if (pointerId !== undefined) {
-      if (e.type === 'pointerdown' || (e.type === 'pointermove' && e.buttons !== 0))
-        activeDrags.add(pointerId)
-      else if (e.type === 'pointermove' && e.buttons === 0) activeDrags.delete(pointerId)
-    }
-    s.control.pointer(mouseMessage(e, r, s.relative, wheel))
+  const local = new Map<number, PointerEvent>()
+  let click: PointerEvent | undefined
+  let pinchScale = 0
+  let drag: { id: number; grant: number; relative: boolean } | undefined
+
+  function picture(s: StageState) {
+    if (!s.playable || s.blocked || s.inspecting) return
+    const video = stage.querySelector<HTMLCanvasElement | HTMLVideoElement>('#video')
+    const rect = video?.getBoundingClientRect()
+    if (video && rect?.width && rect.height) return { video, rect }
   }
+
+  function cancelDrag() {
+    if (!drag) return
+    const { control } = state()
+    if (drag.grant === control.grant) control.release()
+    drag = undefined
+  }
+
+  // Suppress WebKit's compatibility mousedown, which otherwise blurs a focused
+  // button even when the press itself was inside that button.
+  stage.addEventListener('mousedown', (e) => e.preventDefault(), options)
+  stage.addEventListener('contextmenu', (e) => e.preventDefault(), options)
   stage.addEventListener(
     'pointerdown',
     (e) => {
+      const s = state()
+      if (s.inspecting) return
+      e.preventDefault()
+      const image = picture(s)
+      if (!image || !inside(e, image.rect)) return
+      const mouse = e.pointerType === 'mouse' && !s.mobile
+      if (mouse && s.captured) {
+        const grant = s.control.grant
+        if (grant === undefined) return
+        stage.setPointerCapture(e.pointerId)
+        drag = { id: e.pointerId, grant, relative: s.relative }
+        s.control.pointer(mouseMessage(e, image.rect, drag.relative))
+        return
+      }
+
+      // A touch starts locally, even while captured. We cannot know whether
+      // another finger is about to join it for a pinch.
+      if (local.size >= 2) return
       stage.setPointerCapture(e.pointerId)
-      stage.focus()
-      touches.set(e.pointerId, e)
-      if (touches.size > 1) {
-        activeDrags.clear()
-        state().control.release()
-        dragged = true
-        distance = 0
-        return
-      }
-      start = e
-      startedCaptured = state().captured
-      dragged = false
-      pointer(e)
-    },
-    options,
-  )
-  stage.addEventListener(
-    'pointermove',
-    (e) => {
-      const previous = touches.get(e.pointerId)
-      if (!previous) return pointer(e)
-      touches.set(e.pointerId, e)
-      const s = state()
-      if (touches.size === 2) {
-        const [a, b] = touches.values()
-        const d = Math.hypot(a.clientX - b.clientX, a.clientY - b.clientY)
-        if (distance && s.zoom !== 'Fit')
-          s.zoomTo(Math.max(10, Math.min(400, Math.round((s.zoom * d) / distance))))
-        else if (s.zoom === 'Fit') {
-          const video = stage.querySelector<HTMLCanvasElement | HTMLVideoElement>('#video')!
-          const width = video instanceof HTMLVideoElement ? video.videoWidth : video.width
-          if (width) s.zoomTo(Math.round((rect().width * 100) / width))
-        }
-        distance = d
-      } else if (s.captured) pointer(e)
-      else if (
-        start &&
-        (dragged || Math.hypot(start.clientX - e.clientX, start.clientY - e.clientY) > 4)
-      ) {
-        dragged = true
-        s.pan(e.clientX - previous.clientX, e.clientY - previous.clientY)
+      local.set(e.pointerId, e)
+      click = mouse && e.button === 0 && local.size === 1 ? e : undefined
+      if (local.size === 2) {
+        const [a, b] = local.values()
+        const { video, rect } = image
+        const width = 'videoWidth' in video ? video.videoWidth : video.width
+        const zoom = s.zoom === 'Fit' ? (rect.width * 100) / (width || rect.width) : s.zoom
+        pinchScale = zoom / Math.max(1, distance(a, b))
       }
     },
     options,
   )
-  stage.addEventListener(
-    'pointerup',
-    (e) => {
-      touches.delete(e.pointerId)
-      const s = state()
-      if (!start || dragged) {
-        if (activeDrags.has(e.pointerId) && s.captured) pointer(e)
-        activeDrags.delete(e.pointerId)
-        return
-      }
-      start = undefined
-      if (s.captured) pointer(e)
-      else if (!startedCaptured && !s.blocked && e.button === 0) s.control.acquire()
-      activeDrags.delete(e.pointerId)
-    },
-    options,
-  )
-  stage.addEventListener(
-    'pointercancel',
-    () => {
-      touches.clear()
-      activeDrags.clear()
-      start = undefined
-      state().control.release()
-    },
-    options,
-  )
+
+  function moveOrLift(e: PointerEvent) {
+    const s = state()
+    const image = picture(s)
+    const up = e.type === 'pointerup'
+    if (drag?.id === e.pointerId) {
+      if (!image || !s.captured || s.mobile || drag.grant !== s.control.grant) return cancelDrag()
+      // Pointer capture keeps the matching release routed here outside the picture.
+      s.control.pointer(mouseMessage(e, image.rect, drag.relative))
+      if (up || !e.buttons) drag = undefined
+      return
+    }
+    const previous = local.get(e.pointerId)
+    if (!previous) {
+      // Never import a press that began in the margin or under an earlier grant.
+      if (up || e.pointerType !== 'mouse' || e.buttons || !image || !s.captured || s.mobile) return
+      if (inside(e, image.rect)) s.control.pointer(mouseMessage(e, image.rect, s.relative))
+      return
+    }
+    if (!image || up) {
+      local.delete(e.pointerId)
+      const start = click
+      click = undefined
+      if (!image || !start || s.mobile || s.captured || e.button !== 0) return
+      if (
+        distance(start, e) <= 4 &&
+        inside(e, image.rect) &&
+        inside(e, stage.getBoundingClientRect())
+      )
+        s.control.acquire()
+      return
+    }
+    if (click && distance(click, e) <= 4) return
+    click = undefined
+    local.set(e.pointerId, e)
+    if (local.size === 2) {
+      const [a, b] = local.values()
+      s.zoomTo(Math.max(10, Math.min(400, Math.round(pinchScale * distance(a, b)))))
+    } else if (local.size === 1) {
+      s.pan(e.clientX - previous.clientX, e.clientY - previous.clientY)
+    }
+  }
+  stage.addEventListener('pointermove', moveOrLift, options)
+  stage.addEventListener('pointerup', moveOrLift, options)
+
+  function cancel(e: PointerEvent) {
+    if (drag?.id === e.pointerId) cancelDrag()
+    if (local.delete(e.pointerId)) click = undefined
+  }
+  stage.addEventListener('pointercancel', cancel, options)
+  stage.addEventListener('lostpointercapture', cancel, options)
   stage.addEventListener(
     'wheel',
     (e) => {
-      if (state().captured) {
-        e.preventDefault()
-        pointer(e, -Math.sign(e.deltaY))
-      }
+      const s = state()
+      if (!s.captured || s.mobile || (e.buttons && !drag)) return
+      if (drag && drag.grant !== s.control.grant) return
+      const image = picture(s)
+      if (!image || !inside(e, image.rect)) return
+      e.preventDefault()
+      s.control.pointer(
+        mouseMessage(e, image.rect, drag?.relative ?? s.relative, -Math.sign(e.deltaY)),
+      )
     },
     { ...options, passive: false },
   )
-  stage.addEventListener('contextmenu', (e) => e.preventDefault(), options)
-  stage.addEventListener(
-    'dblclick',
-    () => {
-      const s = state()
-      s.zoomTo(s.zoom === 'Fit' ? 100 : 'Fit')
-    },
-    options,
-  )
-  return () => controller.abort()
+  function reset() {
+    click = undefined
+    local.clear()
+    cancelDrag()
+  }
+  stage.addEventListener('blur', reset, options)
+  window.addEventListener('blur', reset, options)
+  window.addEventListener('pagehide', reset, options)
+  return () => {
+    controller.abort()
+    reset()
+  }
 }

@@ -14,8 +14,9 @@ afterEach(() => {
 it('starts with full chrome, saves and resets', () => {
   const layout = readLayout()
   expect(layout).toMatchObject({ switch: 'dropdown', status: 'standard', dark: true })
-  layout.visible.capture = false
+  layout.visible.keys = false
   layout.status = 'minimal'
+  layout.detail = false
   layout.switch = 'bar'
   saveLayout(layout)
   expect(readLayout()).toEqual(layout)
@@ -27,9 +28,9 @@ it('sanitizes fields independently and survives storage denial', () => {
   expect(readLayout()).toEqual(defaults())
   localStorage.setItem(
     'kvmkit.layout.v1',
-    JSON.stringify({ switch: 42, status: 'bogus', dark: 1, visible: { mouse: false, focus: 'no' } }),
+    JSON.stringify({ switch: 42, status: 'bogus', dark: 1, visible: { media: false, focus: 'no' } }),
   )
-  expect(readLayout()).toEqual({ ...defaults(), visible: { ...defaults().visible, mouse: false } })
+  expect(readLayout()).toEqual({ ...defaults(), visible: { ...defaults().visible, media: false } })
   vi.stubGlobal('localStorage', undefined)
   saveLayout(defaults())
   expect(readLayout()).toEqual(defaults())

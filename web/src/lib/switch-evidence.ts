@@ -9,9 +9,9 @@ const labels: Record<SwitchEvidence, string> = {
   no_transition_observed: 'No transition observed',
   timeout: 'Timed out',
 }
-export function evidence(value: SwitchEvidence, readback: boolean) {
+export function evidence(value: SwitchEvidence, readback: boolean, last?: number | null) {
   return {
-    label: labels[value],
+    label: value === 'idle' && last != null ? 'Observation interrupted' : labels[value],
     warning: value === 'timeout' || value === 'no_transition_observed',
     busy: value === 'sending' || value === 'watching_video',
     explanation: readback
