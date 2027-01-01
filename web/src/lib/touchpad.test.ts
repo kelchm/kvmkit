@@ -10,7 +10,7 @@ function setup() {
   const pad = surface(),
     left = surface(),
     right = surface()
-  const control = { grant: 1 as number | undefined, pointer: vi.fn() }
+  const control = { grant: 1 as number | undefined, pointer: vi.fn(), canPoint: () => true }
   const stop = touchpadInput(pad, left, right, control)
   function send(target: HTMLElement, type: string, pointerId = 1, clientX = 0, clientY = 0) {
     const event = Object.assign(new Event(type, { cancelable: true }), {

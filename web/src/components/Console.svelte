@@ -1443,8 +1443,6 @@
   .landscape .dock {
     border: 0;
     border-left: 1px solid var(--stroke);
-    align-self: end;
-    height: var(--bottom);
     padding: 4px 7px;
   }
   .landscape .dock button,

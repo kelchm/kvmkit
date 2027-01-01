@@ -10,7 +10,7 @@ export function touchpadInput(
   pad: HTMLElement,
   left: HTMLElement,
   right: HTMLElement,
-  control: Pick<ControlClient, 'grant' | 'pointer'>,
+  control: Pick<ControlClient, 'grant' | 'pointer' | 'canPoint'>,
 ) {
   const controller = new AbortController()
   const options = { signal: controller.signal }
@@ -23,13 +23,16 @@ export function touchpadInput(
 
   function report(dx = 0, dy = 0, wheel = 0) {
     if (grant !== undefined && grant === control.grant)
-      control.pointer({
-        type: 'mouse_rel',
-        dx: delta(dx),
-        dy: delta(dy),
-        buttons,
-        wheel: delta(wheel),
-      })
+      control.pointer(
+        {
+          type: 'mouse_rel',
+          dx: delta(dx),
+          dy: delta(dy),
+          buttons,
+          wheel: delta(wheel),
+        },
+        'touchpad',
+      )
   }
 
   function click(mask: number) {
@@ -55,7 +58,7 @@ export function touchpadInput(
     e.preventDefault()
     if (grant !== control.grant) reset()
     grant = control.grant
-    if (grant === undefined || e.button !== 0) return
+    if (grant === undefined || e.button !== 0 || !control.canPoint('touchpad')) return
     const target = e.currentTarget as HTMLElement
     if (target !== pad && held) return
     target.setPointerCapture(e.pointerId)

@@ -550,11 +550,23 @@ test('picture inspection, touchpad and keyboard stay separate on rotation', asyn
       .toBe(true)
   }
   await painted()
-  await stage.tap({ position: { x: 65, y: 80 } })
+  // A crop that meets the edge must still remember the selected point.
+  await stage.tap({ position: { x: 370, y: 200 } })
+  const spot = page.locator('.spot')
+  await expect.poll(async () => (await spot.boundingBox())!.x).toBeGreaterThan(180)
   await btn('Magnify more').tap()
+  await btn('Magnify more').tap()
+  await expect.poll(async () => (await spot.boundingBox())!.width).toBeLessThan(130)
+  const selection = (await spot.boundingBox())!
+  const picture = (await stage.boundingBox())!
+  expect(selection.x + selection.width).toBeGreaterThan(picture.x + 370)
+  expect(selection.y + selection.height).toBeGreaterThan(picture.y + 200)
+  await stage.tap({ position: { x: 65, y: 80 } })
+  await btn('Magnify less').tap()
   await expect(page.locator('output')).toHaveText('2.5×')
   await detail.tap()
-  const crop = await page.locator('.spot').boundingBox()
+  await expect.poll(async () => (await spot.boundingBox())!.width).toBeGreaterThan(130)
+  const crop = await spot.boundingBox()
   await expect(stage).toHaveAttribute('aria-pressed', 'false')
   expect(sent.filter((m) => m.type !== 'ping')).toEqual([])
   const initial = await stage.boundingBox()
@@ -600,25 +612,6 @@ test('picture inspection, touchpad and keyboard stay separate on rotation', asyn
   await expect(btn('Take control')).toBeVisible()
   await expect.poll(() => sent.filter((m) => m.type === 'release_all').length).toBe(1)
   await btn('View').tap()
-  await btn('200%').tap()
-  await btn('Send keys').tap()
-  const screen = page.locator('#video')
-  const before = await screen.boundingBox()
-  const bounds = await stage.boundingBox()
-  const session = await page.context().newCDPSession(page)
-  const swipe = (type: 'touchStart' | 'touchMove' | 'touchEnd', dx: number) =>
-    session.send('Input.dispatchTouchEvent', {
-      type,
-      touchPoints: type === 'touchEnd' ? [] : [{ x: bounds!.x + 100 + dx, y: bounds!.y + 90 }],
-    })
-  await swipe('touchStart', 0)
-  await swipe('touchMove', 60)
-  await swipe('touchEnd', 60)
-  await session.detach()
-  await expect.poll(async () => (await screen.boundingBox())!.x).toBeGreaterThan(before!.x)
-  expect(sent.filter((m) => m.type === 'acquire_capture')).toHaveLength(1)
-  await btn('View').tap()
-  await btn('Fit').tap()
   await btn('WebRTC').tap()
   await btn('Close panel').tap()
   await painted()
@@ -633,6 +626,68 @@ test('picture inspection, touchpad and keyboard stay separate on rotation', asyn
   await btn('Release').tap()
   await painted()
   await expect(btn('Take control')).toBeEnabled()
+  expect(errors).toEqual([])
+})
+
+test('landscape keeps the full frame controls reachable and pans with the keypad open', async ({
+  page,
+  daemon,
+}, info) => {
+  test.skip(info.project.name !== 'phone', 'Touch profile')
+  const errors = await watchBrowser(page)
+  const sent: string[] = []
+  page.on('websocket', (ws) => {
+    if (ws.url().endsWith('/api/ws/control'))
+      ws.on('framesent', (f) => sent.push(JSON.parse(f.payload.toString()).type))
+  })
+  await page.setViewportSize({ width: 844, height: 390 })
+  await page.goto(daemon.url)
+  await page.getByLabel('Password').fill(daemon.password)
+  const btn = (name: string) => page.getByRole('button', { name, exact: true })
+  await btn('Sign in').tap()
+  await expect(btn('Take control')).toBeEnabled()
+  const stage = page.locator('#stage')
+  await btn('View').tap()
+  await btn('Full frame').tap()
+  await btn('Close panel').tap()
+  for (const [width, height] of [
+    [568, 320],
+    [844, 390],
+  ]) {
+    await page.setViewportSize({ width, height })
+    for (const name of ['Send keys', 'Take control', 'View'])
+      await expect(btn(name)).toBeInViewport({ ratio: 0.99 })
+  }
+  await btn('View').tap()
+  await btn('Detail').tap()
+  await btn('200%').tap()
+  await btn('Close panel').tap()
+  await expect(btn('View')).toBeInViewport({ ratio: 0.99 })
+  await btn('View').tap()
+  await expect(btn('200%')).toHaveAttribute('aria-pressed', 'true')
+  await btn('Send keys').tap()
+  await expect(btn('Enter')).toBeInViewport({ ratio: 0.99 })
+  const screen = page.locator('#video')
+  const before = await screen.boundingBox()
+  const bounds = await stage.boundingBox()
+  const session = await page.context().newCDPSession(page)
+  const swipe = (type: 'touchStart' | 'touchMove' | 'touchEnd', dx: number) =>
+    session.send('Input.dispatchTouchEvent', {
+      type,
+      touchPoints: type === 'touchEnd' ? [] : [{ x: bounds!.x + 100 + dx, y: bounds!.y + 90 }],
+    })
+  await swipe('touchStart', 0)
+  await swipe('touchMove', 60)
+  await swipe('touchEnd', 60)
+  await session.detach()
+  await expect.poll(async () => (await screen.boundingBox())!.x).toBeGreaterThan(before!.x)
+  await expect(btn('Hide keys')).toBeVisible()
+  await btn('View').tap()
+  await expect(btn('View')).toHaveAttribute('aria-expanded', 'true')
+  await btn('Fit').tap()
+  await btn('Close panel').tap()
+  await expect(page.getByLabel('Magnified view')).toBeVisible()
+  expect(sent.filter((type) => type !== 'ping')).toEqual([])
   expect(errors).toEqual([])
 })
 

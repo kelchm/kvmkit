@@ -60,7 +60,7 @@ export function stageInput(stage: HTMLElement, state: () => StageState) {
       const mouse = e.pointerType === 'mouse'
       if (mouse && s.captured) {
         const grant = s.control.grant
-        if (grant === undefined) return
+        if (grant === undefined || !s.control.canPoint('stage')) return
         stage.setPointerCapture(e.pointerId)
         drag = { id: e.pointerId, grant, relative: s.relative }
         s.control.pointer(mouseMessage(e, image.rect, drag.relative))

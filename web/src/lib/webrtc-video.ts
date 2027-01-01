@@ -24,12 +24,40 @@ export function webRtcVideo(
   stats: (value: StreamStats) => void,
   failed: (error: unknown) => void,
   hasSignal: () => boolean,
+  drawn: () => void,
 ) {
+  if (
+    typeof video.requestVideoFrameCallback !== 'function' &&
+    typeof video.getVideoPlaybackQuality !== 'function'
+  )
+    throw new Error('This browser cannot track WebRTC video frames.')
   const peer = new RTCPeerConnection({ iceServers: [] })
   const controller = new AbortController()
   const { signal } = controller
   const stream = new MediaStream()
   video.srcObject = stream
+  if (typeof video.requestVideoFrameCallback === 'function') {
+    const frame = () => {
+      if (signal.aborted) return
+      drawn()
+      callback = video.requestVideoFrameCallback(frame)
+    }
+    let callback = video.requestVideoFrameCallback(frame)
+    signal.addEventListener('abort', () => video.cancelVideoFrameCallback(callback))
+  } else {
+    // Audio can keep timeupdate firing while the last picture is frozen.
+    let presented = 0
+    video.addEventListener(
+      'timeupdate',
+      () => {
+        const { totalVideoFrames, droppedVideoFrames } = video.getVideoPlaybackQuality()
+        const next = totalVideoFrames - droppedVideoFrames
+        if (next > presented) drawn()
+        presented = next
+      },
+      { signal },
+    )
+  }
   peer.ontrack = ({ track }) => stream.addTrack(track)
   function connectionFailed() {
     fail(new Error('WebRTC unavailable. Check UDP access.'))

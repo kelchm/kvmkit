@@ -50,7 +50,6 @@
       if (performance.now() - lastFrame > 2000) ready = false
     }, 1000)
     let stop: (() => void) | undefined
-    let callback: number | undefined
     try {
       if (direct) {
         stop = directVideo(canvas, stats, fallback, (value) => {
@@ -67,16 +66,8 @@
             failed(e)
           },
           () => signal,
+          drawn,
         )
-        if (typeof player.requestVideoFrameCallback === 'function') {
-          const frame = () => {
-            drawn()
-            callback = player.requestVideoFrameCallback(frame)
-          }
-          callback = player.requestVideoFrameCallback(frame)
-        } else {
-          player.addEventListener('timeupdate', drawn)
-        }
       }
     } catch (e) {
       ready = false
@@ -85,8 +76,6 @@
     }
     return () => {
       clearInterval(watchdog)
-      if (callback !== undefined) player.cancelVideoFrameCallback(callback)
-      player?.removeEventListener('timeupdate', drawn)
       stop?.()
     }
   })

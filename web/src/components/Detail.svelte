@@ -27,11 +27,15 @@
     const saved = detail
     zoom = saved.zoom
     let center = { x: saved.x, y: saved.y }
-    function pan(dx: number, dy: number) {
+    const pan = (dx: number, dy: number) => {
       const rect = picture()?.getBoundingClientRect()
       if (!rect?.width || !rect.height) return
-      center.x += dx / rect.width
-      center.y += dy / rect.height
+      // Drag from the visible crop, but keep a tapped point intact through zooms.
+      const crop = detailCrop(rect, canvas.getBoundingClientRect(), center, zoom)
+      if (dx && crop.width < rect.width)
+        center.x = Math.max(0, Math.min(1, (crop.left + crop.width / 2 + dx) / rect.width))
+      if (dy && crop.height < rect.height)
+        center.y = Math.max(0, Math.min(1, (crop.top + crop.height / 2 + dy) / rect.height))
     }
     const actions = { zoom: () => zoom, magnify }
     detailInput(
@@ -73,8 +77,6 @@
       }
 
       const crop = detailCrop(rect, pane, center, zoom)
-      center.x = (crop.left + crop.width / 2) / rect.width
-      center.y = (crop.top + crop.height / 2) / rect.height
       const bounds = overview.getBoundingClientRect()
       spot.hidden = false
       spot.style.left = rect.left - bounds.left + crop.left + 'px'

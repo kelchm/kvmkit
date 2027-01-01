@@ -46,12 +46,14 @@ export function absolute(x: number, y: number, rect: Rect) {
 }
 export const delta = (n: number) => clamp(Math.round(n), -127, 127)
 
+export type PointerMessage = Extract<ControlClientMsg, { buttons: number }>
+
 export function mouseMessage(
   event: MouseEvent,
   rect: Rect,
   relative: boolean,
   wheel = 0,
-): ControlClientMsg {
+): PointerMessage {
   const buttons = event.buttons & 31
   return relative
     ? { type: 'mouse_rel', dx: delta(event.movementX), dy: delta(event.movementY), buttons, wheel }

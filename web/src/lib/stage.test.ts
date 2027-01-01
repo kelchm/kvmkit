@@ -1,6 +1,7 @@
 import { afterEach, expect, it, vi } from 'vitest'
 import { ControlClient } from './control-client'
 import { stageInput } from './stage'
+import { touchpadInput } from './touchpad'
 import type { ControlClientMsg } from './types'
 
 function setup() {
@@ -271,3 +272,35 @@ it.each([true, false])(
     expect(control.grant).toBe(3)
   },
 )
+
+it('keeps a held button with the surface that started the drag', () => {
+  const { state, pointer, capture, control, sent } = setup()
+  state.relative = true
+  control.acquire()
+  capture()
+  const surface = () =>
+    Object.assign(new EventTarget(), { setPointerCapture: vi.fn() }) as unknown as HTMLElement
+  const left = surface()
+  const stop = touchpadInput(surface(), left, surface(), control)
+  function touch(type: string, clientX = 0) {
+    left.dispatchEvent(
+      Object.assign(new Event(type), { pointerId: 2, button: 0, clientX, clientY: 0 }),
+    )
+  }
+  touch('pointerdown')
+  pointer('pointermove')
+  pointer('wheel', { deltaY: -1 })
+  pointer('pointerdown')
+  touch('pointerup')
+  pointer('pointermove', { buttons: 1 })
+  pointer('pointerup')
+  expect(sent.slice(1)).toMatchObject([{ buttons: 1 }, { buttons: 0 }])
+
+  pointer('pointerdown')
+  touch('pointerdown')
+  pointer('pointerup')
+  touch('pointermove', 12)
+  touch('pointerup')
+  expect(sent.slice(3)).toMatchObject([{ buttons: 1 }, { buttons: 0 }])
+  stop()
+})

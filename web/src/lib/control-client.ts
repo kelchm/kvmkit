@@ -1,7 +1,8 @@
 import { getSession } from './api'
-import { keyMessage } from './hid-input'
+import { keyMessage, type PointerMessage } from './hid-input'
 import type { ControlClientMsg, ControlServerMsg, SystemStatus, CaptureEvent } from './types'
 
+type PointerSource = 'stage' | 'touchpad'
 interface Events {
   status: (status: SystemStatus) => void
   capture: (owned: boolean) => void
@@ -17,6 +18,7 @@ export class ControlClient {
   private requested = false
   private pendingReleases = 0
   private modifiers = 0
+  private dragOwner?: PointerSource
   private delay = 500
   private retry?: number
   private heartbeat?: number
@@ -124,6 +126,7 @@ export class ControlClient {
     this.requested = false
     this.generation = undefined
     this.modifiers = 0
+    this.dragOwner = undefined
     this.events.capture(false)
   }
   private superseded() {
@@ -163,8 +166,14 @@ export class ControlClient {
   combo(keys: string[]) {
     if (!this.send({ type: 'key_combo', keys })) this.events.error('Control disconnected')
   }
-  pointer(msg: ControlClientMsg) {
-    if (this.generation !== undefined) this.send(msg)
+  // Button masks describe the entire mouse. A second surface must neither
+  // release a held button nor start a drag midway through a rejected press.
+  canPoint(source: PointerSource) {
+    return this.dragOwner === undefined || this.dragOwner === source
+  }
+  pointer(msg: PointerMessage, source: PointerSource = 'stage') {
+    if (this.generation === undefined || !this.canPoint(source)) return
+    if (this.send(msg)) this.dragOwner = msg.buttons ? source : undefined
   }
   close() {
     this.listeners.abort()

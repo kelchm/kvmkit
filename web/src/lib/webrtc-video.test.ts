@@ -31,13 +31,36 @@ function waitingPeer() {
   const video = new EventTarget() as HTMLVideoElement
   const failed = vi.fn()
   const signal = vi.fn(() => true)
-  const stop = webRtcVideo(video, false, vi.fn(), failed, signal)
-  return { video, peer, failed, signal, stop }
+  const drawn = vi.fn()
+  const quality = { totalVideoFrames: 0, droppedVideoFrames: 0 } as VideoPlaybackQuality
+  video.getVideoPlaybackQuality = () => quality
+  const stop = webRtcVideo(video, false, vi.fn(), failed, signal, drawn)
+  return { video, peer, failed, signal, stop, quality, drawn }
 }
 
 afterEach(() => {
   vi.useRealTimers()
   vi.unstubAllGlobals()
+})
+
+it('only refreshes the picture on presented frames when frame callbacks are unavailable', () => {
+  const { video, quality, drawn, stop } = waitingPeer()
+  function advance(totalVideoFrames: number, droppedVideoFrames: number) {
+    video.currentTime++
+    Object.assign(quality, { totalVideoFrames, droppedVideoFrames })
+    video.dispatchEvent(new Event('timeupdate'))
+  }
+  video.currentTime = 0
+  advance(0, 0)
+  expect(drawn).not.toHaveBeenCalled()
+  advance(1, 0)
+  advance(1, 0)
+  advance(2, 1)
+  expect(drawn).toHaveBeenCalledOnce()
+  advance(3, 1)
+  stop()
+  advance(4, 1)
+  expect(drawn).toHaveBeenCalledTimes(2)
 })
 
 it('closes a silent WebRTC connection with an actionable error', async () => {
