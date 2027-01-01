@@ -49,6 +49,9 @@ export function stageInput(stage: HTMLElement, state: () => StageState) {
   // button even when the press itself was inside that button.
   stage.addEventListener('mousedown', (e) => e.preventDefault(), options)
   stage.addEventListener('contextmenu', (e) => e.preventDefault(), options)
+  // Linux Chromium can suppress the next button click after a fast swipe,
+  // even with touch-action: none. Pointer events already handle the pan.
+  stage.addEventListener('touchmove', (e) => e.preventDefault(), { ...options, passive: false })
   stage.addEventListener(
     'pointerdown',
     (e) => {

@@ -106,9 +106,9 @@ async function watchBrowser(page: Page, expectedRejection = false) {
   return errors
 }
 
-async function media(page: Page) {
-  if (!(await page.locator('#mediaBtn').count())) await page.locator('#systemBtn').click()
-  await page.getByRole('button', { name: /^Virtual media/ }).click()
+async function openApplianceMedia(page: Page) {
+  await page.locator('#systemBtn').click()
+  await page.locator('#drawer').getByRole('button', { name: /^Virtual media/ }).click()
 }
 const transport = (page: Page) =>
   page.getByRole('group', { name: 'Transport' }).getByRole('button', { pressed: true })
@@ -134,7 +134,7 @@ test('same-origin sign-in, upload and sign-out', { tag: '@auth' }, async ({ page
   expect(await response.request().headerValue('referer')).toBe(daemon.url + '/')
 
   // Uploads use XMLHttpRequest and inherit the document policy.
-  await media(page)
+  await openApplianceMedia(page)
   await expect(page.locator('form#login, input[type=password]')).toHaveCount(0)
   const upload = page.waitForResponse((r) => r.url().includes('/api/media/upload?'))
   await page.getByLabel('Upload image').setInputFiles({
@@ -427,7 +427,8 @@ test('embedded console', async ({ page, daemon }, info) => {
     await expect(page.locator('#picker')).toBeEnabled()
   }
   await page.locator('#keysBtn').click()
-  await media(page)
+  if (compact || phone) await openApplianceMedia(page)
+  else await click('Virtual media')
   const drawer = page.locator('#drawer')
   await expect(drawer.getByText('Read-only')).toBeVisible()
   await expect(drawer.locator('input:not([type=file])')).toHaveCount(0)
