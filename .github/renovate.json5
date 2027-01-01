@@ -35,5 +35,20 @@
       matchDepNames: ["node", "@types/node"],
       allowedVersions: "26.x",
     },
+    {
+      matchFileNames: ["web/package.json", ".mise.toml", ".github/workflows/**"],
+      matchDepNames: ["pnpm"],
+      groupName: "pnpm",
+    },
+    {
+      // Hold at 6.x while svelte-check's TypeScript 7 support is experimental
+      // and @sveltejs/ts-content-mapper is pre-1.0; also avoids doubling
+      // os/packages/web.nix's pnpmDeps FOD for 21 unused native binaries.
+      // Revisit once svelte-check drops the experimental TS 7 warning and
+      // @sveltejs/ts-content-mapper stabilizes.
+      matchFileNames: ["web/package.json"],
+      matchDepNames: ["typescript"],
+      allowedVersions: "6.x",
+    },
   ],
 }
